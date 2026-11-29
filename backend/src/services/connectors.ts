@@ -37,7 +37,7 @@ export function ftBase(url: unknown): string {
 async function testFocustrack(config: Record<string, unknown>, credentials: Record<string, unknown>): Promise<TestResult> {
   const base = ftBase(config.url);
   const key = String(credentials.key ?? '').trim();
-  if (!/^https:\/\//.test(base)) return { ok: false, message: 'Vul het serveradres in, bijv. https://focustrack.example.com' };
+  if (!/^https:\/\//.test(base)) return { ok: false, message: 'Vul het serveradres in, bijv. https://focustrack.voorbeeld.nl' };
   if (!key.startsWith('aio_')) return { ok: false, message: 'Dit is geen AIO-sleutel (begint met aio_)' };
   const h = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
   let me: Response;

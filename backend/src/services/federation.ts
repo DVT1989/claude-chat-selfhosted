@@ -580,7 +580,7 @@ async function resolveOwner(email: string | null, fallback: string): Promise<{ i
   if (email) {
     const r = await query<{ id: string }>('SELECT id::text FROM users WHERE lower(email) = lower($1) AND is_active', [email]);
     if (r.rows[0]) return { id: r.rows[0].id, fallback: false };
-    // same person, other username here (sam@example.com vs "sam"): match on the part before the @
+    // same person, other username here (sam@voorbeeld.nl vs "sam"): match on the part before the @
     const local = email.split('@')[0];
     const a = await query<{ id: string }>(
       `SELECT id::text FROM users WHERE is_active AND (lower(email) = lower($1) OR (strpos(email, '@') > 0 AND lower(split_part(email, '@', 1)) = lower($1)))`, [local]);

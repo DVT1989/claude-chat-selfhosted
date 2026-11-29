@@ -38,7 +38,7 @@ test('save, merge, LID numbers, search and clear', async () => {
   const hits = await searchContacts(userId, 'jan jansen');
   assert.deepEqual(hits, [{ name: 'Jan Jansen', phone: '31611111111', notify: 'Jantje' }]);
   assert.equal((await searchContacts(userId, 'jan')).length, 2);
-  assert.equal((await searchContacts(userId, 'tijn'))[0].phone, '31611111111');
+  assert.equal((await searchContacts(userId, 'jantje'))[0].phone, '31611111111');
   assert.equal((await searchContacts(userId, '0633333'))[0]?.name, undefined); // 06 is not stored as such
   assert.equal((await searchContacts(userId, '33333333'))[0].name, 'Anna');
   assert.equal((await searchContacts(userId, '%')).length, 0);

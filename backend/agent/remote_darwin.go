@@ -503,7 +503,40 @@ func (m *macInjector) apply(ev inputEvent) {
 		m.ops = append(m.ops, map[string]any{"t": "key", "kc": kc, "down": ev.Down, "fl": m.mask})
 	case "text":
 		m.ops = append(m.ops, map[string]any{"t": "text", "s": strings.ReplaceAll(ev.S, "\r", ""), "fl": 0})
+	case "clip":
+		if err := setClipboardText(ev.S); err != nil {
+			log.Printf("klembord zetten: %v", err)
+			return
+		}
+		if ev.Paste {
+			// the batch runs after this, so the clipboard is set by the time Cmd+V arrives
+			m.ops = append(m.ops, map[string]any{"t": "key", "kc": 9, "down": true, "fl": flCmd}, map[string]any{"t": "key", "kc": 9, "down": false, "fl": flCmd})
+		}
 	}
+}
+
+// ── Clipboard (pbpaste / pbcopy); no monitor list or secure desktop on macOS ──
+
+func secureDesktop() bool     { return false }
+func listMonitors() []monInfo { return nil }
+func clipStamp() uint64       { return 0 } // no change counter without cgo: the text is compared instead
+
+func clipRead() (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/bin/pbpaste", "-Prefer", "txt").Output()
+	if err != nil || len(out) > 100*1024 {
+		return "", false
+	}
+	return string(out), true
+}
+
+func clipWrite(s string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/pbcopy")
+	cmd.Stdin = strings.NewReader(s)
+	return cmd.Run()
 }
 
 func abs(a int) int {

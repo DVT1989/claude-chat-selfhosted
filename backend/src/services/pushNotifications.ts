@@ -13,6 +13,8 @@ export interface PushPayload {
   title: string;
   body: string;
   url?: string;
+  /** Conversation the notification belongs to (the service worker/app can open it without the url) */
+  conversationId?: string;
   tag?: string;
   /** Buttons on the notification (where the platform supports them; iOS ignores them) */
   actions?: Array<{ action: string; title: string }>;

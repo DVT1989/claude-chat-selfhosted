@@ -11,7 +11,7 @@
  * user's subscription has room, and always with Haiku via runStructured (same account choice and
  * single-flight OAuth refresh as normal runs).
  */
-import { chownSync, existsSync, lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'fs';
+import { chownSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { query } from '../db';
 import { chownRun } from './runUsers';
@@ -22,7 +22,7 @@ import { addLessonWithId, deleteLesson } from './lessons';
 import { runStructured, getAuthStatus, getUserHomeDir, getPrivilegedHomeDir } from './claudeCode';
 import { getActiveTask } from './streamBroker';
 import { tryAcquire, lockReason, roomBelow } from './backgroundJobs';
-import { buildSkillMd, isValidSkillName, listOwnSkills, saveOwnSkill, slugify } from './userSkills';
+import { buildSkillMd, deleteOwnSkill, isValidSkillName, listOwnSkills, saveOwnSkill, slugify } from './userSkills';
 
 const MODEL = 'haiku';
 const QUIET_MIN = 20;          // minutes of silence before a conversation counts as finished
@@ -32,6 +32,7 @@ const WINDOW_DAYS = 3;         // never backfill older conversations automatical
 const PATTERN_THRESHOLD = 3;   // a task seen in this many conversations gets a skill proposal
 const TRANSCRIPT_MAX = 20_000; // characters sent to Haiku per run (was 30k: only the new part of a conversation goes in, plus 2 context messages)
 const UNUSED_DAYS = 120;       // cleanup: not used for this long (and rarely used) -> archived
+const SKILL_EVAL_DAYS = 30;    // learned skills are evaluated this often (still used, still right?)
 
 
 // ── Schema ──────────────────────────────────────────────────
@@ -109,6 +110,8 @@ export async function ensureLearningSchema(): Promise<void> {
       decided_at TIMESTAMPTZ
     )`);
   await query('CREATE INDEX IF NOT EXISTS skill_proposals_user_idx ON skill_proposals (user_id, status)');
+  await query(`ALTER TABLE skill_proposals ADD COLUMN IF NOT EXISTS evaluated_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS use_count INTEGER, ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ`);
 }
 
 // ── Secrets and personal data ───────────────────────────────
@@ -152,17 +155,19 @@ export function similarity(a: string, b: string): number {
 }
 
 // ── Settings ────────────────────────────────────────────────
-export interface AssistantSettings { learn: boolean; budgetTokens: number | null }
+export interface AssistantSettings { learn: boolean; budgetTokens: number | null; autoSkills: boolean; instructions: 'compact' | 'full' }
 
 export async function getSettings(userId: string): Promise<AssistantSettings> {
-  const r = await query<{ a: { learn?: boolean; budgetTokens?: number } | null }>(`SELECT preferences->'assistant' AS a FROM users WHERE id = $1`, [userId]);
+  const r = await query<{ a: { learn?: boolean; budgetTokens?: number; autoSkills?: boolean; instructions?: string } | null }>(`SELECT preferences->'assistant' AS a FROM users WHERE id = $1`, [userId]);
   const a = r.rows[0]?.a ?? {};
-  return { learn: a.learn !== false, budgetTokens: typeof a.budgetTokens === 'number' ? a.budgetTokens : null };
+  return { learn: a.learn !== false, budgetTokens: typeof a.budgetTokens === 'number' ? a.budgetTokens : null, autoSkills: a.autoSkills === true, instructions: a.instructions === 'compact' ? 'compact' : 'full' };
 }
 
 export async function setSettings(userId: string, patch: Partial<AssistantSettings>): Promise<AssistantSettings> {
   const clean: Record<string, unknown> = {};
   if (typeof patch.learn === 'boolean') clean.learn = patch.learn;
+  if (typeof patch.autoSkills === 'boolean') clean.autoSkills = patch.autoSkills;
+  if (patch.instructions === 'compact' || patch.instructions === 'full') clean.instructions = patch.instructions;
   if (patch.budgetTokens === null || typeof patch.budgetTokens === 'number') clean.budgetTokens = patch.budgetTokens;
   await query(
     `UPDATE users SET preferences = jsonb_set(COALESCE(preferences, '{}'::jsonb), '{assistant}',
@@ -267,7 +272,16 @@ export async function learnConversation(userId: string, conv: { id: string; titl
     const all = (await query<Msg>(
       `SELECT id, role, content, created_at, metadata FROM messages WHERE conversation_id = $1 AND content <> '' ORDER BY created_at, id`, [conv.id])).rows;
     const fromIdx = conv.learned_until ? all.findIndex((m) => m.created_at > conv.learned_until!) : 0;
-    if (fromIdx < 0) { await endRun(runId, { status: 'niets nieuw' }); return { saved: 0, skipped: 0, status: 'niets nieuw' }; }
+    if (fromIdx < 0) {
+      // nothing after learned_until (e.g. only empty messages): move the marker to the last message so it is not picked again
+      await query(
+        `INSERT INTO learn_state (conversation_id, user_id, learned_until, runs, last_status)
+         SELECT $1, $2, max(created_at), 1, 'niets nieuw' FROM messages WHERE conversation_id = $1
+         ON CONFLICT (conversation_id) DO UPDATE SET learned_until = GREATEST(learn_state.learned_until, EXCLUDED.learned_until), last_status = 'niets nieuw'`,
+        [conv.id, userId]).catch(() => {});
+      await endRun(runId, { status: 'niets nieuw' });
+      return { saved: 0, skipped: 0, status: 'niets nieuw' };
+    }
     // backfill: a long conversation in pieces that each fit, so nothing in the middle is lost
     let endIdx = all.length;
     if (opts.chunk) {
@@ -463,7 +477,7 @@ export async function makeProposal(userId: string, patternId: string): Promise<'
 }
 
 /** Approve: becomes the user's own skill (SKILL.md plus script), also visible in the admin chat. */
-export async function approveProposal(userId: string, id: string): Promise<string> {
+export async function approveProposal(userId: string, id: string, opts: { auto?: boolean } = {}): Promise<string> {
   const p = (await query<{ name: string; description: string; body: string; script_name: string | null; script_content: string | null; status: string }>(
     'SELECT name, description, body, script_name, script_content, status FROM skill_proposals WHERE id = $1 AND user_id = $2', [id, userId])).rows[0];
   if (!p) throw new Error('Voorstel niet gevonden');
@@ -483,7 +497,16 @@ export async function approveProposal(userId: string, id: string): Promise<strin
     writeFileSync(f, p.script_content, { mode: 0o755 });
     chownRun(f);
   }
-  // the admin chat has its own home: link the new skill there too (like the other own skills)
+  linkAdminSkill(userId, name, dir);
+  await query(`UPDATE skill_proposals SET status = 'goedgekeurd', installed_name = $3, decided_at = now() WHERE id = $1 AND user_id = $2`, [id, userId, name]);
+  if (opts.auto) {
+    await log(userId, null, null, { kind: 'skill', action: 'add', target: id, after: { content: `${name}: ${p.description}`, name }, note: 'automatisch geïnstalleerd' });
+  }
+  return name;
+}
+
+/** The admin chat has its own home: link an own skill there too (like the other own skills). */
+function linkAdminSkill(userId: string, name: string, dir: string): void {
   try {
     const adminSkills = join(getPrivilegedHomeDir(userId), '.claude', 'skills');
     const link = join(adminSkills, name);
@@ -493,8 +516,26 @@ export async function approveProposal(userId: string, id: string): Promise<strin
       if (!present) symlinkSync(dir, link);
     }
   } catch (err) { console.error('[learning] admin link failed:', (err as Error).message); }
-  await query(`UPDATE skill_proposals SET status = 'goedgekeurd', installed_name = $3, decided_at = now() WHERE id = $1 AND user_id = $2`, [id, userId, name]);
-  return name;
+}
+function unlinkAdminSkill(userId: string, name: string): void {
+  try {
+    const link = join(getPrivilegedHomeDir(userId), '.claude', 'skills', name);
+    if (lstatSync(link).isSymbolicLink()) unlinkSync(link);
+  } catch { /* not there */ }
+}
+
+/** Installs the open skill proposals of users who chose automatic skills. */
+async function autoInstall(onlyUser: string | null): Promise<number> {
+  const open = (await query<{ id: string; user_id: string }>(
+    `SELECT s.id, s.user_id FROM skill_proposals s JOIN users u ON u.id = s.user_id AND u.is_active
+     WHERE s.status = 'open' AND COALESCE(u.preferences->'assistant'->>'autoSkills', 'false') = 'true'
+       AND ($1::uuid IS NULL OR s.user_id = $1) ORDER BY s.created_at LIMIT 10`, [onlyUser])).rows;
+  let n = 0;
+  for (const o of open) {
+    try { const name = await approveProposal(o.user_id, o.id, { auto: true }); console.log(`[learning] skill automatisch geïnstalleerd: ${name}`); n++; }
+    catch (err) { console.error('[learning] auto-install:', (err as Error).message); }
+  }
+  return n;
 }
 
 export async function rejectProposal(userId: string, id: string): Promise<boolean> {
@@ -522,6 +563,27 @@ export async function revertLog(userId: string, id: string): Promise<void> {
     await query('UPDATE user_memories SET archived_at = NULL, archive_reason = NULL, merged_into = NULL WHERE user_id = $1 AND id = ANY($2)', [userId, merged]);
   } else if (e.kind === 'lesson' && e.action === 'add' && e.target_id) {
     await deleteLesson(e.target_id);
+  } else if (e.kind === 'skill' && e.target_id) {
+    const sp = (await query<{ installed_name: string | null }>('SELECT installed_name FROM skill_proposals WHERE id = $1 AND user_id = $2', [e.target_id, userId])).rows[0];
+    const name = sp?.installed_name;
+    if (!name || !isValidSkillName(name)) throw new Error('Skill niet gevonden');
+    const home = getUserHomeDir(userId);
+    const dir = join(home, '.claude', 'skills', name);
+    if (e.action === 'add') {
+      deleteOwnSkill(home, name);
+      unlinkAdminSkill(userId, name);
+      await query(`UPDATE skill_proposals SET status = 'afgewezen', archived_at = now() WHERE id = $1`, [e.target_id]);
+    } else if (e.action === 'update') {
+      if (!existsSync(dir)) throw new Error('De skill bestaat niet meer');
+      saveOwnSkill(home, name, String(b.skillMd ?? ''));
+    } else if (e.action === 'archive') {
+      const from = join(home, '.claude', 'skills-archief', name);
+      if (!existsSync(from)) throw new Error('Gearchiveerde skill niet gevonden');
+      if (existsSync(dir)) throw new Error('Er staat al een skill met deze naam');
+      renameSync(from, dir);
+      linkAdminSkill(userId, name, dir);
+      await query('UPDATE skill_proposals SET archived_at = NULL, evaluated_at = now() WHERE id = $1', [e.target_id]);
+    } else throw new Error('Dit kan niet worden teruggedraaid');
   } else {
     throw new Error('Dit kan niet worden teruggedraaid');
   }
@@ -594,6 +656,124 @@ export async function cleanupUser(userId: string): Promise<{ archived: number; m
   }
 }
 
+// ── Skill evaluation ────────────────────────────────────────
+// Learned skills are checked every SKILL_EVAL_DAYS: how often they were used (Skill calls in the
+// Claude session logs of the user and the admin chat) and whether the instructions still match
+// what the memory now says. Unused and no longer relevant -> archived (moved, can be undone);
+// outdated -> rewritten (old SKILL.md kept in learn_log). Every change is undoable.
+function countSkillUses(dirs: string[], name: string, since: Date): { uses: number; last: Date | null } {
+  const needles = [`"skill":"${name}"`, `/skills/${name}/SKILL.md`];
+  let uses = 0, last: Date | null = null;
+  for (const root of dirs) {
+    let projects: string[] = [];
+    try { projects = readdirSync(root); } catch { continue; }
+    for (const pr of projects) {
+      let files: string[] = [];
+      try { files = readdirSync(join(root, pr)).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+      for (const f of files) {
+        const fp = join(root, pr, f);
+        try {
+          const st = statSync(fp);
+          if (st.mtime < since || st.size > 80 * 1024 * 1024) continue;
+          const txt = readFileSync(fp, 'utf8');
+          let hit = 0;
+          for (const nd of needles) { let i = -1; while ((i = txt.indexOf(nd, i + 1)) >= 0) hit++; }
+          if (hit) { uses += hit; if (!last || st.mtime > last) last = st.mtime; }
+        } catch { /* unreadable: skip */ }
+      }
+    }
+  }
+  return { uses, last };
+}
+
+const EVAL_SCHEMA = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['houden', 'bijwerken', 'archiveren'] },
+    reason: { type: 'string' },
+    description: { type: 'string' },
+    instructions: { type: 'string' },
+  },
+  required: ['verdict', 'reason'],
+};
+const EVAL_SYSTEM = `Je evalueert een Claude Code-skill die eerder automatisch is gemaakt voor een taak die een gebruiker vaak liet doen. Beoordeel of hij nog van toepassing is. Antwoord alleen met JSON volgens het schema, in het Nederlands.
+- houden: de skill klopt nog en is (of blijft) nuttig. Dit is de standaard bij twijfel.
+- bijwerken: de skill is nuttig, maar de actuele feiten uit het geheugen spreken hem tegen (ander pad, andere server, ander commando, gewijzigde werkwijze). Geef dan de volledige nieuwe instructions (Markdown, zonder frontmatter) en eventueel een betere description. Verander alleen wat aantoonbaar verouderd is; houd verwijzingen naar scripts intact.
+- archiveren: alleen als de skill in de periode niet is gebruikt EN de taak niet meer lijkt voor te komen, of als een andere skill hetzelfde dekt.
+- reason: één korte zin waarom.
+Nooit wachtwoorden, tokens of sleutels opnemen.`;
+
+export async function evaluateSkills(userId: string, max = 3): Promise<{ checked: number; updated: number; archived: number }> {
+  const due = (await query<{ id: string; installed_name: string; decided_at: Date; evaluated_at: Date | null }>(
+    `SELECT id, installed_name, decided_at, evaluated_at FROM skill_proposals
+     WHERE user_id = $1 AND status = 'goedgekeurd' AND installed_name IS NOT NULL AND archived_at IS NULL
+       AND COALESCE(evaluated_at, decided_at) < now() - make_interval(days => $2)
+     ORDER BY COALESCE(evaluated_at, decided_at) LIMIT $3`, [userId, SKILL_EVAL_DAYS, max])).rows;
+  const res = { checked: 0, updated: 0, archived: 0 };
+  if (!due.length) return res;
+  const runId = await startRun(userId, 'skills-evaluatie', null);
+  try {
+    const home = getUserHomeDir(userId);
+    const logDirs = [join(home, '.claude', 'projects'), join(getPrivilegedHomeDir(userId), '.claude', 'projects')];
+    const mems = (await query<{ topic: string; content: string; updated_at: Date }>(
+      `SELECT topic, content, COALESCE(updated_at, created_at) AS updated_at FROM user_memories WHERE user_id = $1 AND archived_at IS NULL AND merged_into IS NULL`, [userId])).rows;
+    for (const sk of due) {
+      if (await mayRun(userId)) break;
+      const name = sk.installed_name;
+      const dir = join(home, '.claude', 'skills', name);
+      const file = join(dir, 'SKILL.md');
+      if (!isValidSkillName(name) || !existsSync(file)) {   // removed by the user: nothing to evaluate any more
+        await query('UPDATE skill_proposals SET archived_at = now(), evaluated_at = now() WHERE id = $1', [sk.id]);
+        continue;
+      }
+      const since = sk.evaluated_at ?? sk.decided_at;
+      const { uses, last } = countSkillUses(logDirs, name, since);
+      const md = readFileSync(file, 'utf8');
+      const others = listOwnSkills(home).filter((s) => s.name !== name).map((s) => `${s.name}: ${s.description.slice(0, 120)}`);
+      const related = mems.map((m) => ({ m, sc: similarity(md.slice(0, 3000), m.content) }))
+        .sort((a, b) => b.sc - a.sc).slice(0, 12).filter((x) => x.sc > 0.05)
+        .map(({ m }) => `- [${m.topic}, ${new Date(m.updated_at).toISOString().slice(0, 10)}] ${m.content.replace(/\s+/g, ' ').slice(0, 300)}`);
+      const days = Math.round((Date.now() - new Date(since).getTime()) / 86_400_000);
+      const prompt = [`SKILL: ${name}`, `GEBRUIK: ${uses}x in de afgelopen ${days} dagen${last ? ` (laatst ${last.toISOString().slice(0, 10)})` : ''}`, '',
+        'SKILL.md:', md.slice(0, 12_000), '', 'ACTUELE FEITEN UIT HET GEHEUGEN (nieuwste kloppen):', ...(related.length ? related : ['(geen)']), '',
+        'ANDERE EIGEN SKILLS:', ...(others.length ? others : ['(geen)'])].join('\n');
+      const out = await runStructured<{ verdict: string; reason: string; description?: string; instructions?: string }>(userId, {
+        system: EVAL_SYSTEM, prompt, schema: EVAL_SCHEMA, model: MODEL, timeoutMs: 180_000, action: 'learn' });
+      const reason = (out.reason ?? '').slice(0, 300);
+      res.checked++;
+      if (out.verdict === 'archiveren' && uses === 0) {
+        const archDir = join(home, '.claude', 'skills-archief');
+        if (!existsSync(archDir)) { mkdirSync(archDir, { recursive: true, mode: 0o755 }); chownRun(archDir); }
+        const target = join(archDir, name);
+        if (existsSync(target)) deleteOwnSkillDir(target);
+        unlinkAdminSkill(userId, name);
+        renameSync(dir, target);
+        await query('UPDATE skill_proposals SET archived_at = now(), evaluated_at = now(), use_count = $2, last_used_at = $3 WHERE id = $1', [sk.id, uses, last]);
+        await log(userId, runId, null, { kind: 'skill', action: 'archive', target: sk.id, after: { content: `${name}: niet meer gebruikt`, name }, note: reason || `${days} dagen niet gebruikt` });
+        res.archived++;
+        continue;
+      }
+      const body = (out.instructions ?? '').trim();
+      if (out.verdict === 'bijwerken' && body.length > 50 && body.length < 60_000 && !hasSecret(body)) {
+        const cur = md.match(/^---[\s\S]*?\ndescription:\s*(.*)\n/);
+        const desc = (out.description ?? '').trim() || (cur?.[1] ?? '').replace(/^["']|["']$/g, '') || name;
+        saveOwnSkill(home, name, buildSkillMd(name, desc.slice(0, 1000), body));
+        await log(userId, runId, null, { kind: 'skill', action: 'update', target: sk.id, before: { skillMd: md, content: md.slice(0, 400) }, after: { content: `${name}: ${reason}`, name }, note: 'evaluatie' });
+        res.updated++;
+      }
+      await query('UPDATE skill_proposals SET evaluated_at = now(), use_count = $2, last_used_at = COALESCE($3, last_used_at) WHERE id = $1', [sk.id, uses, last]);
+    }
+    await endRun(runId, { status: 'ok', saved: res.updated + res.archived });
+    return res;
+  } catch (err) {
+    await endRun(runId, { status: 'fout', error: (err as Error).message, saved: res.updated + res.archived });
+    throw err;
+  }
+}
+function deleteOwnSkillDir(p: string): void {
+  try { rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
 // ── Scheduling ──────────────────────────────────────────────
 interface Candidate { id: string; user_id: string; title: string; learned_until: Date | null }
 
@@ -607,13 +787,13 @@ export async function candidates(onlyUser: string | null, manual: boolean, windo
      WHERE c.status <> 'deleted' AND ($1::uuid IS NULL OR c.user_id = $1)
        AND COALESCE(u.preferences->'assistant'->>'learn', 'true') <> 'false'
      GROUP BY c.id, ls.learned_until
-     HAVING max(m.created_at) > COALESCE(ls.learned_until, '-infinity')
+     HAVING date_trunc('milliseconds', max(m.created_at)) > COALESCE(ls.learned_until, '-infinity')
         AND max(m.created_at) > now() - make_interval(days => $2)
         AND bool_and(COALESCE(m.metadata->>'streaming', 'false') <> 'true')
         AND (
           (max(m.created_at) < now() - make_interval(mins => $3)
-            AND count(*) FILTER (WHERE m.role = 'user' AND m.created_at > COALESCE(ls.learned_until, '-infinity')) >= $4)
-          OR count(*) FILTER (WHERE m.role = 'user' AND m.created_at > COALESCE(ls.learned_until, '-infinity')) >= $5)
+            AND count(*) FILTER (WHERE m.role = 'user' AND date_trunc('milliseconds', m.created_at) > COALESCE(ls.learned_until, '-infinity')) >= $4)
+          OR count(*) FILTER (WHERE m.role = 'user' AND date_trunc('milliseconds', m.created_at) > COALESCE(ls.learned_until, '-infinity')) >= $5)
      ORDER BY max(m.created_at) LIMIT 5`,
     [onlyUser, windowDays, manual ? 2 : QUIET_MIN, manual ? 1 : MIN_TURNS, FORCE_TURNS])).rows;
 }
@@ -638,6 +818,7 @@ export async function tick(onlyUser: string | null = null, manual = false): Prom
     if (due && !(await mayRun(due.user_id))) {
       try { if (await makeProposal(due.user_id, due.id) === 'voorstel') proposals++; } catch (err) { console.error('[learning] proposal:', (err as Error).message); }
     }
+    await autoInstall(onlyUser).catch((err) => console.error('[learning] auto-install:', (err as Error).message));
     return { learned, proposals };
   } finally {
     release();
@@ -659,7 +840,7 @@ export async function backfillStatus(userId: string): Promise<{ active: boolean;
   const left = Number((await query<{ n: string }>(
     `SELECT count(DISTINCT c.id) AS n FROM conversations c JOIN messages m ON m.conversation_id = c.id
      LEFT JOIN learn_state ls ON ls.conversation_id = c.id
-     WHERE c.user_id = $1 AND c.status <> 'deleted' AND m.created_at > COALESCE(ls.learned_until, '-infinity')`, [userId])).rows[0]?.n ?? 0);
+     WHERE c.user_id = $1 AND c.status <> 'deleted' AND date_trunc('milliseconds', m.created_at) > COALESCE(ls.learned_until, '-infinity')`, [userId])).rows[0]?.n ?? 0);
   return { active, left };
 }
 
@@ -718,6 +899,12 @@ export async function cleanupAll(): Promise<void> {
     for (const u of users) {
       try { const r = await cleanupUser(u.user_id); if (r.archived || r.merged) console.log(`[learning] opruimen ${u.user_id.slice(0, 8)}: ${r.archived} gearchiveerd, ${r.merged} samengevoegd`); }
       catch (err) { console.error('[learning] cleanup:', (err as Error).message); }
+    }
+    const skillUsers = (await query<{ user_id: string }>(
+      `SELECT DISTINCT user_id FROM skill_proposals WHERE status = 'goedgekeurd' AND installed_name IS NOT NULL AND archived_at IS NULL`)).rows;
+    for (const u of skillUsers) {
+      try { const r = await evaluateSkills(u.user_id); if (r.checked) console.log(`[learning] skills ${u.user_id.slice(0, 8)}: ${r.checked} bekeken, ${r.updated} bijgewerkt, ${r.archived} gearchiveerd`); }
+      catch (err) { console.error('[learning] skill-evaluatie:', (err as Error).message); }
     }
   } finally {
     release();

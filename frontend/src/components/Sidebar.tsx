@@ -7,9 +7,9 @@ import Link from 'next/link';
 import clsx from 'clsx';
 import { useChatStore, useAuthStore } from '@/lib/store';
 import { conversations as convApi, auth as authApi, projectsApi } from '@/lib/api';
-import UserAvatar from '@/components/UserAvatar';
+import { AvatarTile } from '@/components/UserAvatar';
 import ConversationList from '@/components/ConversationList';
-import { NavIcons, isNavActive, isItemActive, navColor, type NavItem } from '@/components/navItems';
+import { NavIcons, isNavActive, isItemActive, navColor, BEHEER_HREF, type NavItem } from '@/components/navItems';
 import { useTranslations } from '@/lib/i18n';
 import { useNav } from '@/components/useNav';
 import { useNavIndicator } from '@/components/useNavIndicator';
@@ -29,7 +29,10 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
   const { top, groups } = useNav();
   // gliding marker on the rail's left edge, in the active section's colour
   const { ref: railRef, box: railBox } = useNavIndicator<HTMLElement>(pathname);
+  const beheerItem = groups.flat().find((i) => i.href === BEHEER_HREF);
+  const railGroups = groups.map((g) => g.filter((i) => i.href !== BEHEER_HREF)).filter((g) => g.length > 0);
   const activeItem = [...top, ...groups.flat()].find((i) => isItemActive(pathname, i));
+  const profileOn = isNavActive(pathname, '/settings/profiel') || isNavActive(pathname, '/settings/mijn-claude');
   const activeColor = activeItem ? (activeItem.color ?? navColor(activeItem.href)) : 'var(--accent)';
   // Rail tooltip: fixed-position (portal) so the scrolling rail and the list pane cannot cover it
   const [tip, setTip] = useState<{ label: string; y: number } | null>(null);
@@ -100,6 +103,7 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
         try { window.dispatchEvent(new CustomEvent('cc:hello', { detail: JSON.parse(e.data) })); } catch { /* ignore */ }
       });
       // a device came online or went offline: device pages reload their list
+      src.addEventListener('deploy-queue', () => { window.dispatchEvent(new CustomEvent('cc:deploy-queue')); });
       src.addEventListener('devices-changed', () => { window.dispatchEvent(new CustomEvent('cc:devices-changed')); });
       src.addEventListener('server-restart', (e: MessageEvent) => {
         try { window.dispatchEvent(new CustomEvent('cc:server-restart', { detail: JSON.parse(e.data) })); } catch { /* ignore */ }
@@ -115,15 +119,6 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
 
     return () => { stopped = true; clearTimeout(retry); es?.close(); };
   }, [loadConversations, setRefreshConversationId]);
-
-  async function handleLogout() {
-    try {
-      await authApi.logout();
-    } finally {
-      setUser(null);
-      router.push('/login');
-    }
-  }
 
   function railLink(item: NavItem) {
     const on = isItemActive(pathname, item);
@@ -156,7 +151,7 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
         </div>
         <div className="rail-sep" />
         <div className="flex-1 min-h-0 w-full overflow-y-auto rail-scroll flex flex-col items-center gap-1">
-          {groups.map((items, gi) => (
+          {railGroups.map((items, gi) => (
             <div key={items[0].href} className="flex flex-col items-center gap-1 w-full">
               {gi > 0 && <div className="rail-sep" />}
               {items.map((i) => railLink(i))}
@@ -164,16 +159,15 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
           ))}
         </div>
         <div className="rail-sep" />
-        <button onClick={() => void handleLogout()} aria-label={t('logoutTip')} className="rail-btn rail-btn-plain rail-btn-danger" {...tipProps(t('logoutTip'))}>
-          <span className="rail-tile">{NavIcons.logout('w-6 h-6')}</span>
-        </button>
+        {beheerItem && railLink(beheerItem)}
         <Link
           href="/settings/profiel"
           aria-label={t('profile')}
-          className={clsx('rail-avatar mt-1', isNavActive(pathname, '/settings/profiel') && 'rail-avatar-on')}
+          aria-current={profileOn ? 'page' : undefined}
+          className={clsx('rail-avatar my-1', profileOn && 'rail-avatar-on')}
           {...tipProps(t('profile'))}
         >
-          <UserAvatar />
+          <AvatarTile className="w-full h-full rounded-[inherit] text-sm" />
         </Link>
         {tip && createPortal(<div className="rail-tip" role="tooltip" style={{ top: tip.y }}>{tip.label}</div>, document.body)}
       </nav>

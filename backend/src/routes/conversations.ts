@@ -6,6 +6,7 @@ import { AppError } from '../middleware/errorHandler';
 import { scheduleResume, cancelScheduledResume, getScheduledResumeTime, getScheduledResumeInfo } from '../services/scheduler';
 import { broadcastSse } from '../services/sseEvents';
 import { messagePreview } from '../services/preview';
+import { activeTaskList } from '../services/streamBroker';
 
 import { convAccess, projectAccess, projectMembers } from '../services/sharedProjects';
 
@@ -22,10 +23,10 @@ conversationsRouter.get('/', async (req: Request, res: Response, next) => {
       id: string; title: string; model: string; status: string;
       provider_account_id: string | null; token_count: number; project_id: string | null; user_id: string;
       updated_at: string; created_at: string;
-      last_role: string | null; last_tail: string | null;
+      last_role: string | null; last_tail: string | null; avatar: unknown;
     }>(
       `SELECT c.id, c.title, c.model, c.status, c.provider_account_id, c.user_id,
-              c.token_count, c.project_id, c.updated_at, c.created_at,
+              c.token_count, c.project_id, c.updated_at, c.created_at, c.metadata->'avatar' AS avatar,
               lm.role AS last_role, lm.tail AS last_tail
        FROM conversations c
        -- Last message for the WhatsApp-style preview line; only its tail (tool answers can be huge)
@@ -63,6 +64,63 @@ conversationsRouter.get('/', async (req: Request, res: Response, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+// Conversations of this user with a Claude run going on: their own run, or an agent working for them (delegation)
+conversationsRouter.get('/busy', async (req: Request, res: Response, next) => {
+  try {
+    const running = activeTaskList().map((t) => t.conversationId).filter((x) => /^[0-9a-f-]{36}$/i.test(x));
+    if (running.length === 0) { res.json({ ids: [] }); return; }
+    const r = await query<{ id: string }>(
+      `WITH run AS (SELECT unnest($1::uuid[]) AS id),
+            ids AS (SELECT id FROM run
+                    UNION SELECT d.parent_conversation_id FROM agent_delegations d JOIN run ON run.id = d.conversation_id
+                    WHERE d.parent_conversation_id IS NOT NULL)
+       SELECT DISTINCT c.id FROM conversations c JOIN ids ON ids.id = c.id
+       LEFT JOIN projects pj ON pj.id = c.project_id
+       WHERE c.status != 'deleted'
+         AND ((c.project_id IS NULL AND c.user_id = $2) OR pj.user_id = $2
+              OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = c.project_id AND pm.user_id = $2))`,
+      [running, req.user!.userId]);
+    res.json({ ids: r.rows.map((x) => x.id) });
+  } catch (err) { next(err); }
+});
+
+// Own avatar per conversation: initials (default), an emoji or a small image (data URL, resized in the browser)
+conversationsRouter.put('/:id/avatar', async (req: Request, res: Response, next) => {
+  try {
+    const body = z.discriminatedUnion('type', [
+      z.object({ type: z.literal('initials') }),
+      z.object({ type: z.literal('emoji'), value: z.string().min(1).max(16) }),
+      z.object({ type: z.literal('image'), value: z.string().max(400_000).regex(/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/) }),
+    ]).parse(req.body);
+    const id = String(req.params.id);
+    if (!(await convAccess(id, req.user!.userId))) throw new AppError(404, 'Conversation not found');
+    const avatar = body.type === 'initials' ? null
+      : body.type === 'emoji' ? { type: 'emoji', value: body.value }
+      : { type: 'image', v: Date.now().toString(36) };
+    await query(
+      `UPDATE conversations SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'avatar' - 'avatar_img')
+         || CASE WHEN $2::jsonb IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('avatar', $2::jsonb) END
+         || CASE WHEN $3::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('avatar_img', $3::text) END
+       WHERE id = $1`,
+      [id, avatar ? JSON.stringify(avatar) : null, body.type === 'image' ? body.value : null]);
+    res.json({ avatar });
+  } catch (err) { next(err); }
+});
+
+conversationsRouter.get('/:id/avatar.img', async (req: Request, res: Response, next) => {
+  try {
+    const id = String(req.params.id);
+    if (!(await convAccess(id, req.user!.userId))) throw new AppError(404, 'Conversation not found');
+    const r = await query<{ img: string | null }>("SELECT metadata->>'avatar_img' AS img FROM conversations WHERE id = $1", [id]);
+    const m = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(r.rows[0]?.img ?? '');
+    if (!m) throw new AppError(404, 'No avatar');
+    res.setHeader('Content-Type', m[1]);
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(Buffer.from(m[2], 'base64'));
+  } catch (err) { next(err); }
 });
 
 // Get single conversation + messages
@@ -263,7 +321,7 @@ conversationsRouter.delete('/:id', async (req: Request, res: Response, next) => 
   try {
     // the writer, or the owner of the project the chat is in
     const result = await query(
-      `UPDATE conversations c SET status = 'deleted' WHERE c.id = $1
+      `UPDATE conversations c SET status = 'deleted', metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('deletedAt', now()) WHERE c.id = $1
          AND (c.user_id = $2 OR EXISTS (SELECT 1 FROM projects p WHERE p.id = c.project_id AND p.user_id = $2))`,
       [String(req.params.id), req.user!.userId],
     );

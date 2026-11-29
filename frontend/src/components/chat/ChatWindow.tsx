@@ -10,10 +10,12 @@ import { ChoiceCtx } from './ChoiceList';
 import MessageBubble, { SmoothHeight, StreamingBubble, ToolCallBlock, linkResumes } from './MessageBubble';
 import { AgentBubble, type AgentStep, type AgentWait, useAgents, findAgent, deriveChain } from './AgentBubble';
 import { DelegationCard, type DelegationEvent } from './DelegationCard';
-import MentionMenu, { mentionAt, matchAgents, splitMentions } from './MentionMenu';
+import MentionMenu, { MENTION_LISTBOX_ID, mentionOptionId, mentionAt, matchAgents, splitMentions } from './MentionMenu';
 import ConvAvatar from '@/components/ConvAvatar';
+import { useBusyConversations } from '@/lib/useBusyConversations';
 import UsageMeter, { USAGE_REFRESH_EVENT } from '@/components/UsageMeter';
 import LiveStatus from './LiveStatus';
+import TokenMeter from './TokenMeter';
 import { LimitNotice, type LimitStatus } from './LimitNotice';
 import type { Message, ProjectMember } from '@/types';
 import { attachments as attachmentsApi, models as modelsApi, projectsApi } from '@/lib/api';
@@ -62,6 +64,8 @@ interface Props {
   /** Embedded elsewhere (admin prompt): fixed title, no sidebar toggle, extra header controls. */
   titleOverride?: string;
   headerExtra?: React.ReactNode;
+  /** Rendered left of the bell (admin chat: deploy button). */
+  headerLead?: React.ReactNode;
 }
 
 // ── Activity panel shown during streaming ────────────────────
@@ -214,7 +218,7 @@ function textareaInset(cs: CSSStyleDeclaration): number {
   return inset;
 }
 
-export default function ChatWindow({ conversationId, initialMessages, titleOverride, headerExtra }: Props) {
+export default function ChatWindow({ conversationId, initialMessages, titleOverride, headerExtra, headerLead }: Props) {
   const tr = useTranslations('chat');
   // Use a stable selector to avoid re-renders when unrelated store slices change
   // (e.g. conversations list updating from sidebar poll)
@@ -224,6 +228,9 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   // live state of THIS conversation only (keyed by id, so another chat's run never shows here)
   const streamingMessage = useChatStore(s => s.streams[conversationId]?.text ?? '');
   const isStreaming     = useChatStore(s => !!s.streams[conversationId]?.on);
+  // header avatar: own avatar of this chat and the spinning ring while Claude or an agent works in it
+  const headAvatar = useChatStore(s => s.conversations.find((c) => c.id === conversationId)?.avatar ?? null);
+  const busyIds = useBusyConversations();
   const setStreaming    = (on: boolean) => useChatStore.getState().setStream(conversationId, { on });
   const clearStreamingMessage = () => useChatStore.getState().setStream(conversationId, { text: '' });
   const liveOf = () => useChatStore.getState().streams[conversationId] ?? { on: false, text: '' };
@@ -317,6 +324,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   // delegations placed in the answer being written (their card polls its own status)
   const [liveDelegations, setLiveDelegations] = useState<DelegationEvent[]>([]);
   const [thinkingText, setThinkingText] = useState('');
+  const [tokenUse, setTokenUse] = useState<{ context: number; first: number; output: number; calls: number; live: boolean; agents?: { name: string; output: number; context: number; calls: number }[] } | null>(null);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const [rateLimitBanner, setRateLimitBanner] = useState<RateLimitBanner | null>(null);
   const [scheduleLoading, setScheduleLoading] = useState(false);
@@ -721,6 +729,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
       case 'run_start': {
         // A queued message (or another window) started a new answer: show its question
         runSeqRef.current += 1;
+        setTokenUse(null);
         setActiveTools([]); setLiveAgents([]); setLiveDelegations([]);
         setThinkingText('');
         resetText();
@@ -735,6 +744,11 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
       // Replays after a (re)subscribe: every event keeps its id, so replayed parts are simply skipped
       case 'replay_start':
       case 'replay_end':
+        break;
+
+      case 'usage':
+        if (Array.isArray(data.agents)) setTokenUse((t) => ({ context: t?.context ?? 0, first: t?.first ?? 0, output: t?.output ?? 0, calls: t?.calls ?? 0, live: true, agents: data.agents as { name: string; output: number; context: number; calls: number }[] }));
+        else setTokenUse((t) => ({ context: Number(data.context) || 0, first: Number(data.first) || 0, output: Number(data.output) || 0, calls: Number(data.calls) || 0, live: true, agents: t?.agents }));
         break;
 
       case 'thinking':
@@ -811,6 +825,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         break;
 
       case 'done': {
+        setTokenUse((t) => (t ? { ...t, live: false } : t));
         // the usage bar under the composer refreshes right after every finished answer
         window.dispatchEvent(new Event(USAGE_REFRESH_EVENT));
         // Only the originator tab counts session cost/tokens — peer tabs
@@ -945,6 +960,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     const onResumeScheduled = handle('resume_scheduled');
     const onErrEvt = handle('error');
     const onDone = handle('done');
+    const onUsage = handle('usage');
     const onRunStart = handle('run_start');
     const onReplayStart = handle('replay_start');
     const onReplayEnd = handle('replay_end');
@@ -974,6 +990,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     es.addEventListener('resume_scheduled', onResumeScheduled as EventListener);
     es.addEventListener('error', onErrEvt as EventListener);
     es.addEventListener('done', onDone as EventListener);
+    es.addEventListener('usage', onUsage as EventListener);
     es.addEventListener('run_start', onRunStart as EventListener);
     es.addEventListener('replay_start', onReplayStart as EventListener);
     es.addEventListener('replay_end', onReplayEnd as EventListener);
@@ -1001,6 +1018,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
       es.removeEventListener('account_switch', onAccountSwitch as EventListener);
       es.removeEventListener('resume_scheduled', onResumeScheduled as EventListener);
       es.removeEventListener('error', onErrEvt as EventListener);
+      es.removeEventListener('usage', onUsage as EventListener);
       es.removeEventListener('done', onDone as EventListener);
       es.removeEventListener('delegation', onDelegation as EventListener);
       es.removeEventListener('run_start', onRunStart as EventListener);
@@ -1313,10 +1331,14 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     };
   }, []);
 
+  const [leavingAtts, setLeavingAtts] = useState<Set<string>>(new Set());
   async function removeAttachment(id: string) {
     try {
       await attachmentsApi.delete(conversationId, id);
+      setLeavingAtts(prev => new Set(prev).add(id));
+      await new Promise(r => setTimeout(r, 150));
       setConvAttachments(prev => prev.filter(a => a.id !== id));
+      setLeavingAtts(prev => { const n = new Set(prev); n.delete(id); return n; });
     } catch { /* ignore */ }
   }
 
@@ -1424,8 +1446,9 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
       {/* UI #19: header, bubbles and composer share one column (1000px, centred), so their left edges line up */}
       <div className={clsx('hidden md:flex', 'wa-chat-head shrink-0 h-14 items-center px-6 md:pr-[calc(1.5rem+var(--sbw,0px))]')}>
         <div className="w-full max-w-[1000px] mx-auto flex items-center gap-3 min-w-0">
-          <ConvAvatar id={conversationId} title={titleOverride ?? (title || tr('untitled'))} className="w-9 h-9 text-[13px]" />
+          <ConvAvatar id={conversationId} title={titleOverride ?? (title || tr('untitled'))} avatar={headAvatar} busy={isStreaming || busyIds.has(conversationId)} className="w-9 h-9 text-[13px]" />
           <span className="flex-1 truncate text-[15px] font-medium text-(--text)" title={titleOverride ?? title}>{titleOverride ?? (title || tr('untitled'))}</span>
+          {headerLead}
           <PushBell conversationId={conversationId} />
           {headerExtra}
         </div>
@@ -1604,22 +1627,22 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         {convAttachments.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-2 pt-1.5">
             {convAttachments.map(att => att.mime_type.startsWith('image/') ? (
-              <div key={att.id} className="relative group/att">
+              <div key={att.id} className={clsx('relative group/att att-chip', leavingAtts.has(att.id) && 'is-leaving')}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src={`/api/conversations/${conversationId}/attachments/${att.id}/content`} alt={att.original_name}
                   className="h-16 w-16 rounded-lg object-cover border border-(--border)" />
-                <button onClick={() => removeAttachment(att.id)} title="Verwijderen"
-                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-zinc-900/90 text-white flex items-center justify-center border border-white/20 hover:bg-red-500">
+                <button onClick={() => removeAttachment(att.id)} title="Verwijderen" aria-label={`Bijlage ${att.original_name} verwijderen`}
+                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-(--g-bg-base) text-(--text) flex items-center justify-center border border-(--border) hover:bg-(--bad) hover:text-white hover:border-(--bad) transition-colors before:content-[''] before:absolute before:-inset-3">
                   <svg className="w-2.5 h-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M6 18L18 6M6 6l12 12" /></svg>
                 </button>
               </div>
             ) : (
-              <div key={att.id} className="flex items-center gap-1.5 bg-(--input) border border-(--border) rounded-lg px-2 py-1 text-xs text-(--text) self-center">
+              <div key={att.id} className={clsx('att-chip flex items-center gap-1.5 bg-(--input) border border-(--border) rounded-lg px-2 py-1 text-xs text-(--text) self-center', leavingAtts.has(att.id) && 'is-leaving')}>
                 <svg className="w-3 h-3 text-(--accent) shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
                 </svg>
                 <span className="max-w-[120px] truncate">{att.original_name}</span>
-                <button onClick={() => removeAttachment(att.id)} className="text-(--muted) hover:text-red-400 transition-colors ml-0.5 shrink-0" title="Verwijderen">
+                <button onClick={() => removeAttachment(att.id)} className="relative text-(--muted) hover:text-(--bad) transition-colors ml-0.5 shrink-0 before:content-[''] before:absolute before:-inset-3" title="Verwijderen" aria-label={`Bijlage ${att.original_name} verwijderen`}>
                   <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
                   </svg>
@@ -1630,13 +1653,13 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         )}
         <div
           className={clsx(
-          'relative bg-(--input) rounded-(--radius-composer) border px-3 pt-3 pb-2 md:px-4',
+          'relative z-[1] bg-(--input) rounded-(--radius-composer) border px-3 pt-3 pb-2 md:px-4',
           dragOver && 'ring-2 ring-(--accent)/60',
           'shadow-(--shadow-composer) transition-[border-color,box-shadow] duration-200',
-          'focus-within:shadow-[0_0_0_3px_color-mix(in_srgb,var(--accent)_16%,transparent),var(--shadow-composer)]',
+          'focus-within:shadow-[0_0_0_3px_color-mix(in_srgb,var(--accent)_20%,transparent),0_0_28px_color-mix(in_srgb,var(--accent)_14%,transparent),var(--shadow-composer)]',
           input.length > MAX_INPUT_CHARS
             ? 'border-red-400/40 focus-within:border-red-400/60'
-            : 'border-(--border) focus-within:border-(--accent)/70',
+            : 'border-(--border) focus-within:border-(--accent)',
         )}>
           <MentionMenu open={mentionOpen} list={mentionList} q={mentionTok?.q ?? ''} active={Math.min(mentionIdx, Math.max(0, mentionList.length - 1))}
             onPick={pickMention} onHover={setMentionIdx} />
@@ -1668,6 +1691,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
           <textarea
             ref={textareaRef}
             aria-label={tr('messageLabel')}
+            {...(mentionOpen && mentionList.length ? { 'aria-controls': MENTION_LISTBOX_ID, 'aria-expanded': true, 'aria-haspopup': 'listbox' as const, 'aria-activedescendant': mentionOptionId(mentionList[Math.min(mentionIdx, mentionList.length - 1)].id) } : {})}
             value={input}
             onChange={(e) => { if (suggestion && !suggestion.startsWith(e.target.value)) setSuggestion(''); setInput(e.target.value); if (members.length > 1 && e.target.value && Date.now() - lastTypingSent.current > 3000) { lastTypingSent.current = Date.now(); void projectsApi.typing(conversationId).catch(() => {}); } setCaret(e.target.selectionStart ?? e.target.value.length); }}
             onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
@@ -1681,7 +1705,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
             spellCheck={spellOn}
             lang={spellOn ? spellLang : undefined}
             autoCorrect={spellOn ? 'on' : 'off'}
-            className={clsx('relative block w-full px-1 bg-transparent text-(--text) text-[15px] placeholder-(--muted)', ghostRest && 'md:placeholder-transparent', 'resize-none outline-none leading-relaxed min-h-[28px] max-h-[200px]')}
+            className={clsx('relative block w-full px-1 bg-transparent text-(--text) text-[15px] placeholder-(--muted)', ghostRest && 'md:placeholder-transparent', 'composer-field resize-none outline-none leading-relaxed min-h-[28px] max-h-[200px]')}
           />
           </div>
           {/* Bottom row, like the Claude app: attach left; model + send right */}
@@ -1703,6 +1727,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
               </svg>
             )}
           </button>
+          <TokenMeter u={tokenUse} />
           <input
             ref={fileInputRef}
             type="file"
@@ -1762,7 +1787,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
               className="flex items-center gap-1 px-2 h-8 rounded-lg text-xs text-(--muted) hover:text-(--text) hover:bg-(--border)/60 transition-colors"
               title={tr('modelTitle')}
             >
-              <span className="max-w-[9rem] truncate">
+              <span className="max-w-[8.5rem] truncate">
                 {(() => {
                   const cur = convModel || effectiveDefault;
                   const found = availableModels.find(m => m.id === cur);

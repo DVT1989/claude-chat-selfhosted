@@ -50,3 +50,57 @@ test('claudeAccounts: a limit lock lifts early once fresh usage shows room (acco
   assert.equal(lockHolds({ until: now - 1, at: now - 3600_000 }, u(100), now), false, 'past reset time');
   assert.equal(lockHolds(null, u(100), now), false);
 });
+
+import { activePool, parseSwitch, sortByOrder, nextSlot, removeAccount, listAccounts, pickAccount } from './claudeAccounts';
+
+test('claudeAccounts: order sorts linked slots, unknown slots go last by slot', () => {
+  const l = [{ slot: 0 }, { slot: 1 }, { slot: 2 }];
+  assert.deepEqual(sortByOrder(l, [2, 0]).map((a) => a.slot), [2, 0, 1]);
+  assert.deepEqual(sortByOrder(l, [9, 1]).map((a) => a.slot), [1, 0, 2]);
+  assert.deepEqual(sortByOrder(l, []).map((a) => a.slot), [0, 1, 2]);
+});
+
+test('claudeAccounts: old slots/fixed preference migrates to an order', () => {
+  assert.deepEqual(parseSwitch({ auto: true, slots: [2, 0], fixed: 0 }), { auto: true, order: [2, 0], excluded: [] });
+  assert.deepEqual(parseSwitch({ auto: false, slots: null, fixed: 2 }), { auto: false, order: [2], excluded: [] });
+  assert.deepEqual(parseSwitch({ auto: true, order: [1, 1, 0, -3] }), { auto: true, order: [1, 0], excluded: [] });
+  assert.deepEqual(parseSwitch(null), { auto: true, order: [], excluded: [] });
+  assert.deepEqual(parseSwitch({ auto: true, excluded: [1, 1, 99] }).excluded, [1]);
+});
+
+test('claudeAccounts: activePool skips excluded, auto off takes the first taking part, never empty', () => {
+  const l = [{ slot: 2 }, { slot: 0 }, { slot: 1 }];
+  const sw = (auto: boolean, excluded: number[]) => ({ auto, order: [], excluded });
+  assert.deepEqual(activePool(l, sw(true, [])).map((a) => a.slot), [2, 0, 1]);
+  assert.deepEqual(activePool(l, sw(true, [2])).map((a) => a.slot), [0, 1]);
+  assert.deepEqual(activePool(l, sw(false, [2])).map((a) => a.slot), [0]);
+  assert.deepEqual(activePool(l, sw(true, [0, 1, 2])).map((a) => a.slot), [2, 0, 1]);
+});
+
+test('claudeAccounts: unlinking slot 0 keeps the other logins and the home; slot 0 is reused', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, existsSync } = await import('fs');
+  const { tmpdir } = await import('os');
+  const { join } = await import('path');
+  const { getUserHomeDir } = await import('./claudeCode');
+  const { config } = await import('../config');
+  const root = mkdtempSync(join(tmpdir(), 'acc-'));
+  (config as { claudeHomesRoot: string }).claudeHomesRoot = root;
+  const uid = 'testuser';
+  const home = getUserHomeDir(uid);
+  const login = (dir: string, email: string) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accessToken: 't-' + email, emailAddress: email } }));
+  };
+  login(home, 'a@x'); login(join(home, '.accounts', '1'), 'b@x'); login(join(home, '.accounts', '2'), 'c@x');
+  writeFileSync(join(home, 'keep.txt'), 'history');
+  assert.equal(nextSlot(uid), 3);
+  assert.ok(removeAccount(uid, 0));
+  assert.deepEqual(listAccounts(uid).map((a) => a.email), ['b@x', 'c@x']);
+  assert.ok(existsSync(join(home, 'keep.txt')));
+  assert.ok(existsSync(join(home, '.accounts', '2', '.claude.json')));
+  assert.equal(nextSlot(uid), 0);
+  assert.equal(removeAccount(uid, 0), false);
+  assert.ok(removeAccount(uid, 1));
+  assert.deepEqual(listAccounts(uid).map((a) => [a.slot, a.email]), [[2, 'c@x']]);
+  assert.ok(!existsSync(join(home, '.accounts', '1')));
+});

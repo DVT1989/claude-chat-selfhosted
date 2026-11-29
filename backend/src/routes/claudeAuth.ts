@@ -1,11 +1,9 @@
 import { Router, Request, Response } from 'express';
-import { rmSync } from 'fs';
 import { z } from 'zod';
 import { requireAuth, auditLog } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
-import { startAuthLogin, exchangeOAuthCode, getAuthStatus, getUserHomeDir } from '../services/claudeCode';
-import { accountsOverview, nextSlot, removeAccount, getAccountSwitch } from '../services/claudeAccounts';
-import { query } from '../db';
+import { startAuthLogin, exchangeOAuthCode, getAuthStatus } from '../services/claudeCode';
+import { accountsOverview, nextSlot, removeAccount, getAccountSwitch, saveAccountSwitch, listAccounts } from '../services/claudeAccounts';
 
 export const claudeAuthRouter = Router();
 claudeAuthRouter.use(requireAuth);
@@ -52,11 +50,19 @@ claudeAuthRouter.put('/switching', async (req: Request, res: Response, next) => 
   try {
     const b = z.object({
       auto: z.boolean(),
-      slots: z.array(z.number().int().min(0).max(20)).max(20).nullable(),
-      fixed: z.number().int().min(0).max(20),
+      order: z.array(z.number().int().min(0).max(20)).max(21),
+      excluded: z.array(z.number().int().min(0).max(20)).max(21).default([]),
     }).parse(req.body);
-    const v = { auto: b.auto, slots: b.slots?.length ? [...new Set(b.slots)].sort((x, y) => x - y) : null, fixed: b.fixed };
-    await query("UPDATE users SET preferences = COALESCE(preferences, '{}'::jsonb) || jsonb_build_object('account_switch', $1::jsonb) WHERE id = $2", [JSON.stringify(v), req.user!.userId]);
+    if (new Set(b.order).size !== b.order.length) throw new AppError(400, 'Volgorde bevat een account dubbel');
+    const userId = req.user!.userId;
+    // only linked accounts stay in the order; a linked one that is missing goes last
+    const linked = listAccounts(userId).map((a) => a.slot);
+    const order = [...b.order.filter((s) => linked.includes(s)), ...linked.filter((s) => !b.order.includes(s))];
+    // at least one account always takes part: when all are excluded, the first one joins again
+    let excluded = [...new Set(b.excluded)].filter((s) => linked.includes(s));
+    if (order.length && order.every((s) => excluded.includes(s))) excluded = excluded.filter((s) => s !== order[0]);
+    const v = { auto: b.auto, order, excluded };
+    await saveAccountSwitch(userId, v);
     res.json(v);
   } catch (err) { next(err); }
 });
@@ -65,7 +71,9 @@ claudeAuthRouter.put('/switching', async (req: Request, res: Response, next) => 
 claudeAuthRouter.post('/submit-code', async (req: Request, res: Response, next) => {
   try {
     const { code } = z.object({ code: z.string().min(1).max(2000) }).parse(req.body);
-    await exchangeOAuthCode(req.user!.userId, code);
+    const userId = req.user!.userId;
+    await exchangeOAuthCode(userId, code);
+    // a newly linked account joins at the end of the list (sortByOrder puts slots missing from the order last)
     await auditLog(req.user!.userId, 'claude.oauth.grant', 'user', req.user!.userId, req.ip ?? '', {});
     res.json({ ok: true });
   } catch (err) {
@@ -73,25 +81,30 @@ claudeAuthRouter.post('/submit-code', async (req: Request, res: Response, next) 
   }
 });
 
-// Unlink an extra subscription (account 2+)
+// Unlink one subscription (any position, slot 0 included): only its login goes, conversations stay
 claudeAuthRouter.delete('/accounts/:slot', async (req: Request, res: Response, next) => {
   try {
+    const userId = req.user!.userId;
     const slot = Number(req.params.slot);
-    if (!removeAccount(req.user!.userId, slot)) throw new AppError(404, 'Account niet gevonden');
-    await auditLog(req.user!.userId, 'claude.oauth.unlink', 'user', req.user!.userId, req.ip ?? '', { slot });
+    if (!removeAccount(userId, slot)) throw new AppError(404, 'Account niet gevonden');
+    // the slot number can be reused by the next account: forget its place in the order
+    const sw = await getAccountSwitch(userId);
+    await saveAccountSwitch(userId, { ...sw, order: sw.order.filter((s) => s !== slot), excluded: sw.excluded.filter((s) => s !== slot) });
+    await auditLog(userId, 'claude.oauth.unlink', 'user', userId, req.ip ?? '', { slot });
     res.json({ ok: true });
   } catch (err) {
     next(err);
   }
 });
 
-// Logout of account 1 — removes only its login. The conversation history in ~/.claude stays:
-// deleting it (as before) wiped every transcript, so --resume and the other accounts lost everything.
+// Logout of account 1 (older clients): same as unlinking slot 0
 claudeAuthRouter.delete('/', async (req: Request, res: Response, next) => {
   try {
-    const home = getUserHomeDir(req.user!.userId);
-    rmSync(`${home}/.claude.json`, { force: true });
-    await auditLog(req.user!.userId, 'claude.oauth.logout', 'user', req.user!.userId, req.ip ?? '', {});
+    const userId = req.user!.userId;
+    removeAccount(userId, 0);
+    const sw = await getAccountSwitch(userId);
+    await saveAccountSwitch(userId, { ...sw, order: sw.order.filter((s) => s !== 0), excluded: sw.excluded.filter((s) => s !== 0) });
+    await auditLog(userId, 'claude.oauth.logout', 'user', userId, req.ip ?? '', {});
     res.json({ ok: true });
   } catch (err) {
     next(err);

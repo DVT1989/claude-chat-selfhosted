@@ -3,6 +3,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { requireAuth } from '../middleware/auth';
 import { query } from '../db';
+import cron from 'node-cron';
 
 const execFileP = promisify(execFile);
 
@@ -141,9 +142,7 @@ export async function refreshModels(): Promise<ModelOption[]> {
 }
 
 // Keep the stored model list in step with the installed Claude Code CLI:
-// once at startup and then every 24 hours. A failed run keeps the old list.
-const MODEL_REFRESH_MS = 24 * 60 * 60 * 1000;
-
+// once at startup and then every night at 00:00 (Amsterdam). A failed run keeps the old list.
 export function startModelRefresh(): void {
   const run = async () => {
     try {
@@ -154,7 +153,7 @@ export function startModelRefresh(): void {
     }
   };
   void run();
-  setInterval(run, MODEL_REFRESH_MS).unref();
+  cron.schedule('0 0 * * *', () => void run(), { timezone: 'Europe/Amsterdam' });
 }
 
 async function getFullModels(): Promise<ModelOption[]> {

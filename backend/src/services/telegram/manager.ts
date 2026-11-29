@@ -202,6 +202,16 @@ function startPoller(userId: string, token: string, chatId: number | null, activ
           if (ctl.signal.aborted) break; // a stopped poller must not act on the rest of its batch
           offset = u.update_id + 1;
           await query('UPDATE telegram_links SET update_offset = $2 WHERE user_id = $1', [userId, offset]);
+          if (u.callback_query) {
+            // approve/reject buttons of admin requests: only from the linked chat of this user
+            const cq = u.callback_query;
+            if (link.chatId !== null && cq.message?.chat.id === link.chatId && cq.data?.startsWith('ar:')) {
+              const { handleTelegramDecision } = await import('../adminRequests');
+              const msg = await handleTelegramDecision(userId, cq.data).catch(() => 'Mislukt');
+              await tg.answerCallback(token, cq.id, msg).catch(() => undefined);
+            } else await tg.answerCallback(token, cq.id, '').catch(() => undefined);
+            continue;
+          }
           await bot.handleUpdate(link, u).catch((e) => console.error('[telegram] update failed:', e));
         }
       } catch (err) {

@@ -16,9 +16,11 @@ import { Icon, Menu, MenuItem } from './ui';
 import { ClaudePanel, createClaudeCursor, ClaudeCursor } from './RemoteClaude';
 import { useAuthStore } from '@/lib/store';
 import ClaudeLogo from '../ClaudeLogo';
+import { ClipboardPanel, ClipToast, CLIP_MAX, ClipSend } from './RemoteClipboard';
+import { Mon, ScreenButton, screenLabel } from './RemoteScreens';
 
 type Phase = 'starting' | 'live' | 'ended' | 'error';
-type Ev = { t: 'm' | 'd' | 'u' | 'w' | 'k' | 'text'; x?: number; y?: number; b?: number; dx?: number; dy?: number; c?: string; down?: boolean; s?: string };
+type Ev = { t: 'm' | 'd' | 'u' | 'w' | 'k' | 'text' | 'clip'; x?: number; y?: number; b?: number; dx?: number; dy?: number; c?: string; down?: boolean; s?: string; d?: number; paste?: boolean };
 
 const QUALITY: Record<string, { label: string; quality: number; scale: 1 | 2 }> = {
   low: { label: 'Snel', quality: 35, scale: 2 },
@@ -98,7 +100,19 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
   const [stats, setStats] = useState({ fps: 0, kbps: 0 });
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
   const [typing, setTyping] = useState(false);
-  const [text, setText] = useState('');
+  const [mons, setMons] = useState<Mon[]>([]);
+  const [screen, setScreen] = useState(0);
+  const [secure, setSecure] = useState(false);
+  const [clipSync, setClipSync] = useState(true);
+  const [remoteClip, setRemoteClip] = useState('');
+  const [toast, setToast] = useState<{ text: string; action?: string; fn?: () => void } | null>(null);
+  const [pasted, setPasted] = useState(false);
+  const screenRef = useRef(0);
+  const secureRef = useRef(false);
+  const sendClipRef = useRef<ClipSend>(() => undefined);
+  const pasteKeys = useRef(new Set<string>());
+  const syncRef = useRef(true);
+  const monsRef = useRef<Mon[]>([]);
   const [busy, setBusy] = useState('');
   const [touch, setTouch] = useState(false);
   const [touchMode, setTouchMode] = useState<'touchpad' | 'direct'>('touchpad');
@@ -181,9 +195,13 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     const sw = W * v.base * v.z, sh = H * v.base * v.z;
     v.x = sw <= v.vw ? (v.vw - sw) / 2 : Math.min(0, Math.max(v.vw - sw, v.x));
     v.y = sh <= v.vh ? (v.vh - sh) / 2 : Math.min(0, Math.max(v.vh - sh, v.y));
-    st.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.z})`;
+    // Zoom by resizing the stage (not a CSS scale): a scaled layer is rasterized at fit size and gets blurry
+    // when zoomed in on a phone; a bigger canvas box is drawn from the full-resolution frame and stays sharp.
+    st.style.width = `${sw}px`;
+    st.style.height = `${sh}px`;
+    st.style.transform = `translate3d(${Math.round(v.x)}px, ${Math.round(v.y)}px, 0)`;
     viewport.current?.style.setProperty('--rd-img-bottom', `${v.y + sh}px`);
-    if (cursor.current) cursor.current.style.transform = `translate(-1px, -1px) scale(${1 / v.z})`;
+    if (cursor.current) cursor.current.style.transform = 'translate(-1px, -1px)';
   }, []);
   const layout = useCallback(() => {
     const vp = viewport.current, st = stage.current;
@@ -192,8 +210,6 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     const { W, H } = dims.current;
     v.vw = vp.clientWidth || 1; v.vh = vp.clientHeight || 1;
     v.base = Math.min(v.vw / W, v.vh / H);
-    st.style.width = `${W * v.base}px`;
-    st.style.height = `${H * v.base}px`;
     apply();
   }, [apply]);
   const maxZoom = () => Math.max(4, 2 / view.current.base);
@@ -273,6 +289,29 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
       claudeBusy.current = false; setClaudeRecent(false); ccur.current?.end();
     }, 4000);
   }, []);
+  const onMon = useRef<(e: { mon?: Mon[]; secure?: boolean }) => void>(() => undefined);
+  onMon.current = (e) => {
+    const list = Array.isArray(e.mon) ? e.mon : [];
+    monsRef.current = list; setMons(list); setSecure(!!e.secure); secureRef.current = !!e.secure;
+    if (list.length > 1 && screenRef.current && !list.some((m) => m.id === screenRef.current)) {
+      // the chosen monitor went away: back to all screens
+      screenRef.current = 0; setScreen(0); void post({ screen: 0, key: true });
+      setToast({ text: 'Dat scherm is niet meer beschikbaar, alle schermen getoond' });
+    } else if (list.length > 1 && screenRef.current && !appliedScreen.current) {
+      void post({ screen: screenRef.current, key: true });
+    }
+    if (list.length > 1) appliedScreen.current = true;
+  };
+  const appliedScreen = useRef(false);
+  const onRemoteClip = useRef<(s: string) => void>(() => undefined);
+  onRemoteClip.current = (t) => {
+    if (!t || !syncRef.current) return;
+    setRemoteClip(t);
+    navigator.clipboard?.writeText(t).then(
+      () => setToast({ text: 'Klembord van ' + (d.display_name || d.name) + ' gekopieerd' }),
+      () => setToast({ text: 'Klembord van ' + (d.display_name || d.name) + ' ontvangen', action: 'Kopieer', fn: () => void navigator.clipboard?.writeText(t).catch(() => undefined) }),
+    );
+  };
   const onClaude = useRef<(e: { t: string; x?: number; y?: number }) => void>(() => undefined);
   onClaude.current = (e) => {
     claudeBusy.current = true; setClaudeRecent(true);
@@ -338,6 +377,8 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
                 if (st.status === 'live') setStalled(false);
                 if (st.status === 'tabs') setNas(st as unknown as typeof nas);
                 if (st.status === 'cursor' && canvas.current) canvas.current.style.cursor = /^[a-z-]+$/.test(String((st as { c?: string }).c)) ? String((st as { c?: string }).c) : 'default';
+                if (st.status === 'mon') onMon.current(st as unknown as { mon?: Mon[]; secure?: boolean });
+                if (st.status === 'clip') onRemoteClip.current(String((st as { s?: string }).s ?? ''));
                 if (st.status === 'claude') onClaude.current(st as unknown as { t: string; x?: number; y?: number });
                 continue;
               }
@@ -408,6 +449,30 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     }, 1000);
     return () => clearInterval(t);
   }, []);
+
+  // clipboard sync and screen choice: remembered, sent to the agent once the session is live
+  useEffect(() => {
+    try {
+      const sc = Number(localStorage.getItem(`rd-screen-${d.id}`) || 0);
+      screenRef.current = Number.isFinite(sc) ? sc : 0; setScreen(screenRef.current);
+      const sy = localStorage.getItem('rd-clip-sync') !== '0';
+      syncRef.current = sy; setClipSync(sy);
+    } catch { /* storage blocked */ }
+  }, [d.id]);
+  useEffect(() => { if (phase === 'live' && !isNas) void post({ sync: syncRef.current }); }, [phase, post, isNas]);
+  const changeSync = (v: boolean) => {
+    syncRef.current = v; setClipSync(v);
+    try { localStorage.setItem('rd-clip-sync', v ? '1' : '0'); } catch { /* ignore */ }
+    void post({ sync: v });
+  };
+  const changeScreen = (n: number) => {
+    if (n === screenRef.current) return;
+    screenRef.current = n; setScreen(n);
+    try { localStorage.setItem(`rd-screen-${d.id}`, String(n)); } catch { /* ignore */ }
+    const cv = canvas.current;
+    if (cv) { cv.classList.remove('rd-canvas-sw'); void cv.offsetWidth; cv.classList.add('rd-canvas-sw'); }
+    void post({ screen: n, key: true });
+  };
 
   // input batches
   useEffect(() => {
@@ -520,6 +585,13 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     const onFocus = () => { reset(); setKbd(true); setKeysBar(true); };
     const onBlur = () => setKbd(false);
     reset();
+    const onPasteKbd = (e: ClipboardEvent) => {
+      const t = e.clipboardData?.getData('text/plain');
+      if (isNas || !t) return;
+      e.preventDefault(); reset();
+      sendClipRef.current('paste', t, { delay: 8, enter: false });
+    };
+    el.addEventListener('paste', onPasteKbd);
     el.addEventListener('input', onInput);
     el.addEventListener('compositionstart', onCS);
     el.addEventListener('compositionend', onCE);
@@ -528,7 +600,7 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     el.addEventListener('blur', onBlur);
     return () => {
       el.removeEventListener('input', onInput); el.removeEventListener('compositionstart', onCS); el.removeEventListener('compositionend', onCE);
-      el.removeEventListener('keydown', onKey); el.removeEventListener('focus', onFocus); el.removeEventListener('blur', onBlur);
+      el.removeEventListener('paste', onPasteKbd); el.removeEventListener('keydown', onKey); el.removeEventListener('focus', onFocus); el.removeEventListener('blur', onBlur);
     };
   }, [sendKey, sendText]);
 
@@ -539,6 +611,8 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     const skip = (e: KeyboardEvent) => (e.target as HTMLElement)?.closest?.('[data-rd-toolbar],[data-rd-kbd]');
     const down = (e: KeyboardEvent) => {
       if (!controlRef.current || skip(e) || !e.code) return;
+      // Ctrl/Cmd+V with clipboard sync on: the paste event below sends your clipboard text
+      if (!isNas && syncRef.current && (ctrlIsCmd ? e.metaKey : e.ctrlKey) && e.code === 'KeyV') { pasteKeys.current.add(e.code); return; }
       e.preventDefault();
       // NAS browser: printable keys go as text, so any keyboard layout types the right character
       if (isNas && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { textKeys.current.add(e.code); push({ t: 'text', s: e.key }); return; }
@@ -548,6 +622,7 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     };
     const up = (e: KeyboardEvent) => {
       if (!controlRef.current || skip(e) || !e.code) return;
+      if (pasteKeys.current.delete(e.code)) return;
       e.preventDefault();
       if (textKeys.current.delete(e.code)) return;
       const c = physCode(e.code);
@@ -555,10 +630,18 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
       push({ t: 'k', c, down: false });
     };
     const release = () => { for (const c of pressed.current) push({ t: 'k', c, down: false }); pressed.current.clear(); };
+    const paste = (e: ClipboardEvent) => {
+      if (isNas || !controlRef.current || !syncRef.current || skip(e as unknown as KeyboardEvent)) return;
+      const t = e.clipboardData?.getData('text/plain');
+      if (!t) return;
+      e.preventDefault();
+      sendClipRef.current('paste', t, { delay: 8, enter: false });
+    };
     el.addEventListener('keydown', down);
     el.addEventListener('keyup', up);
+    el.addEventListener('paste', paste);
     window.addEventListener('blur', release);
-    return () => { el.removeEventListener('keydown', down); el.removeEventListener('keyup', up); window.removeEventListener('blur', release); };
+    return () => { el.removeEventListener('keydown', down); el.removeEventListener('keyup', up); el.removeEventListener('paste', paste); window.removeEventListener('blur', release); };
   }, [push, isNas]);
 
   useEffect(() => { root.current?.focus(); }, []);
@@ -654,7 +737,7 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
       const dx = e.clientX - p.x, dy = e.clientY - p.y;
       p.x = e.clientX; p.y = e.clientY;
       if (g.kind === 'one') {
-        if (!g.moved && Math.hypot(p.x - p.sx, p.y - p.sy) > 8) { g.moved = true; if (g.lp) clearTimeout(g.lp); }
+        if (!g.moved && Math.hypot(p.x - p.sx, p.y - p.sy) > 12) { g.moved = true; if (g.lp) clearTimeout(g.lp); }
         if (!g.moved || g.long) return;
         const v = view.current;
         if (!controlRef.current || (modeRef.current === 'direct' && v.z > 1.01)) { v.x += dx; v.y += dy; apply(); return; }
@@ -713,6 +796,17 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
       g = pts.size ? { ...g, kind: 'done' } : null;
     };
 
+    // Phones: no text selection, magnifier, callout or page zoom on the remote screen, otherwise a long press
+    // (right click) is cancelled by the browser (pointercancel) and a pinch zooms the whole page (blurry).
+    const onStage = (t: EventTarget | null) => !!t && !!stage.current?.contains(t as Node);
+    const noNative = (e: Event) => { if (onStage(e.target)) e.preventDefault(); };
+    const noGesture = (e: Event) => e.preventDefault();
+    vp.addEventListener('touchstart', noNative, { passive: false });
+    vp.addEventListener('touchmove', noNative, { passive: false });
+    vp.addEventListener('contextmenu', noGesture);
+    vp.addEventListener('selectstart', noGesture);
+    vp.addEventListener('gesturestart', noGesture as EventListener);
+    vp.addEventListener('gesturechange', noGesture as EventListener);
     vp.addEventListener('pointerdown', down, { passive: false });
     vp.addEventListener('pointermove', move, { passive: false });
     vp.addEventListener('pointerup', up);
@@ -720,6 +814,9 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     return () => {
       vp.removeEventListener('pointerdown', down); vp.removeEventListener('pointermove', move);
       vp.removeEventListener('pointerup', up); vp.removeEventListener('pointercancel', up);
+      vp.removeEventListener('touchstart', noNative); vp.removeEventListener('touchmove', noNative);
+      vp.removeEventListener('contextmenu', noGesture); vp.removeEventListener('selectstart', noGesture);
+      vp.removeEventListener('gesturestart', noGesture as EventListener); vp.removeEventListener('gesturechange', noGesture as EventListener);
     };
   }, [apply, zoomAt, push, click]);
 
@@ -761,12 +858,19 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     setBusy('');
   }
 
-  function typeText() {
-    if (!text) return;
-    for (let i = 0; i < text.length; i += 2000) queue.current.push({ t: 'text', s: text.slice(i, i + 2000) });
-    setText(''); setTyping(false);
+  const flashPasted = () => { setPasted(true); setTimeout(() => setPasted(false), 1200); };
+  const sendClip: ClipSend = (mode, t, o) => {
+    if (mode === 'paste' && !secureRef.current) {
+      queue.current.push({ t: 'clip', s: t.slice(0, CLIP_MAX), paste: true });
+    } else {
+      for (let k = 0; k < t.length; k += 2000) queue.current.push({ t: 'text', s: t.slice(k, k + 2000), d: o.delay });
+      if (o.enter) queue.current.push({ t: 'k', c: 'Enter', down: true }, { t: 'k', c: 'Enter', down: false });
+    }
+    setTyping(false); flashPasted();
     root.current?.focus();
-  }
+  };
+
+  sendClipRef.current = sendClip;
 
   function toggleKeyboard() {
     const el = kbdInput.current;
@@ -793,7 +897,8 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
   }));
   const more: MenuItem[] = [
     ...(isMac || isNas ? [] : [{ label: 'Ctrl+Alt+Del', disabled: !live || busy === 'sas', onClick: () => void sas() }]),
-    { label: 'Tekst plakken', detail: 'Bijvoorbeeld een wachtwoord uit je kluis', disabled: !live || !control, onClick: () => setTyping(true) },
+    { label: 'Klembord', detail: 'Plakken, typen of tekst van de pc ophalen', disabled: !live || !control, onClick: () => setTyping(true) },
+    ...(mons.length > 1 ? [{ label: 'Scherm', items: [{ label: `Alle schermen${screen === 0 ? ' (actief)' : ''}`, onClick: () => changeScreen(0) }, ...mons.map((m) => ({ label: `Scherm ${m.id}${m.primary ? ' (hoofd)' : ''} ${m.w}x${m.h}${screen === m.id ? ' (actief)' : ''}`, onClick: () => changeScreen(m.id) }))] }] : []),
     ...(compact ? [{ label: keysBar ? 'Toetsenbalk verbergen' : 'Toetsenbalk', detail: isMac ? 'Esc, Tab, Cmd, Option, pijltjes, F-toetsen' : 'Esc, Tab, Ctrl, Alt, Win, pijltjes, F-toetsen', disabled: !control, onClick: () => setKeysBar((k) => !k) }] : []),
     { label: 'Kwaliteit', items: qualityItems },
     ...(touch ? [{ label: 'Uitleg gebaren', onClick: () => setHint(true) }] : []),
@@ -908,9 +1013,10 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
       {!compact && (
         <div data-rd-toolbar className="flex items-center gap-1 px-2 py-1.5 border-b border-white/10 text-sm" style={{ background: 'var(--g-bg-base, #111)' }}>
           {pil(false)}
+          {secure && live && <span className="rd-pil rd-secure" role="status">Beveiligd scherm</span>}
           <span className="font-semibold text-(--text) truncate min-w-0 max-w-[16rem] mx-2.5">{title}</span>
           <span className="hidden md:inline text-xs text-(--muted) truncate ml-2.5 tabular-nums">
-            {live ? `${size ? `${size.w * scaleRef.current}x${size.h * scaleRef.current} \u00b7 ` : ''}${stats.fps} fps \u00b7 ${stats.kbps} kB/s` : msg}
+            {live ? `${mons.length > 1 && screen ? `Scherm ${screen} \u00b7 ` : ''}${size ? `${size.w * scaleRef.current}x${size.h * scaleRef.current} \u00b7 ` : ''}${stats.fps} fps \u00b7 ${stats.kbps} kB/s` : msg}
           </span>
           <div className="flex-1" />
           <div className={clsx('rd-seg', control && 'bed')} role="group" aria-label="Modus">
@@ -921,11 +1027,12 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
           {sep}
           <div className="flex items-center gap-0.5">
             <button className={clsx(ib, keysBar && ibOn)} disabled={!control} onClick={() => setKeysBar((k) => !k)} title="Toetsen" aria-label="Toetsen"><Icon name="keyboard" /></button>
-            <button className={ib} disabled={!live || !control} onClick={() => setTyping(true)} title="Tekst plakken" aria-label="Tekst plakken"><Icon name="clipboard" /></button>
+            <button className={ib} disabled={!live || !control} onClick={() => setTyping((t) => !t)} title="Klembord" aria-label="Klembord" aria-expanded={typing}><Icon name={pasted ? 'check' : 'clipboard'} /></button>
             {!isMac && !isNas && <button className={ib} disabled={!live || busy === 'sas'} onClick={() => void sas()} title="Ctrl+Alt+Del" aria-label="Ctrl+Alt+Del"><Icon name="lock" /></button>}
           </div>
           {sep}
           <div className="flex items-center gap-0.5">
+            {mons.length > 1 && <ScreenButton mons={mons} screen={screen} onPick={changeScreen} className={ib} />}
             <Menu label={<Icon name="gauge" />} caret={false} title="Kwaliteit" items={qualityItems} align="right" buttonClass={ib} />
             <button className={clsx(ib, oneToOne && ibOn)} onClick={toggleOneToOne} title={oneToOne ? 'Passend maken' : 'Ware grootte'} aria-label="Ware grootte"><span className="rd-badge11">1:1</span></button>
             <button className={ib} onClick={() => void fullscreen()} title="Volledig scherm" aria-label="Volledig scherm"><Icon name="fullscreen" /></button>
@@ -940,7 +1047,7 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
       {!compact && nasBar}
 
       <div className="flex-1 min-h-0 flex relative">
-      <div ref={viewport} className="flex-1 min-w-0 relative overflow-hidden touch-none select-none">
+      <div ref={viewport} className="flex-1 min-w-0 relative overflow-hidden touch-none select-none [-webkit-touch-callout:none] [-webkit-user-select:none] [-webkit-tap-highlight-color:transparent]">
         <div ref={stage} className="absolute left-0 top-0 origin-top-left leading-[0]" style={{ willChange: 'transform' }}>
           <canvas ref={canvas} width={16} height={9} className={clsx('block w-full h-full', !control ? 'cursor-not-allowed' : !isNas && 'cursor-none')}
             style={isNas && !control ? { cursor: 'not-allowed' } : undefined}
@@ -967,7 +1074,7 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
         </div>
         {compact && (
           <div className="absolute pointer-events-none max-w-[70%]"
-            style={{ top: 'calc(env(safe-area-inset-top, 0px) + 14px)', left: 'calc(env(safe-area-inset-left, 0px) + 10px)' }}>{pil(true)}</div>
+            style={{ top: 'calc(env(safe-area-inset-top, 0px) + 14px)', left: 'calc(env(safe-area-inset-left, 0px) + 10px)' }}>{pil(true)}{secure && live && <span className="rd-pil rd-secure mini ml-1.5" role="status">Beveiligd scherm</span>}</div>
         )}
         {zoomed && (
           <button className="absolute right-2 top-2 rounded-full px-3 py-1.5 text-xs text-white bg-black/55 border border-white/15"
@@ -1051,19 +1158,11 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
         className="fixed left-0 bottom-0 w-px h-px opacity-0 -z-10 text-base" />
 
       {typing && (
-        <div data-rd-toolbar className="absolute inset-0 z-10 flex items-start justify-center p-4 pt-16 bg-black/50" onPointerDown={(e) => { if (e.target === e.currentTarget) setTyping(false); }}>
-          <div className="w-full max-w-sm rounded-xl border border-(--border) shadow-xl p-3 space-y-2" style={{ background: 'var(--g-bg-base, #111)' }}>
-            <p className="text-sm text-(--text)">Tekst plakken op {title}</p>
-            <textarea autoFocus value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Plak hier tekst of een wachtwoord" autoCapitalize="off" autoCorrect="off" spellCheck={false}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); typeText(); } if (e.key === 'Escape') setTyping(false); }}
-              className="w-full rounded-lg border border-(--border) bg-(--bg) px-2 py-1.5 text-base sm:text-sm text-(--text) outline-none font-mono" />
-            <div className="flex justify-end gap-2">
-              <button className={ghost} onClick={() => setTyping(false)}>Annuleren</button>
-              <button className={primary} disabled={!text} onClick={typeText}>Typen</button>
-            </div>
-          </div>
-        </div>
+        <ClipboardPanel title={title} secure={secure} remote={remoteClip} sync={clipSync} onSync={changeSync} sheet={compact}
+          onClose={() => { setTyping(false); root.current?.focus(); }} onSend={sendClip}
+          onCopyRemote={() => { void navigator.clipboard?.writeText(remoteClip).then(() => setToast({ text: 'Gekopieerd naar je klembord' }), () => undefined); }} />
       )}
+      {toast && <ClipToast key={toast.text} text={toast.text} action={toast.action} onAction={toast.fn} onGone={() => setToast(null)} />}
     </div>,
     document.body,
   );

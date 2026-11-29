@@ -107,7 +107,7 @@ function chownBack(paths: string[], uid: number, gid: number): void {
 function selfupdate(services: string[]): Promise<void> {
   // --force: the admin chose to update now; selfupdate detaches, so this returns right away
   return new Promise<void>((resolve, reject) => {
-    const p = spawn('selfupdate', ['--force', ...services], { env: { ...process.env, PROJECT_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn('selfupdate', ['--now', '--force', ...services], { env: { ...process.env, PROJECT_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
     let err = '';
     p.stderr.on('data', (d) => { err += d; });
     p.on('error', reject);

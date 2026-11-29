@@ -17,9 +17,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -36,16 +38,18 @@ type injector interface {
 }
 
 type inputEvent struct {
-	T    string `json:"t"`           // m move, d/u button, w wheel, k key, text
-	X    int    `json:"x,omitempty"` // 0..65535 over the whole virtual screen
-	Y    int    `json:"y,omitempty"`
-	B    int    `json:"b,omitempty"` // 0 left, 1 middle, 2 right
-	DX   int    `json:"dx,omitempty"`
-	DY   int    `json:"dy,omitempty"`
-	C    string `json:"c,omitempty"` // KeyboardEvent.code
-	Down bool   `json:"down,omitempty"`
-	S    string `json:"s,omitempty"`
-	By   string `json:"by,omitempty"` // "claude" when Claude sent it
+	T     string `json:"t"`           // m move, d/u button, w wheel, k key, text, clip (set clipboard, optionally paste)
+	X     int    `json:"x,omitempty"` // 0..65535 over the whole virtual screen
+	Y     int    `json:"y,omitempty"`
+	B     int    `json:"b,omitempty"` // 0 left, 1 middle, 2 right
+	DX    int    `json:"dx,omitempty"`
+	DY    int    `json:"dy,omitempty"`
+	C     string `json:"c,omitempty"` // KeyboardEvent.code
+	Down  bool   `json:"down,omitempty"`
+	S     string `json:"s,omitempty"`
+	D     int    `json:"d,omitempty"`     // text: milliseconds between characters (0 = as fast as possible)
+	Paste bool   `json:"paste,omitempty"` // clip: after setting the clipboard, press Ctrl+V (Cmd+V on macOS)
+	By    string `json:"by,omitempty"`    // "claude" when Claude sent it
 }
 
 type remoteCtl struct {
@@ -60,7 +64,20 @@ type remoteCtl struct {
 	Claude   bool         `json:"claude"`   // a session Claude started: the island says "Claude werkt mee"
 	Avatar   bool         `json:"avatar"`   // the operator has a photo: fetch it once from /avatar
 	Shot     int          `json:"shot"`     // screenshot for Claude, max width in pixels
+	Screen   int          `json:"screen"`   // 0 = all screens, 1..n = one monitor (cropped here)
+	Sync     bool         `json:"sync"`     // the viewer wants clipboard text from this device
 	Events   []inputEvent `json:"events"`
+	// everyone who watches the PC (newer servers; nil = not sent, use Name/Accent/Initials)
+	Viewers *[]viewer `json:"viewers"`
+}
+
+// viewer: one person watching, for the island on the PC (photo via /avatar?v=<id>)
+type viewer struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Initials string `json:"initials"`
+	Accent   string `json:"accent"`
+	Avatar   bool   `json:"avatar"`
 }
 
 type desktop struct {
@@ -76,6 +93,21 @@ type desktop struct {
 	avatarAsked atomic.Bool
 	stop        atomic.Bool
 	client      *http.Client
+	screen      atomic.Int32 // selected monitor, 0 = all
+	syncClip    atomic.Bool
+	vw, vh      atomic.Int32 // size of the whole virtual screen (before cropping)
+	mu          sync.Mutex
+	mons        []monInfo
+}
+
+// monInfo: a monitor, in pixels relative to the top-left corner of the virtual screen.
+type monInfo struct {
+	ID      int  `json:"id"`
+	X       int  `json:"x"`
+	Y       int  `json:"y"`
+	W       int  `json:"w"`
+	H       int  `json:"h"`
+	Primary bool `json:"primary"`
 }
 
 const tile = 64
@@ -118,6 +150,7 @@ func runDesktop(args []string) {
 	})
 	defer d.banner.close()
 	go d.inputLoop()
+	go d.auxLoop()
 	go watchEditable(&d.editing, &d.stop)
 	if err := d.captureLoop(); err != nil {
 		log.Printf("desktop %s: %v", *session, err)
@@ -139,6 +172,15 @@ func (d *desktop) applyCtl(c *remoteCtl) {
 		if c.Claude {
 			d.banner.claude()
 		}
+		if c.Viewers != nil {
+			for _, id := range d.banner.viewers(*c.Viewers) {
+				go func(id string) {
+					if b, err := d.fetch("/avatar?v=" + url.QueryEscape(id)); err == nil && len(b) > 0 {
+						d.banner.viewerAvatar(id, b)
+					}
+				}(id)
+			}
+		}
 		if c.Avatar && !d.avatarAsked.Swap(true) {
 			go func() {
 				if b, err := d.fetch("/avatar"); err == nil && len(b) > 0 {
@@ -153,6 +195,11 @@ func (d *desktop) applyCtl(c *remoteCtl) {
 	if c.Key {
 		d.wantKey.Store(true)
 	}
+	if int32(c.Screen) != d.screen.Load() && c.Screen >= 0 && c.Screen <= 32 {
+		d.screen.Store(int32(c.Screen))
+		d.wantKey.Store(true)
+	}
+	d.syncClip.Store(c.Sync)
 	if c.Quality >= 10 && c.Quality <= 95 {
 		d.quality.Store(int32(c.Quality))
 	}
@@ -212,6 +259,7 @@ func (d *desktop) inputLoop() {
 		fails = 0
 		d.applyCtl(c)
 		if len(c.Events) > 0 {
+			d.mapScreen(c.Events)
 			inj.begin()
 			for _, ev := range c.Events {
 				inj.apply(ev)
@@ -379,7 +427,7 @@ func (d *desktop) captureLoop() error {
 	}
 	defer cp.close()
 	const minGap = 66 * time.Millisecond // ~15 fps at most
-	var prev []byte
+	var prev, cropBuf []byte
 	pedit := false
 	pw, ph, pcx, pcy := 0, 0, -2, -2
 	lastSent := time.Time{}
@@ -397,6 +445,18 @@ func (d *desktop) captureLoop() error {
 		}
 		if mw := int(d.shotReq.Swap(0)); mw > 0 {
 			go d.sendShot(shotJPEG(pix, w, h, mw))
+		}
+		d.vw.Store(int32(w))
+		d.vh.Store(int32(h))
+		if m, ok := d.selected(); ok && m.X >= 0 && m.Y >= 0 && m.X+m.W <= w && m.Y+m.H <= h {
+			cropBuf = cropBGRA(cropBuf, pix, w, m)
+			pix, w, h = cropBuf, m.W, m.H
+			if cx >= 0 {
+				cx, cy = cx-m.X, cy-m.Y
+				if cx < 0 || cy < 0 || cx >= w || cy >= h {
+					cx, cy = -1, -1
+				}
+			}
 		}
 		key := d.wantKey.Swap(false) || w != pw || h != ph || prev == nil
 		var rects []rect
@@ -512,4 +572,129 @@ func desktopLogPath() string {
 		return filepath.Join(os.TempDir(), fmt.Sprintf("claude-agent-desktop-%d.log", os.Getuid()))
 	}
 	return filepath.Join(configDir(), "desktop.log")
+}
+
+// selected: the monitor the viewer picked, when there is more than one and the number still exists.
+func (d *desktop) selected() (monInfo, bool) {
+	n := int(d.screen.Load())
+	if n < 1 {
+		return monInfo{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.mons) < 2 || n > len(d.mons) {
+		return monInfo{}, false
+	}
+	return d.mons[n-1], true
+}
+
+// cropBGRA copies rectangle m out of a BGRA picture of width sw into dst (grown when needed).
+func cropBGRA(dst, src []byte, sw int, m monInfo) []byte {
+	need := m.W * m.H * 4
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	}
+	dst = dst[:need]
+	for y := 0; y < m.H; y++ {
+		copy(dst[y*m.W*4:(y+1)*m.W*4], src[((m.Y+y)*sw+m.X)*4:((m.Y+y)*sw+m.X+m.W)*4])
+	}
+	return dst
+}
+
+// mapScreen: the viewer sends mouse positions as 0..65535 over the picture it sees. With one monitor
+// selected that is only part of the virtual screen, so convert to 0..65535 over the whole virtual
+// screen. Claude's events already use the full screenshot, so they stay as they are.
+func (d *desktop) mapScreen(evs []inputEvent) {
+	m, ok := d.selected()
+	vw, vh := int(d.vw.Load()), int(d.vh.Load())
+	if !ok || vw <= 0 || vh <= 0 {
+		return
+	}
+	for i := range evs {
+		ev := &evs[i]
+		if ev.By == "claude" || (ev.T != "m" && ev.T != "d" && ev.T != "u") {
+			continue
+		}
+		ev.X = (m.X*65535 + ev.X*m.W) / vw
+		ev.Y = (m.Y*65535 + ev.Y*m.H) / vh
+	}
+}
+
+var clipMu sync.Mutex
+var lastClip string // last text we set or sent: no echo back and forth
+
+// auxLoop: everything besides pictures that flows from the device to the viewer: the monitor list, the
+// secure-desktop flag and clipboard text. The text is never logged.
+func (d *desktop) auxLoop() {
+	var sentMons []monInfo
+	sentSecure := false
+	first, armed := true, false
+	var stamp uint64
+	for !d.stop.Load() {
+		time.Sleep(300 * time.Millisecond)
+		secure := secureDesktop()
+		mons := listMonitors()
+		if len(mons) < 2 {
+			mons = nil
+		}
+		d.mu.Lock()
+		changedMons := len(mons) != len(sentMons)
+		for i := 0; !changedMons && i < len(mons); i++ {
+			changedMons = mons[i] != sentMons[i]
+		}
+		d.mons = mons
+		d.mu.Unlock()
+		if first || changedMons || secure != sentSecure {
+			first = false
+			sentMons, sentSecure = mons, secure
+			b, _ := json.Marshal(map[string]any{"mon": mons, "secure": secure})
+			if c, err := d.call("/aux", "application/json", b, 10*time.Second); err == nil {
+				d.applyCtl(c)
+			}
+		}
+		if !d.syncClip.Load() || secure {
+			armed = false
+			continue
+		}
+		if !armed {
+			// just switched on: what is on the clipboard now is not "new", remember it silently
+			armed = true
+			stamp = clipStamp()
+			if t, ok := clipRead(); ok {
+				clipMu.Lock()
+				lastClip = t
+				clipMu.Unlock()
+			}
+			continue
+		}
+		if st := clipStamp(); st != 0 {
+			if st == stamp {
+				continue
+			}
+			stamp = st
+		}
+		text, ok := clipRead()
+		if !ok || text == "" || len(text) > 100*1024 {
+			continue
+		}
+		clipMu.Lock()
+		same := text == lastClip
+		lastClip = text
+		clipMu.Unlock()
+		if same {
+			continue
+		}
+		b, _ := json.Marshal(map[string]any{"clip": text})
+		if c, err := d.call("/aux", "application/json", b, 10*time.Second); err == nil {
+			d.applyCtl(c)
+		}
+	}
+}
+
+// setClipboardText puts text on the clipboard of this device (from the viewer) and remembers it.
+func setClipboardText(s string) error {
+	clipMu.Lock()
+	lastClip = s
+	clipMu.Unlock()
+	return clipWrite(s)
 }

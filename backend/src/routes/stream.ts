@@ -1,7 +1,9 @@
+import { userFilesBlock } from '../services/userFiles';
 import { resumePlan, resumeMessage, type LastMessage } from '../services/resumePlan';
+import { mainCharacterBlock } from '../services/userCharacter';
 import { Router, Request, Response } from 'express';
 import { query } from '../db';
-import { accountEvents, earliestRoom, hasRoomElsewhere } from '../services/claudeAccounts';
+import { accountEvents, earliestRoom, hasRoomElsewhere, listAccounts } from '../services/claudeAccounts';
 import { requireAuth } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import { runTask, isRateLimitText, getAuthStatus, ConnectorConfig, AttachmentInfo, getUserWorkspace, getUserHomeDir, getValidAccessToken, ensureAdminProjectWorkspace } from '../services/claudeCode';
@@ -22,6 +24,15 @@ import { agentAutoResumeOn, scheduleResume as scheduleAgentResume, type AgentRes
 // Stop pressed: the queue waits until the user sends again. "Send now" aborts but keeps the queue going.
 const stoppedByUser = new Set<string>();
 const drainAfterAbort = new Set<string>();
+
+/** Stop the run of a conversation (also its inline agents: the whole process group) and cancel planned resumes. */
+export async function stopConversation(convId: string): Promise<boolean> {
+  const active = broker.getActiveTask(convId);
+  if (active) { stoppedByUser.add(convId); active.abort(); }
+  // limit resume and agent resumes: after Stop nothing continues by itself
+  await import('../services/scheduler').then((m) => m.cancelScheduledResume(convId)).catch(() => { /* nothing planned */ });
+  return !!active;
+}
 
 async function publishQueue(convId: string): Promise<void> {
   broker.publish(convId, 'queue', { items: await queue.listQueue(convId) });
@@ -84,6 +95,7 @@ export async function resumeAfterRestart(convIds: string[], deployConv: string |
         `SELECT DISTINCT ON (m.conversation_id) m.id, m.conversation_id, m.content, c.user_id
            FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.status != 'deleted'
           WHERE m.role = 'assistant' AND m.created_at > now() - interval '6 hours' AND m.content LIKE '%"ccAgentId"%'
+            AND COALESCE(m.metadata->>'stopped', '') <> 'true'
           ORDER BY m.conversation_id, m.created_at DESC`);
       for (const row of r.rows) {
         try {
@@ -185,15 +197,16 @@ async function lastQuestion(convId: string): Promise<string> {
   return q.length > 70 ? q.slice(0, 69).trimEnd() + '…' : q;
 }
 
-/** First sentence of the answer, as plain text. */
+/** Start of the answer as plain text: whole sentences up to ~200 chars. */
 function firstSentence(text: string): string {
-  const plain = text.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]+/g, '').replace(/\s+/g, ' ').trim();
-  const m = plain.match(/^(.{20,160}?[.!?])(\s|$)/);
-  const s = m ? m[1] : plain;
-  return s.length > 140 ? s.slice(0, 139).trimEnd() + '…' : s;
+  const plain = text.replace(/```[\s\S]*?```/g, ' ').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[#*_`>|]+/g, '').replace(/\s+/g, ' ').trim();
+  if (plain.length <= 200) return plain;
+  const cut = plain.slice(0, 200);
+  const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+  return end >= 40 ? cut.slice(0, end + 1) : cut.slice(0, 199).trimEnd() + '…';
 }
 
-/** Push for a finished answer: "Ik ben klaar met: <question>" plus the first sentence. Never throws. */
+/** Push for a finished answer: the start of the answer itself (fallback "Ik ben klaar met: <question>"). Never throws. */
 async function notifyAnswerReady(userId: string, convId: string, isSystemConv: boolean, text: string, failed = false): Promise<void> {
   try {
     const r = await query<{ title: string | null; on: boolean | null }>("SELECT title, (metadata->>'push_on')::boolean AS on FROM conversations WHERE id = $1", [convId]);
@@ -203,8 +216,9 @@ async function notifyAnswerReady(userId: string, convId: string, isSystemConv: b
     const first = firstSentence(text);
     await sendPushToUser(userId, {
       title: isSystemConv ? 'Admin-chat' : (r.rows[0]?.title || 'Claude'),
-      body: first ? `${lead}\n${first}` : lead,
+      body: failed ? (first ? `${lead}\n${first}` : lead) : (first || lead),
       url: isSystemConv ? '/settings/adminprompt' : `/chat/${convId}`,
+      conversationId: convId,
       tag: `conv-${convId}`,
     }, { onlyAway: true });
   } catch (e) { console.error('[push] answer notification failed:', e); }
@@ -241,7 +255,7 @@ async function pushToOthers(projectId: string, projectName: string, convId: stri
     const t = (await query<{ title: string | null }>('SELECT title FROM conversations WHERE id = $1', [convId])).rows[0]?.title;
     const body = message.replace(/\s+/g, ' ').trim().slice(0, 140);
     await Promise.all(members.filter((m) => m.id !== fromId).map((m) => sendPushToUser(m.id, {
-      title: `${fromName} in ${projectName}`, body: t ? `${t}: ${body}` : body, url: `/chat/${convId}`, tag: `shared-${convId}`,
+      title: `${fromName} in ${projectName}`, body: t ? `${t}: ${body}` : body, url: `/chat/${convId}`, conversationId: convId, tag: `shared-${convId}`,
     }, { onlyAway: true })));
   } catch (e) { console.error('[push] shared notification failed:', e); }
 }
@@ -419,6 +433,8 @@ export interface StartRunOptions {
   auto?: 'resume' | 'limit' | 'task' | 'agent' | 'delegation';
   /** The user replies to an earlier message: quote goes to Claude and is stored in metadata.reply_to */
   replyTo?: ReplyQuote;
+  /** The agent that answers this turn as the main thread (Telegram agent bot): connector and M365 rights follow this agent, not every agent of the bot */
+  agentId?: string;
 }
 
 /**
@@ -500,6 +516,12 @@ async function prepareAndRun(
     } catch (e) { console.error('[stream] delegation report failed:', e); }
   }
 
+  // first run after a session reset: new session, so point Claude at the memory it filled before the reset
+  if (!sessionId && (conv.metadata as { fresh_after_reset?: boolean }).fresh_after_reset && o.auto !== 'resume') {
+    const { RESET_NOTE } = await import('../services/sessionReset');
+    promptPrefix = [RESET_NOTE, promptPrefix].filter(Boolean).join('\n\n');
+    await query("UPDATE conversations SET metadata = metadata - 'fresh_after_reset' WHERE id = $1", [conv.id]).catch(() => {});
+  }
   if (sharedProject && project) {
     try {
       promptPrefix = [await sharedChatContext(conv.id, o.userId, askerName, !!sessionId), promptPrefix].filter(Boolean).join('\n\n');
@@ -541,16 +563,19 @@ async function prepareAndRun(
 
   // connectors limited to chosen agents (config.agent_ids): only for the owner's main Claude and those agents
   let runAgents: string[] = [];
+  const m365Denied: Array<{ name: string; config: Record<string, unknown> }> = [];
   {
     const { runAgentIds, connectorAllowed } = await import('../services/ninjaone');
-    runAgents = await runAgentIds(meta as Record<string, unknown>);
+    runAgents = o.agentId ? [o.agentId] : await runAgentIds(meta as Record<string, unknown>);
     connResult.rows = connResult.rows.filter(c => connectorAllowed(c.config ?? {}, runAgents));
     // Microsoft 365 is opt-in per agent (config.agent_access: agent id -> 'read' | 'write'; no entry = no access).
     // The owner's own main Claude (no agent in the run) keeps full access.
     connResult.rows = connResult.rows.filter((c) => {
       if (c.type !== 'm365') return true;
       const agents = c.agent_id ? [c.agent_id] : runAgents;
-      return m365RunMode(c.config?.agent_access, agents) !== null;
+      const ok = m365RunMode(c.config?.agent_access, agents) !== null;
+      if (!ok) m365Denied.push({ name: c.name, config: c.config ?? {} });
+      return ok;
     });
   }
 
@@ -562,6 +587,8 @@ async function prepareAndRun(
       ? (() => { try { return JSON.parse(decrypt(c.credentials_enc!)) as Record<string, unknown>; } catch { return {}; } })()
       : {},
   }));
+  // M365 tenants this agent may not use: no token, but a clear note (and the stale token file is removed)
+  for (const d of m365Denied) connectors.push({ name: d.name, type: 'm365', config: { ...d.config, m365Denied: true }, credentials: {} });
   // Microsoft 365: trade the stored refresh token for a fresh Graph access token for this run
   // Rights per agent (config.agent_access): an agent set to "read" gets a token with only read rights
   await Promise.all(connResult.rows.map(async (row, i) => {
@@ -617,15 +644,39 @@ async function prepareAndRun(
     }
   }));
 
-  // iCloud mail: Claude gets a per-run proxy token, never the app password
+  // Microsoft 365 (app): Claude gets a per-run proxy token, never the client secret
   await Promise.all(connResult.rows.map(async (row, i) => {
-    if (row.type !== 'icloud') return;
+    if (row.type !== 'm365app') return;
+    try {
+      const { issueM365appToken } = await import('../services/m365app');
+      connectors[i].credentials = { token: await issueM365appToken(row.owner_id, row.id) };
+    } catch (err) {
+      connectors[i].credentials = {};
+      console.error('[stream] m365app token failed:', err);
+    }
+  }));
+
+  // iCloud / Gmail (IMAP): Claude gets a per-run proxy token, never the app password
+  await Promise.all(connResult.rows.map(async (row, i) => {
+    if (row.type !== 'icloud' && row.type !== 'gmail' && row.type !== 'imap') return;
     try {
       const { issueIcloudToken } = await import('../services/icloud');
       connectors[i].credentials = { token: await issueIcloudToken(row.owner_id, row.id) };
     } catch (err) {
       connectors[i].credentials = {};
       console.error('[stream] icloud token failed:', err);
+    }
+  }));
+
+  // Outlook.com (Graph, personal account): per-run proxy token, never a Microsoft token
+  await Promise.all(connResult.rows.map(async (row, i) => {
+    if (row.type !== 'outlook') return;
+    try {
+      const { issueOutlookToken } = await import('../services/outlook');
+      connectors[i].credentials = { token: await issueOutlookToken(row.owner_id, row.id) };
+    } catch (err) {
+      connectors[i].credentials = {};
+      console.error('[stream] outlook token failed:', err);
     }
   }));
 
@@ -668,7 +719,7 @@ async function prepareAndRun(
     } else {
     // personal memory (database, per user) rides along: a small core here, the rest Claude searches
     connectors.push({ name: 'Gedeelde kennis', type: 'lessons',
-      config: { lessons: await lessonsFor(types), memory: await memoryCore(o.userId), budgetTokens: await getBudget(o.userId) },
+      config: { lessons: await lessonsFor(types), memory: await memoryCore(o.userId), budgetTokens: await getBudget(o.userId), instructions: (await (await import('../services/learning')).getSettings(o.userId)).instructions },
       credentials: { token: await issueLessonToken(o.userId), memoryToken: await issueMemoryToken(o.userId) } });
     }
   } catch (err) {
@@ -697,10 +748,10 @@ async function prepareAndRun(
   // Live list: a new conversation gets a provisional title from the first message right away (the AI title
   // follows after the run), and every open client refreshes its preview line without a reload.
   {
-    const convMeta = conv.metadata as { delegation_id?: string; isSystem?: boolean };
+    const convMeta = conv.metadata as { delegation_id?: string; isSystem?: boolean; task_id?: string };
     const firstLine = userMessage.trim().replace(/\s+/g, ' ');
     let titled = false;
-    if (!convMeta.delegation_id && !convMeta.isSystem && firstLine) {
+    if (!convMeta.delegation_id && !convMeta.isSystem && !convMeta.task_id && firstLine) {
       const provisional = firstLine.slice(0, 80) + (firstLine.length > 80 ? '…' : '');
       const r = await query(
         `UPDATE conversations SET title = $1 WHERE id = $2 AND (title IS NULL OR btrim(title) IN ('', 'Nieuw gesprek', 'New conversation')) RETURNING id`,
@@ -750,8 +801,12 @@ async function prepareAndRun(
       let textContent: string | undefined;
       if (!isImage) {
         try {
-          const raw = readFileSync(filePath, 'utf-8');
-          textContent = raw.length > 60000 ? raw.slice(0, 60000) + '\n[... afgekapt ...]' : raw;
+          // binary files (PDF, Office, zip): no inline text, Claude reads them via the path (null bytes break the CLI args)
+          const buf = readFileSync(filePath);
+          if (!buf.subarray(0, 8000).includes(0) && !/^(application\/(pdf|zip|octet-stream|vnd\.)|audio\/|video\/)/.test(att.mime_type)) {
+            const raw = buf.toString('utf-8');
+            textContent = raw.length > 60000 ? raw.slice(0, 60000) + '\n[... afgekapt ...]' : raw;
+          }
         } catch { /* can't read */ }
       }
       attachmentInfos.push({ path: filePath, originalName: att.original_name, mimeType: att.mime_type, isImage, textContent });
@@ -783,7 +838,8 @@ async function prepareAndRun(
     userMessage,
     assistantMsgId,
     reserved,
-    appendSystemPrompt: o.appendSystemPrompt,
+    // the user's own character (soul, tone, emotion) for the main Claude; runs that are an agent (workplace, agent bot, task with agent) keep the agent's own
+    appendSystemPrompt: [!o.agentId && !runAgents.length ? await mainCharacterBlock(o.userId) : '', !o.agentId && !runAgents.length ? await userFilesBlock(o.userId) : '', o.appendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
     push: o.push,
     promptPrefix,
   });
@@ -978,9 +1034,7 @@ streamRouter.post('/:id/stream/stop', async (req: Request, res: Response, next) 
   try {
     const conv = await getConversation(String(req.params.id), req.user!.userId);
     if (!conv) throw new AppError(404, 'Gesprek niet gevonden');
-    const active = broker.getActiveTask(conv.id);
-    if (active) { stoppedByUser.add(conv.id); active.abort(); }
-    res.status(200).json({ stopped: !!active });
+    res.status(200).json({ stopped: await stopConversation(conv.id) });
   } catch (err) {
     next(err);
   }
@@ -1046,6 +1100,8 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   let limitMessage = '';
   let doneCostUsd: number | undefined;
   let doneInputTokens = 0;
+  const usageOut = new Map<string, number>(); let usageFirst = 0; let usageCalls = 0;
+  const agentUse = new Map<string, { out: Map<string, number>; peak: number }>();
   let doneOutputTokens = 0;
   let doneCacheRead = 0;
   let doneCacheCreation = 0;
@@ -1226,6 +1282,25 @@ async function runConversationTask(args: RunArgs): Promise<void> {
         // not shown yet: the run may continue on another account (see the failover below)
         limitMessage = typeof ev.message === 'string' ? ev.message : '';
         break;
+      case 'usage': {
+        // live token meter: first call = size of the prompt incl. history, later calls = context growth, output = total written
+        if (ev.agent) {
+          const a = agentUse.get(String(ev.agent)) ?? { out: new Map<string, number>(), peak: 0 };
+          const k = String(ev.msgId || `n${a.out.size}`);
+          a.out.set(k, Math.max(a.out.get(k) ?? 0, Number(ev.output) || 0));
+          a.peak = Math.max(a.peak, Number(ev.context) || 0);
+          agentUse.set(String(ev.agent), a);
+          const agents = [...agentUse].map(([name, v]) => ({ name, output: [...v.out.values()].reduce((x, y) => x + y, 0), context: v.peak, calls: v.out.size }));
+          broker.publish(conv.id, 'usage', { agents });
+          break;
+        }
+        const id = String(ev.msgId || `n${usageOut.size}`);
+        if (!usageOut.has(id)) { usageCalls += 1; if (!usageFirst) usageFirst = Number(ev.context) || 0; }
+        usageOut.set(id, Math.max(usageOut.get(id) ?? 0, Number(ev.output) || 0));
+        let out = 0; for (const v of usageOut.values()) out += v;
+        broker.publish(conv.id, 'usage', { context: Number(ev.context) || 0, first: usageFirst, output: out, calls: usageCalls });
+        break;
+      }
       case 'prompt_suggestion':
         if (typeof ev.suggestion === 'string') broker.publish(conv.id, 'prompt_suggestion', { suggestion: ev.suggestion });
         break;
@@ -1262,7 +1337,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   const SWITCH_NOTE = 'Ik doe even een snelle wissel naar mijn andere account: de tokens voor deze sessie zijn bijna op. Ik ga gewoon verder.';
   const CONTINUE_PROMPT = 'Je werd net onderbroken door een gebruikslimiet. Ga verder met mijn vorige vraag, precies waar je gebleven was.';
   // admin chat and its workplaces get every connector of the admin (also ssh, ftp, smb, sudo, m365), same as a normal chat
-  const ADMIN_RUN_TYPES: string[] = ['devices', 'github', 'lessons', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'ssh', 'sftp', 'ftp', 'smb', 'git', 'm365', 'sudo', 'python'];
+  const ADMIN_RUN_TYPES: string[] = ['devices', 'github', 'lessons', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'm365app', 'ssh', 'sftp', 'ftp', 'smb', 'git', 'm365', 'sudo', 'python'];
   if (isSystemConv) {
     const skipped = connectors.filter(c => !ADMIN_RUN_TYPES.includes(c.type) && c.type !== 'messenger');
     if (skipped.length) console.log(`[stream] admin-run ${conv.id}: niet meegegeven ${skipped.map(c => `${c.type}:${c.name}`).join(', ')}`);
@@ -1272,7 +1347,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
     const onEv = (ev: unknown) => handleEvent(ev as { type: string; [key: string]: unknown });
     const result = isSystemConv
       ? await runTask(userId, message, sid, onEv, abort.signal, connectors.filter(c => ADMIN_RUN_TYPES.includes(c.type)), ensureAdminProjectWorkspace(userId, language ?? 'nl', !!(conv.metadata as { delegation_id?: string }).delegation_id),
-          language, first ? attachmentInfos : [], effectiveModel, { privileged: true, conversationId: conv.id, werkplek: !!(conv.metadata as { delegation_id?: string }).delegation_id, promptSuggestions })
+          language, first ? attachmentInfos : [], effectiveModel, { privileged: true, appendSystemPrompt: args.appendSystemPrompt, conversationId: conv.id, werkplek: !!(conv.metadata as { delegation_id?: string }).delegation_id, promptSuggestions })
       : await runTask(userId, message, sid, onEv, abort.signal, connectors, undefined,
           language, first ? attachmentInfos : [], effectiveModel, { appendSystemPrompt: args.appendSystemPrompt, conversationId: conv.id, project: args.project, readOnly: !!(conv.metadata as { federation_consult?: string }).federation_consult, promptSuggestions });
     if (args.project?.shared) fixSharedProjectPerms(args.project.id, args.project.shared.gid);
@@ -1292,7 +1367,9 @@ async function runConversationTask(args: RunArgs): Promise<void> {
 
   try {
     newSessionId = await attempt(args.promptPrefix ? `${args.promptPrefix}\n\n${userMessage}` : userMessage, sessionId, true);
-    if (limitHit && !abort.signal.aborted && await hasRoomElsewhere(userId)) {
+    // switch on as long as another linked account has room (each full account is locked by markLimited),
+    // so a third or later account is used too; at most once per account
+    for (let tries = listAccounts(userId).length - 1; tries > 0 && limitHit && !abort.signal.aborted && await hasRoomElsewhere(userId); tries--) {
       limitHit = false;
       dropLimitTraces();
       // UI #26: a quiet line in the history ("Gewisseld om 14:05"); the live note comes from account_switch
@@ -1387,8 +1464,8 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   } else {
     try {
       await query(
-        `UPDATE messages SET content = $1, metadata = metadata - 'streaming' WHERE id = $2`,
-        [finalContent, assistantMsgId],
+        `UPDATE messages SET content = $1, metadata = (metadata - 'streaming') || $3::jsonb WHERE id = $2`,
+        [finalContent, assistantMsgId, JSON.stringify(abort.signal.aborted && stoppedByUser.has(conv.id) ? { stopped: true } : {})],
       );
     } catch (e) { console.error('[stream] final UPDATE failed:', e); }
   }
@@ -1404,8 +1481,8 @@ async function runConversationTask(args: RunArgs): Promise<void> {
       ).catch((e) => console.error('[stream] Failed to update session_id:', e));
     }
 
-    // Auto-title on first exchange (skip system conversations and workplaces — they keep their fixed title)
-    if (!isSystemConv && !(conv.metadata as { delegation_id?: string }).delegation_id) {
+    // Auto-title on first exchange (skip system conversations, workplaces and task conversations — they keep their fixed title)
+    if (!isSystemConv && !(conv.metadata as { delegation_id?: string }).delegation_id && !(conv.metadata as { task_id?: string }).task_id) {
       try {
         const msgCount = await query('SELECT COUNT(*) FROM messages WHERE conversation_id = $1', [conv.id]);
         if (parseInt((msgCount.rows[0] as { count: string }).count, 10) <= 2) {

@@ -220,6 +220,7 @@ authRouter.put('/me', requireAuth, async (req: Request, res: Response, next) => 
         bg_motion: z.boolean().optional(),
         remote_notice: z.boolean().optional(),
         prompt_suggestions: z.boolean().optional(),
+        token_meter: z.boolean().optional(),
         render_hosts: z.string().max(4000).optional(),
       }).optional(),
     });

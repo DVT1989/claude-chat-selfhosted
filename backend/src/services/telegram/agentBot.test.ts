@@ -1,7 +1,7 @@
 // node --test dist/services/telegram/agentBot.test.js: pure logic, no network, no database.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createAgentBot, cleanAgentAnswer, agentChatPrompt, parseMention, AGENT_TEXT, type AgentBotDeps, type AgentInfo, type ChatterInfo, type Coordination } from './agentBot';
+import { createAgentBot, cleanAgentAnswer, agentChatPrompt, stripOwnName, parseMention, AGENT_TEXT, type AgentBotDeps, type AgentInfo, type ChatterInfo, type Coordination } from './agentBot';
 
 const DESIGNER: AgentInfo = { id: 'a1', name: 'Designer', slug: 'designer', description: 'design' };
 const BUILDER: AgentInfo = { id: 'a2', name: 'Builder', slug: 'builder', description: 'bouwen' };
@@ -53,14 +53,14 @@ test('denied and revoked chatters get no answer and nothing runs', async () => {
   assert.equal(f.asked.length, 0);
 });
 
-test('approved chatter with one agent: direct answer with the agent name on top', async () => {
+test('approved chatter with one agent: direct answer without the agent name on top', async () => {
   const f = fakes([DESIGNER], { 7: approved() });
   const bot = createAgentBot(f.deps);
   await bot.handleUpdate(upd(7, 'Is de nieuwe kleur klaar?'));
   await bot.idle();
   assert.deepEqual(f.asked, [{ agent: 'designer', text: 'Is de nieuwe kleur klaar?' }]);
   assert.equal(f.state.coordinated, 0);
-  assert.equal(f.sent[0].text, '**Designer**\n\nHet staat goed.');
+  assert.equal(f.sent[0].text, 'Het staat goed.');
 });
 
 test('group chats are ignored completely', async () => {
@@ -150,7 +150,7 @@ test('a second message during a run is not started in parallel', async () => {
   assert.equal(f.sent[0].text, AGENT_TEXT.busy);
   release('klaar');
   await bot.idle();
-  assert.equal(f.sent[1].text, '**Designer**\n\nklaar');
+  assert.equal(f.sent[1].text, 'klaar');
 });
 
 test('code filter: code blocks, inline ticks and shell lines never reach Telegram', async () => {
@@ -192,4 +192,18 @@ test('system prompt forbids commands, code and paths and carries the agent promp
   assert.match(p, /Je bent ontwerper\./);
   assert.match(p, /commando's, codeblokken, code, bestandspaden/);
   assert.match(p, /Studiobot/);
+});
+
+test('stripOwnName drops a name header the model wrote itself', () => {
+  assert.equal(stripOwnName('Designer: Het staat goed.', 'Designer'), 'Het staat goed.');
+  assert.equal(stripOwnName('**Designer**\n\nHet staat goed.', 'Designer'), 'Het staat goed.');
+  assert.equal(stripOwnName('**Designer:** Klaar', 'Designer'), 'Klaar');
+  assert.equal(stripOwnName('Designer heeft het bekeken.', 'Designer'), 'Designer heeft het bekeken.');
+});
+
+test('agentChatPrompt gives the agent its own identity', () => {
+  const p = agentChatPrompt({ name: 'Designer', prompt: 'Design.', knowledge: null }, 'Piet', 'Team');
+  assert.match(p, /^Jij bent Designer\./);
+  assert.match(p, /ik-vorm/);
+  assert.match(p, /nooit met je naam/);
 });

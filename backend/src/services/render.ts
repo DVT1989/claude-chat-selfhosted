@@ -351,3 +351,19 @@ export async function saveAttachment(userId: string, conversationId: string, nam
   const id = r.rows[0].id;
   return { id, url: `/api/conversations/${conversationId}/attachments/${id}/content` };
 }
+
+/** Store any file as attachment of the conversation (shown in the chat with a download button). */
+export async function saveFileAttachment(userId: string, conversationId: string, name: string, data: Buffer, mime: string): Promise<{ id: string; url: string }> {
+  const safe = name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
+  const stored = `${randomUUID()}_${safe}`;
+  const dir = path.join(getUserWorkspace(userId), 'attachments', conversationId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, stored), data);
+  const r = await query<{ id: string }>(
+    `INSERT INTO conversation_attachments (conversation_id, user_id, original_name, stored_name, mime_type, size_bytes, sent_at)
+     VALUES ($1, $2, $3, $4, $5, $6, now()) RETURNING id`,
+    [conversationId, userId, name, stored, mime, data.length],
+  );
+  const id = r.rows[0].id;
+  return { id, url: `/api/conversations/${conversationId}/attachments/${id}/content` };
+}

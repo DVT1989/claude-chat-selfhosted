@@ -1,10 +1,12 @@
 'use client';
 
+import { useTranslations } from '@/lib/i18n';
 import { useState, useEffect } from 'react';
 import EmptyState from '@/components/ui/EmptyState';
 import { NavIcons } from '@/components/navItems';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/lib/store';
+import { ConfirmInline, IconBtn, Ico, PfHead } from '@/components/settings/ui';
 
 type BackupManifest = {
   timestamp: string;
@@ -19,6 +21,7 @@ type BackupManifest = {
 type BackupEntry = { name: string; manifest: BackupManifest };
 
 export default function BackupsPage() {
+  const tnav = useTranslations('nav');
   const router = useRouter();
   const user = useAuthStore((s) => s.user);
 
@@ -67,7 +70,6 @@ export default function BackupsPage() {
   }
 
   async function handleRestore(name: string) {
-    if (!confirm(`Backup ${name} terugzetten? Dit overschrijft alle huidige data.`)) return;
     setRestoring(name);
     setMsg('');
     try {
@@ -85,7 +87,6 @@ export default function BackupsPage() {
   }
 
   async function handleDelete(name: string) {
-    if (!confirm(`Backup ${name} verwijderen? Dit kan niet ongedaan gemaakt worden.`)) return;
     setMsg('');
     try {
       const res = await fetch(`/api/admin/backups/${encodeURIComponent(name)}`, {
@@ -103,36 +104,19 @@ export default function BackupsPage() {
   if (!user || user.role !== 'admin') return null;
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-[var(--text)]">Backups</h1>
-          <p className="text-sm text-[var(--muted)] mt-1">
-            Dagelijks om 03:00, max 7.
-          </p>
-        </div>
-        <button
-          onClick={handleCreate}
-          disabled={creating}
-          className="shrink-0 bg-[var(--input)] hover:bg-[var(--border)] disabled:opacity-50 border border-[var(--border)]
-                     text-[var(--text)] text-sm font-medium px-4 py-2 rounded-lg transition-colors whitespace-nowrap"
-        >
+    <div className="pf space-y-6">
+      <PfHead title={tnav('backups')} desc="Dagelijks om 03:00, max 7.">
+        <button onClick={handleCreate} disabled={creating} className="pf-btn">
           {creating ? 'Backup maken…' : 'Nu backup maken'}
         </button>
-      </div>
+      </PfHead>
 
       {msg && (
-        <div className={`rounded-lg px-4 py-3 text-sm ${
-          msg.startsWith('✓')
-            ? 'bg-green-500/10 border border-green-500/30 text-green-400'
-            : 'bg-red-500/10 border border-red-500/30 text-red-400'
-        }`}>
-          {msg}
-        </div>
+        <div className={`pf-note ${msg.startsWith('✓') ? 'ok' : 'bad'}`} role="status">{msg}</div>
       )}
 
       {error && (
-        <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-3 text-red-400 text-sm">{error}</div>
+        <div className="pf-note bad" role="alert">{error}</div>
       )}
 
       {loading ? (
@@ -142,8 +126,8 @@ export default function BackupsPage() {
           text="Elke nacht om 03:00 wordt er automatisch een gemaakt. Je kunt er ook nu een maken."
           action={{ label: creating ? 'Backup maken…' : 'Nu backup maken', onClick: () => void handleCreate(), disabled: creating }} />
       ) : (
-        <div className="bg-[var(--input)] border border-[var(--border)] rounded-xl overflow-x-auto">
-          <table className="w-full text-sm">
+        <div className="pf-card bk-wrap">
+          <table className="bk-table w-full text-sm">
             <thead>
               <tr className="border-b border-[var(--border)]">
                 <th className="text-left px-4 py-3 text-xs font-medium text-[var(--muted)]">Datum</th>
@@ -165,43 +149,32 @@ export default function BackupsPage() {
                 const wsSize = (b.manifest.workspaceSizeBytes ?? 0) > 0
                   ? ((b.manifest.workspaceSizeBytes ?? 0) / 1_048_576).toFixed(1) + ' MB' : '—';
                 return (
-                  <tr key={b.name} className="border-b border-[var(--border)] last:border-0">
-                    <td className="px-4 py-3 text-[var(--text)]">{formatted}</td>
-                    <td className="px-4 py-3 text-[var(--muted)]">{dbSize}</td>
-                    <td className="px-4 py-3 text-[var(--muted)]">{wsSize}</td>
-                    <td className="px-4 py-3">
+                  <tr key={b.name} className="bk-row border-b border-[var(--border)] last:border-0">
+                    <td className="bk-d px-4 py-3 text-[var(--text)]">{formatted}</td>
+                    <td className="bk-db px-4 py-3 text-[var(--muted)]" data-l="Database">{dbSize}</td>
+                    <td className="bk-ws px-4 py-3 text-[var(--muted)]" data-l="Werkruimtes">{wsSize}</td>
+                    <td className="bk-st px-4 py-3">
                       {b.manifest.status === 'ok' ? (
-                        <span className="text-xs bg-green-500/15 text-green-400 border border-green-500/30 px-2 py-0.5 rounded-full">OK</span>
+                        <span className="pf-pill ok">OK</span>
                       ) : (
-                        <span className="text-xs bg-red-500/15 text-red-400 border border-red-500/30 px-2 py-0.5 rounded-full" title={b.manifest.error}>Fout</span>
+                        <span className="pf-pill bad" title={b.manifest.error}>Fout</span>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="inline-flex gap-1">
-                        <a
-                          href={`/api/admin/backups/${encodeURIComponent(b.name)}/download`}
-                          download={`backup-${b.name}.tar.gz`}
-                          className="text-xs text-[var(--muted)] hover:text-[var(--text)] px-2 py-1 rounded
-                                     hover:bg-[var(--input)] transition-colors"
-                        >
-                          Downloaden
-                        </a>
-                        <button
-                          onClick={() => handleRestore(b.name)}
-                          disabled={b.manifest.status !== 'ok' || restoring !== null}
-                          className="text-xs text-[var(--accent)] hover:opacity-80 px-2 py-1 rounded
-                                     hover:bg-[var(--accent)]/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          {restoring === b.name ? 'Terugzetten…' : 'Terugzetten'}
-                        </button>
-                        <button
-                          onClick={() => handleDelete(b.name)}
-                          disabled={restoring !== null}
-                          className="text-xs text-red-400 hover:opacity-80 px-2 py-1 rounded
-                                     hover:bg-red-500/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                        >
-                          Verwijderen
-                        </button>
+                    <td className="bk-acts px-4 py-2 text-right">
+                      <div className="pf-acts">
+                        <a href={`/api/admin/backups/${encodeURIComponent(b.name)}/download`} download={`backup-${b.name}.tar.gz`}
+                          className="pf-ico" aria-label="Downloaden" title="Downloaden">{Ico.download}</a>
+                        {restoring === b.name ? (
+                          <span className="text-[12px] leading-4 text-[var(--muted)] px-2">Terugzetten…</span>
+                        ) : (
+                          <ConfirmInline prompt="Zeker? Database wordt overschreven" yes="Terugzetten" onConfirm={() => void handleRestore(b.name)}
+                            trigger={(open) => (
+                              <IconBtn label="Terugzetten" onClick={open}
+                                disabled={b.manifest.status !== 'ok' || restoring !== null}>{Ico.restore}</IconBtn>
+                            )} />
+                        )}
+                        <ConfirmInline prompt="Zeker?" onConfirm={() => void handleDelete(b.name)}
+                          trigger={(open) => <IconBtn label="Verwijderen" tone="bad" onClick={open} disabled={restoring !== null}>{Ico.trash}</IconBtn>} />
                       </div>
                     </td>
                   </tr>

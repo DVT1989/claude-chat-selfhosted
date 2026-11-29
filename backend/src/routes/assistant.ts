@@ -55,7 +55,7 @@ assistantRouter.get('/graph', async (req, res, next) => {
 
 assistantRouter.patch('/settings', async (req, res, next) => {
   try {
-    const b = z.object({ learn: z.boolean().optional(), budgetTokens: z.number().int().min(MIN_BUDGET).max(MAX_BUDGET).nullable().optional() }).parse(req.body);
+    const b = z.object({ learn: z.boolean().optional(), autoSkills: z.boolean().optional(), instructions: z.enum(['compact', 'full']).optional(), budgetTokens: z.number().int().min(MIN_BUDGET).max(MAX_BUDGET).nullable().optional() }).parse(req.body);
     const out = await learning.setSettings(req.user!.userId, b);
     await auditLog(req.user!.userId, 'assistant.settings', 'user', req.user!.userId, req.ip ?? '', b);
     res.json({ settings: out, budget: await getBudget(req.user!.userId) });

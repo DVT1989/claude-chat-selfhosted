@@ -1239,7 +1239,7 @@ app.post('/:id/terminal-session', async (req: Request, res: Response, next: Next
     if (!d) throw new AppError(404, 'Apparaat niet gevonden');
     const userId = req.user!.userId;
     if (req.body?.fresh === true) {
-      await query(`UPDATE conversations SET status = 'deleted' WHERE user_id = $1 AND metadata->>'deviceTerminal' = $2`, [userId, d.id]);
+      await query(`UPDATE conversations SET status = 'deleted', metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('deletedAt', now()) WHERE user_id = $1 AND metadata->>'deviceTerminal' = $2 AND status <> 'deleted'`, [userId, d.id]);
     }
     const found = await query<{ id: string }>(
       `SELECT id FROM conversations WHERE user_id = $1 AND metadata->>'deviceTerminal' = $2 AND status != 'deleted' ORDER BY created_at DESC LIMIT 1`, [userId, d.id]);

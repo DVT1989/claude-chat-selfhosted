@@ -17,7 +17,7 @@ export interface DelegationEvent {
 }
 
 const LABEL: Record<DelegationStatus, string> = {
-  queued: 'In de rij', running: 'Bezig', done: 'Klaar', failed: 'Mislukt', interrupted: 'Onderbroken',
+  queued: 'In de rij', running: 'Bezig', done: 'Klaar', failed: 'Mislukt', interrupted: 'Onderbroken', stopped: 'Gestopt',
 };
 const OPEN = new Set<DelegationStatus>(['queued', 'running', 'interrupted']);
 
@@ -58,6 +58,39 @@ function useNarrow(): boolean {
     return () => mq.removeEventListener('change', on);
   }, []);
   return narrow;
+}
+
+/** Stop in one tap with confirmation: "Stoppen" -> "Stoppen?  Ja, stop  Nee" (back by itself after 5 s). */
+function StopButton({ id, onStopped }: { id: string; onStopped: () => void }) {
+  const [ask, setAsk] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    if (!ask || busy) return;
+    const t = setTimeout(() => setAsk(false), 5000);
+    return () => clearTimeout(t);
+  }, [ask, busy]);
+  const go = async () => {
+    setBusy(true); setErr('');
+    try { await delegationsApi.stop(id); onStopped(); }
+    catch (e) { setErr((e as Error).message || 'Stoppen lukte niet'); setAsk(false); }
+    finally { setBusy(false); }
+  };
+  if (!ask) {
+    return (
+      <button type="button" className="dg-stop" onClick={() => { setErr(''); setAsk(true); }} title={err || undefined}>
+        <svg className="w-3 h-3" viewBox="0 0 24 24" fill="currentColor" aria-hidden><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+        {err ? 'Stoppen mislukt, opnieuw' : 'Stoppen'}
+      </button>
+    );
+  }
+  return (
+    <span className="dg-stop-ask" role="group" aria-label="Stoppen bevestigen">
+      <span className="dg-stop-q">Stoppen?</span>
+      <button type="button" className="dg-stop is-confirm" disabled={busy} onClick={() => void go()}>{busy ? 'Bezig…' : 'Ja, stop'}</button>
+      <button type="button" className="dg-stop" disabled={busy} onClick={() => setAsk(false)}>Nee</button>
+    </span>
+  );
 }
 
 const Chevron = ({ open }: { open: boolean }) => (
@@ -257,7 +290,7 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
   const steps = d?.live?.steps ?? 0;
   const convId = d?.conversationId ?? ev.conversationId;
   const inline = open && !narrow;
-  const took = status === 'done' || status === 'failed' ? duration(d?.startedAt ?? ev.at, d?.finishedAt ?? ev.finishedAt) : '';
+  const took = status === 'done' || status === 'failed' || status === 'stopped' ? duration(d?.startedAt ?? ev.at, d?.finishedAt ?? ev.finishedAt) : '';
   // an agent it asked (Vraag aan Designer) works along: "Builder + Designer", and the step says who is at it
   const crew = (d?.crew ?? []).map((m) => {
     const x = findAgent(agents, m.id ?? undefined, m.name);
@@ -330,6 +363,7 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
       <Chevron open={inline} />
     </button>
   );
+  const stopLink = OPEN.has(status) && d ? <StopButton key={d.id} id={d.id} onStopped={refresh} /> : null;
 
   return (
     <div ref={rowRef} className="ag-row msg-in flex justify-start items-start gap-2 px-4 md:px-6 py-1.5" style={{ '--ag': color } as React.CSSProperties}>
@@ -367,13 +401,13 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
 
         {/* desktop: the workplace folds open in the card */}
         <div className={clsx('dg-fold', inline && 'is-open')}>
-          <div>{inline && <div className="dg-panel">{watch(<div className="dg-links">{toggleLink}</div>)}</div>}</div>
+          <div>{inline && <div className="dg-panel">{watch(<div className="dg-links">{toggleLink}{stopLink}</div>)}</div>}</div>
         </div>
 
         {/* one foot line; open on desktop it sits under the steering field instead */}
         {!inline && (
           <div className="dg-foot">
-            <div className="dg-links">{toggleLink}</div>
+            <div className="dg-links">{toggleLink}{stopLink}</div>
             {took && <span className="text-[11px] text-(--muted) ml-auto">{status === 'done' ? 'klaar' : 'gestopt'} {took}</span>}
           </div>
         )}
@@ -383,7 +417,7 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
           <AgentAvatar name={name} avatar={a?.avatar} color={color} className="w-8 h-8 text-xs shrink-0" />
           <div className="min-w-0 flex-1">{head}{running && liveLine}</div>
         </div>}>
-          <div className="dg-sheet-body" style={{ '--ag': color } as React.CSSProperties}>{watch(null)}</div>
+          <div className="dg-sheet-body" style={{ '--ag': color } as React.CSSProperties}>{watch(stopLink)}</div>
         </Sheet>
       )}
     </div>

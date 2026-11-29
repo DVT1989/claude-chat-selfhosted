@@ -11,6 +11,7 @@ export interface TgUpdate<C = number> {
     chat: { id: C; type?: string; title?: string; first_name?: string; last_name?: string; username?: string };
     text?: string;
   };
+  callback_query?: { id: string; data?: string; message?: { chat: { id: C } } };
 }
 
 export interface Link<C = number> { userId: string; chatId: C | null; activeConversationId: string | null }
@@ -23,6 +24,8 @@ export interface BotDeps<C = number> {
   /** html: text is Telegram HTML (parse_mode HTML); otherwise plain text. */
   send(chatId: C, text: string, html?: boolean): Promise<void>;
   typing?(chatId: C): Promise<void>;
+  /** Send a short "momentje, ik zoek het uit" note when an answer takes long (default off). */
+  preMessage?: boolean;
   /** Splits a stored answer into plain-text messages (e.g. WhatsApp). Default: Telegram HTML chunks. */
   formatReply?(content: string): string[];
   /** Display name of this user's bot (intro texts); null = neutral wording. */
@@ -125,7 +128,7 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
             await send(chatId, TEXT.busyElsewhere);
             break;
           }
-          thinking = setTimeout(() => { void send(chatId, thinkingMessage()).catch(() => undefined); }, THINKING_AFTER_MS);
+          if (deps.preMessage) thinking = setTimeout(() => { void send(chatId, thinkingMessage()).catch(() => undefined); }, THINKING_AFTER_MS);
           // Only the final answer goes to the phone: no tool lines, in-between text or code blocks
           const answer = finalReplyText(await r.reply);
           clearTimeout(thinking);

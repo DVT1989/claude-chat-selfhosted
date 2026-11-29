@@ -47,8 +47,8 @@ async function setAgents(botId: string, ids: string[]): Promise<void> {
 async function overview(userId: string) {
   const bots = (await query<{
     id: string; name: string; bot_username: string | null; enabled: boolean; rate_per_hour: number; status: string | null; status_message: string | null;
-    avatar: string | null; opt_commands: boolean; opt_full: boolean; opt_messenger: boolean; invite_code: string | null; invite_code_expires: string | null;
-  }>(`SELECT id, name, bot_username, enabled, rate_per_hour, status, status_message, avatar, opt_commands, opt_full, opt_messenger,
+    avatar: string | null; opt_commands: boolean; opt_full: boolean; opt_messenger: boolean; opt_pre_message: boolean; leader_agent_id: string | null; invite_code: string | null; invite_code_expires: string | null;
+  }>(`SELECT id, name, bot_username, enabled, rate_per_hour, status, status_message, avatar, opt_commands, opt_full, opt_messenger, opt_pre_message, leader_agent_id,
              CASE WHEN invite_code_expires > now() THEN invite_code END AS invite_code,
              CASE WHEN invite_code_expires > now() THEN invite_code_expires END AS invite_code_expires
         FROM telegram_agent_bots WHERE user_id = $1 ORDER BY opt_messenger DESC, created_at`, [userId])).rows;
@@ -65,7 +65,7 @@ async function overview(userId: string) {
     bots: bots.map((b) => ({
       id: b.id, name: b.name, botUsername: b.bot_username, enabled: b.enabled, ratePerHour: b.rate_per_hour,
       status: b.status ?? 'off', statusMessage: b.status_message, avatar: b.avatar,
-      optCommands: b.opt_commands, optFull: b.opt_full, optMessenger: b.opt_messenger,
+      optCommands: b.opt_commands, optFull: b.opt_full, optMessenger: b.opt_messenger, optPreMessage: b.opt_pre_message, leaderAgentId: b.leader_agent_id,
       invite: b.invite_code && b.bot_username ? { link: `https://t.me/${b.bot_username}?start=${b.invite_code}`, expiresAt: b.invite_code_expires } : null,
       agentIds: links.filter((l) => l.bot_id === b.id).map((l) => l.agent_id),
       chatters: chatters.filter((c) => c.bot_id === b.id).map(({ bot_id, is_owner, conversation_id, requested_at, decided_at, last_active, ...c }) => ({
@@ -115,6 +115,8 @@ const updateSchema = z.object({
   optCommands: z.boolean().optional(),
   optFull: z.boolean().optional(),
   optMessenger: z.boolean().optional(),
+  optPreMessage: z.boolean().optional(),
+  leaderAgentId: z.string().uuid().nullable().optional(),
 });
 
 telegramBotsRouter.put('/:id', async (req: Request, res: Response, next: NextFunction) => {
@@ -130,6 +132,11 @@ telegramBotsRouter.put('/:id', async (req: Request, res: Response, next: NextFun
     if (b.avatar !== undefined) await query('UPDATE telegram_agent_bots SET avatar = $2, updated_at = now() WHERE id = $1', [id, b.avatar || null]);
     if (b.optCommands !== undefined) await query('UPDATE telegram_agent_bots SET opt_commands = $2, updated_at = now() WHERE id = $1', [id, b.optCommands]);
     if (b.optFull !== undefined) await query('UPDATE telegram_agent_bots SET opt_full = $2, updated_at = now() WHERE id = $1', [id, b.optFull]);
+    if (b.optPreMessage !== undefined) await query('UPDATE telegram_agent_bots SET opt_pre_message = $2, updated_at = now() WHERE id = $1', [id, b.optPreMessage]);
+    if (b.leaderAgentId !== undefined) await query('UPDATE telegram_agent_bots SET leader_agent_id = $2, updated_at = now() WHERE id = $1', [id, b.leaderAgentId]);
+    // the leader must be one of the bot's agents: otherwise back to Claude
+    await query(`UPDATE telegram_agent_bots SET leader_agent_id = NULL WHERE id = $1 AND leader_agent_id IS NOT NULL
+      AND leader_agent_id NOT IN (SELECT agent_id FROM telegram_agent_bot_agents WHERE bot_id = $1)`, [id]);
     const alsoReload: string[] = [];
     if (b.optMessenger !== undefined) {
       if (b.optMessenger) {

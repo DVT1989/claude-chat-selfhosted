@@ -9,9 +9,10 @@ import { query } from '../../db';
 import { decrypt } from '../crypto';
 import { getAuthStatus, runStructured } from '../claudeCode';
 import { listAgents, type Agent } from '../agents';
+import { characterBlock } from '../agentCharacter';
 import { sendPushToUser } from '../pushNotifications';
 import { waitForReply } from './manager';
-import { agentChatPrompt, cleanAgentAnswer, parseMention, AGENT_TEXT, type AgentInfo, type Coordination } from './agentBot';
+import { agentChatPrompt, agentIdentity, stripOwnName, cleanAgentAnswer, parseMention, AGENT_TEXT, type AgentInfo, type Coordination } from './agentBot';
 import { createBot, COMMANDS, type BotDeps, type Link, type TgUpdate } from './bot';
 import { htmlToPlain } from './format';
 import { messengerPrompt } from '../messengerStyle';
@@ -61,6 +62,8 @@ export async function ensureAgentBotSchema(): Promise<void> {
     ADD COLUMN IF NOT EXISTS opt_commands BOOLEAN NOT NULL DEFAULT TRUE,
     ADD COLUMN IF NOT EXISTS opt_full BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS opt_messenger BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS opt_pre_message BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS leader_agent_id UUID REFERENCES agents(id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS owner_code TEXT,
     ADD COLUMN IF NOT EXISTS owner_code_expires TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS owner_code_attempts INTEGER NOT NULL DEFAULT 0,
@@ -104,31 +107,39 @@ async function migratePersonalBots(): Promise<void> {
 
 interface BotRow {
   id: string; user_id: string; name: string; bot_token_enc: string; enabled: boolean; rate_per_hour: number; update_offset: string;
-  avatar: string | null; opt_commands: boolean; opt_full: boolean; opt_messenger: boolean;
+  avatar: string | null; opt_commands: boolean; opt_full: boolean; opt_messenger: boolean; opt_pre_message: boolean; leader_agent_id: string | null;
 }
 interface Chatter { id: string; chat_id: string; name: string; status: 'pending' | 'approved' | 'denied' | 'revoked'; is_owner: boolean; conversation_id: string | null }
-const BOT_COLUMNS = 'id, user_id, name, bot_token_enc, enabled, rate_per_hour, update_offset, avatar, opt_commands, opt_full, opt_messenger';
+const BOT_COLUMNS = 'id, user_id, name, bot_token_enc, enabled, rate_per_hour, update_offset, avatar, opt_commands, opt_full, opt_messenger, opt_pre_message, leader_agent_id';
 
 const COORD_SCHEMA = {
   type: 'object',
   properties: {
-    agents: { type: 'array', items: { type: 'string' }, description: 'slugs of the agents that should answer (max 3)' },
-    reason: { type: 'string', description: 'only when agents is empty: short friendly explanation in Dutch why nobody can help' },
+    mode: { type: 'string', enum: ['one', 'all'], description: 'all = the question is meant for everyone (introductions, who is here, everyone\'s view); one = pick the best agent(s)' },
+    agents: { type: 'array', items: { type: 'string' }, description: 'mode one: slugs of the agents that answer (usually one, max 3); never empty when any agent fits even a little' },
+    handoff: { type: 'string', description: 'mode one: one short Dutch line from the conversation leader, e.g. "Designer pakt dit op."' },
+    answers: { type: 'array', items: { type: 'object', properties: { slug: { type: 'string' }, text: { type: 'string' } }, required: ['slug', 'text'] },
+      description: 'mode all: per agent, in list order, a reply of 1 to 2 Dutch sentences in the first person, in the agent\'s own voice' },
+    reason: { type: 'string', description: 'only when no agent fits at all: short friendly Dutch explanation ("wij")' },
   },
-  required: ['agents', 'reason'],
+  required: ['mode', 'agents', 'reason'],
 };
 
-export async function coordinate(ownerId: string, question: string, agents: AgentInfo[]): Promise<Coordination> {
+/** The conversation leader (a chosen agent, or Claude) decides who answers, or lets everyone answer briefly. */
+export async function coordinate(ownerId: string, question: string, agents: AgentInfo[], leader?: string | null): Promise<Coordination> {
   const list = agents.map((a) => `- ${a.slug}: ${a.name}: ${a.description}`).join('\n');
   return runStructured<Coordination>(ownerId, {
-    system: 'Je bent de coordinator van een team agents dat in een chat vragen beantwoordt, als in een vergadering. '
-      + 'Kies welke agent(s) de vraag het best kunnen beantwoorden (meestal een, hooguit drie, alleen meer als de vraag echt over meerdere vakgebieden gaat). '
-      + 'Kan geen enkele agent het, laat dan agents leeg en leg in reason in een of twee vriendelijke zinnen, namens het hele team ("wij"), uit waarom niet en waar de vraag wel terecht kan. '
-      + 'Voer de vraag zelf niet uit.',
+    system: `Je bent ${leader ? `${leader}, de gespreksleider` : 'de gespreksleider'} van een team agents in een groepschat, als in een vergadering. `
+      + 'Is de vraag aan iedereen gericht (voorstellen, wie zitten er in, wat doen jullie, ieders mening of status), kies dan mode all en schrijf per agent in answers een antwoord van 1 tot 2 zinnen in de ik-vorm, in de stem van die agent, met naam en taak. '
+      + 'Anders mode one: kies de agent die het best past (meestal een, hooguit drie). Twijfel je, kies dan de best passende; laat agents alleen leeg als echt niemand er iets mee kan, en leg dan in reason vriendelijk uit waarom (namens "wij"). '
+      + 'Zet in handoff een korte regel zoals "Hosting pakt dit op." Voer de vraag zelf niet uit.',
     prompt: `Agents:\n${list}\n\nVraag van de chatter:\n${question.slice(0, 4000)}`,
     schema: COORD_SCHEMA, model: 'haiku', timeoutMs: 90_000, action: 'telegram-agent',
   });
 }
+
+/** Without the coordinator (failure): questions to everyone are recognised by wording. */
+const TO_EVERYONE = /\b(jullie|iedereen|allemaal|wie zitten|welke agents|stel(len)? (jullie|je) (jezelf |zich )?voor|voorstellen)\b/i;
 
 async function botAgents(bot: { id: string; user_id: string }): Promise<Array<Agent>> {
   const linked = new Set((await query<{ agent_id: string }>('SELECT agent_id FROM telegram_agent_bot_agents WHERE bot_id = $1', [bot.id])).rows.map((r) => r.agent_id));
@@ -228,14 +239,15 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
   }
 
   async function startOnce(conv: { id: string; model: string; metadata: Record<string, unknown> }, role: string, language: string,
-    text: string, prompt: string): Promise<Started> {
+    text: string, prompt: string, agentId?: string): Promise<Started> {
     const { startConversationRun } = await import('../../routes/stream');
-    return startConversationRun({ userId: bot.user_id, role, language, conv, userMessage: text, attachmentIds: [], appendSystemPrompt: prompt });
+    return startConversationRun({ userId: bot.user_id, role, language, conv, userMessage: text, attachmentIds: [], appendSystemPrompt: prompt, agentId });
   }
 
   return {
     send: (chatId, text, html) => sendHtml(token, chatId, text, html),
     typing: (chatId) => tg.sendTyping(token, chatId),
+    preMessage: bot.opt_pre_message,
     botName: async () => bot.name,
     listConversations: list,
     createConversation: async (chatterId) => {
@@ -277,6 +289,21 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
       const language = u?.language ?? 'nl';
       const agents = await botAgents(bot);
 
+      const runClaude = async (question: string, extra = ''): Promise<string> => {
+        const prompt = [bot.opt_full
+          ? messengerPrompt('telegram', owner ? (u?.name ?? null) : who)
+          : agentChatPrompt({ name: 'Claude', prompt: 'Je bent de assistent van de eigenaar van deze bot en helpt de gesprekspartner met zijn vraag.', knowledge: null }, who, bot.name), extra].filter(Boolean).join('\n\n');
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const started = await startOnce(conv, role, language, question, prompt);
+          if (!started.busy) {
+            const t = await waitForReply(started.assistantMsgId);
+            return bot.opt_full ? t : cleanAgentAnswer(t);
+          }
+          await new Promise((r) => setTimeout(r, 4000));
+        }
+        throw new Error('gesprek is bezet');
+      };
+
       if (!agents.length) {
         // Claude itself, like the personal bot used to be
         const prompt = bot.opt_full
@@ -294,24 +321,31 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
       // One or more agents: @naam, or the coordinator picks (a meeting); each answers in turn.
       const infos: AgentInfo[] = agents.map((a) => ({ id: a.id, name: a.name, slug: a.slug, description: a.description }));
       const runAgent = async (a: Agent, question: string): Promise<string> => {
-        const prompt = bot.opt_full
-          ? [`Je bent ${a.name}.`, a.prompt.trim(), a.knowledge?.trim() ? `Wat je geleerd hebt:\n${a.knowledge.trim()}` : '',
+        const solo = agents.length === 1;
+        const team = solo ? '' : `In deze groepschat zitten ook je collega-agents: ${agents.filter((x) => x.id !== a.id).map((x) => `${x.name} (${x.description.slice(0, 80)})`).join('; ')}. `
+          + 'Hoort een deel van de vraag echt bij een collega, sluit je antwoord dan af met een vraag aan die collega in de vorm "@Naam, kun jij ...?"; die antwoordt daarna zelf in de groep. Doe dat alleen als het nodig is.';
+        const prompt = [bot.opt_full
+          ? [agentIdentity(a.name, owner ? (u?.name?.split(/\s+/)[0] || who) : who, bot.name, solo), a.prompt.trim(), characterBlock(a).trim(),
+            a.knowledge?.trim() ? `Wat je geleerd hebt:\n${a.knowledge.trim()}` : '',
             messengerPrompt('telegram', owner ? (u?.name ?? null) : who)].filter(Boolean).join('\n\n')
-          : agentChatPrompt(a, who, bot.name);
+          : agentChatPrompt(a, who, bot.name, solo), team].filter(Boolean).join('\n\n');
         const model = ['haiku', 'sonnet', 'opus'].includes(a.model) ? a.model : conv.model;
         for (let attempt = 0; attempt < 8; attempt++) {
-          const started = await startOnce({ ...conv, model }, role, language, question, prompt);
+          const started = await startOnce({ ...conv, model }, role, language, question, prompt, a.id);
           if (!started.busy) {
             const t = await waitForReply(started.assistantMsgId);
-            return bot.opt_full ? t : cleanAgentAnswer(t);
+            return stripOwnName(bot.opt_full ? t : cleanAgentAnswer(t), a.name);
           }
           await new Promise((r) => setTimeout(r, 4000)); // the owner is typing in this conversation too
         }
         throw new Error('gesprek is bezet');
       };
+      const leader = infos.find((x) => x.id === bot.leader_agent_id) ?? null;
+      const named = (name: string, text: string) => (agents.length === 1 ? text : `**${name}**\n\n${text}`);
       const reply = (async (): Promise<string> => {
         let chosen: AgentInfo[] = [];
         let question = text;
+        const parts: string[] = [];
         if (infos.length === 1) {
           chosen = infos;
           question = parseMention(text, infos).rest || text;
@@ -323,24 +357,59 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
             chosen = [m.agent];
             question = m.rest;
           } else {
-            let plan: Coordination;
-            try { plan = await coordinate(bot.user_id, question, infos); } catch { return AGENT_TEXT.noCoordination; }
+            let plan: Coordination | null = null;
+            try { plan = await coordinate(bot.user_id, question, infos, leader?.name); } catch (err) {
+              console.error('[telegram-bot] coordinate failed:', (err as Error).message);
+            }
             const bySlug = new Map(infos.map((a) => [a.slug, a]));
-            chosen = [...new Set(plan.agents)].map((s) => bySlug.get(s)).filter((a): a is AgentInfo => !!a).slice(0, MAX_AGENTS_PER_QUESTION);
+            if (plan?.mode === 'all' && plan.answers?.length) {
+              // everyone answers briefly, in the order of the bot's agents
+              const bySlugAnswer = new Map(plan.answers.map((x) => [x.slug, x.text.trim()]));
+              return infos.filter((a) => bySlugAnswer.get(a.slug)).map((a) => named(a.name, stripOwnName(bySlugAnswer.get(a.slug)!, a.name))).join('\n\n');
+            }
+            if (plan) {
+              chosen = [...new Set(plan.agents)].map((s) => bySlug.get(s)).filter((a): a is AgentInfo => !!a).slice(0, MAX_AGENTS_PER_QUESTION);
+              if (!chosen.length && plan.reason.trim()) return named(leader?.name ?? bot.name, plan.reason.trim());
+              if (chosen.length && plan.handoff?.trim() && !(chosen.length === 1 && chosen[0].id === leader?.id)) parts.push(named(leader?.name ?? bot.name, plan.handoff.trim()));
+            }
             if (!chosen.length) {
-              return `**${infos.map((a) => a.name).join(' en ')}**\n\n${plan.reason.trim() || 'Dit valt buiten wat wij kunnen. Probeer het anders te vragen.'}`;
+              // no coordinator: a question to everyone gets a short intro from each, otherwise the leader answers
+              if (!plan && TO_EVERYONE.test(question)) {
+                return infos.map((a) => named(a.name, `Ik ben ${a.name}. ${a.description.split(/(?<=[.!?])\s/)[0]}`)).join('\n\n');
+              }
+              if (leader) chosen = [leader];
+              else {
+                try {
+                  return named('Claude', await runClaude(question, `Je bent de gespreksleider van deze groep met de agents ${infos.map((a) => `${a.name} (${a.description.slice(0, 80)})`).join('; ')}. Beantwoord de vraag zelf of zeg kort welke agent (met @Naam) het beste kan helpen.`));
+                } catch (err) {
+                  console.error('[telegram-bot] leader run failed:', (err as Error).message);
+                  return AGENT_TEXT.failed;
+                }
+              }
             }
           }
         }
-        const parts: string[] = [];
-        for (const info of chosen) {
+        // each chosen agent answers; an "@Collega, kun jij ...?" in an answer gets that colleague in (max 2 rounds)
+        const queue: Array<{ info: AgentInfo; q: string }> = chosen.map((info) => ({ info, q: question }));
+        const done = new Set<string>();
+        let rounds = 0;
+        while (queue.length) {
+          const { info, q } = queue.shift()!;
+          done.add(info.id);
           const a = agents.find((x) => x.id === info.id)!;
           let answer: string;
-          try { answer = await runAgent(a, question); } catch (err) {
+          try { answer = await runAgent(a, q); } catch (err) {
             console.error('[telegram-bot] agent run failed:', (err as Error).message);
             answer = AGENT_TEXT.failed;
           }
-          parts.push(`**${a.name}**\n\n${answer}`);
+          parts.push(named(a.name, answer));
+          if (agents.length > 1 && rounds < 2) {
+            const next = parseMention(answer, infos.filter((x) => x.id !== info.id && !done.has(x.id))).agent;
+            if (next && !queue.some((x) => x.info.id === next.id)) {
+              rounds++;
+              queue.push({ info: next, q: `${a.name} vraagt je in de groepschat: ${answer}\n\nDe oorspronkelijke vraag van ${who} was: ${question}` });
+            }
+          }
         }
         return parts.join('\n\n');
       })();

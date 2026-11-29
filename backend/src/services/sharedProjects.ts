@@ -270,7 +270,7 @@ export async function projectRunAgents(projectId: string, userId: string): Promi
   const ids = await allowedAgentIds(projectId, userId);
   if (!ids.length) return [];
   const r = await query<import('./agents').Agent>(
-    `SELECT a.id, a.name, a.slug, a.description, a.prompt, a.model, a.avatar, a.color, a.created_at, a.visibility,
+    `SELECT a.id, a.name, a.slug, a.description, a.prompt, a.model, a.avatar, a.color, a.created_at, a.soul, a.character, a.tone, a.emotion, a.visibility,
             a.share_users::text[] AS share_users, a.share_groups::text[] AS share_groups, a.user_id AS owner_id, TRUE AS is_active,
             CASE WHEN a.user_id = $2 THEN a.knowledge END AS knowledge, a.share_account, a.share_fallback, '{}'::text[] AS connector_ids
      FROM agents a WHERE a.id = ANY($1::uuid[]) ORDER BY a.created_at`, [ids, userId]);

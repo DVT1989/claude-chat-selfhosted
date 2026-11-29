@@ -1,12 +1,13 @@
 'use client';
 
+import { useTranslations } from '@/lib/i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import clsx from 'clsx';
 import { useFocusParam } from '@/components/useFocusParam';
 
 interface LogItem {
-  id: string; kind: 'memory' | 'lesson'; action: 'add' | 'update' | 'archive' | 'merge'; target_id: string | null;
+  id: string; kind: 'memory' | 'lesson' | 'skill'; action: 'add' | 'update' | 'archive' | 'merge'; target_id: string | null;
   before: Record<string, unknown> | null; after: Record<string, unknown> | null; note: string | null;
   created_at: string; reverted_at: string | null; conversation_id: string | null; conversation_title: string | null;
 }
@@ -20,7 +21,7 @@ interface Ctx {
   skills_tokens: number; skills_count: number; agents_tokens: number; total_tokens: number; budget: number; trimmed: string[];
 }
 interface Overview {
-  settings: { learn: boolean; budgetTokens: number | null };
+  settings: { learn: boolean; budgetTokens: number | null; autoSkills: boolean; instructions?: 'compact' | 'full' };
   budget: { tokens: number; default: number; min: number; max: number };
   log: LogItem[]; proposals: Proposal[];
   patterns: Array<{ key: string; summary: string; count: number; last_seen: string }>;
@@ -65,8 +66,10 @@ function LogRow({ e, onReverted }: { e: LogItem; onReverted: () => void }) {
   return (
     <div className={clsx('ll-done flex items-start gap-3 px-4 py-3', e.reverted_at && 'is-off')}>
       <span className={clsx('mt-0.5 shrink-0 px-2 py-0.5 rounded-full text-[11px] font-medium',
-        e.kind === 'lesson' ? 'text-amber-500 bg-[color-mix(in_srgb,#f59e0b_14%,var(--g-bg-base))]' : 'text-pink-500 bg-[color-mix(in_srgb,#ec4899_14%,var(--g-bg-base))]')}>
-        {e.kind === 'lesson' ? 'Les' : 'Geheugen'}
+        e.kind === 'lesson' ? 'text-amber-500 bg-[color-mix(in_srgb,#f59e0b_14%,var(--g-bg-base))]'
+          : e.kind === 'skill' ? 'text-sky-500 bg-[color-mix(in_srgb,#0ea5e9_14%,var(--g-bg-base))]'
+          : 'text-pink-500 bg-[color-mix(in_srgb,#ec4899_14%,var(--g-bg-base))]')}>
+        {e.kind === 'lesson' ? 'Les' : e.kind === 'skill' ? 'Skill' : 'Geheugen'}
       </span>
       <div className="flex-1 min-w-0">
         <p className={clsx('text-sm text-(--text) whitespace-pre-wrap break-words', e.reverted_at && 'line-through decoration-(--muted)')}>{text}</p>
@@ -176,6 +179,7 @@ function BudgetBar({ c, budget }: { c: Ctx; budget: number }) {
 
 /** The learning loop: what it saved (with undo), skill proposals and the token budget per run. */
 export default function LeerlusPage() {
+  const tnav = useTranslations('nav');
   const [d, setD] = useState<Overview | null>(null);
   useFocusParam(!!d);
   const [err, setErr] = useState('');
@@ -229,7 +233,7 @@ export default function LeerlusPage() {
     <div className="space-y-8">
       <div className="flex flex-wrap items-start gap-3">
         <div className="flex-1 min-w-[240px]">
-          <h1 className="text-xl font-semibold text-(--text)">Leerlus</h1>
+          <h1 className="text-xl font-semibold text-(--text)">{tnav('learningLoop')}</h1>
           <p className="text-sm text-(--muted)">Na een afgerond gesprek leest Claude Haiku het gesprek terug en bewaart feiten en voorkeuren in je geheugen en technische lessen in de gedeelde kennis. Taken die vaker terugkomen worden een voorstel voor een skill. Alles hieronder kun je terugdraaien.</p>
         </div>
         <div className="flex items-center gap-2">
@@ -246,6 +250,28 @@ export default function LeerlusPage() {
           </div>
           <button role="switch" aria-checked={d.settings.learn} aria-label="Automatisch leren" disabled={saving}
             onClick={() => void patch({ learn: !d.settings.learn })} className="ll-switch" />
+        </div>
+      )}
+
+      {d && (
+        <div className={clsx(card, 'flex items-center gap-3 px-4 py-3')}>
+          <div className="flex-1">
+            <p className="text-sm text-(--text)">Skills automatisch installeren</p>
+            <p className="text-xs text-(--muted)">Nieuwe skillvoorstellen worden meteen geïnstalleerd. Elke 30 dagen wordt elke skill nagekeken: nog gebruikt, nog juist? Zo nodig bijgewerkt of gearchiveerd, altijd terug te draaien.</p>
+          </div>
+          <button role="switch" aria-checked={d.settings.autoSkills} aria-label="Skills automatisch installeren" disabled={saving}
+            onClick={() => void patch({ autoSkills: !d.settings.autoSkills })} className="ll-switch" />
+        </div>
+      )}
+
+      {d && (
+        <div className={clsx(card, 'flex items-center gap-3 px-4 py-3')}>
+          <div className="flex-1">
+            <p className="text-sm text-(--text)">Compacte instructies</p>
+            <p className="text-xs text-(--muted)">Houdt de startprompt klein: API-voorbeelden, federatie, herstel en agent-beheer staan dan in skills en worden pas gelezen als ze nodig zijn. Minder lessen en een kleinere geheugenkern. Uit = alles direct in de prompt.</p>
+          </div>
+          <button role="switch" aria-checked={d.settings.instructions === 'compact'} aria-label="Compacte instructies" disabled={saving}
+            onClick={() => void patch({ instructions: d.settings.instructions === 'compact' ? 'full' : 'compact' })} className="ll-switch" />
         </div>
       )}
 

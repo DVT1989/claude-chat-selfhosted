@@ -3,9 +3,9 @@
 import { useEffect, useState } from 'react';
 import { whatsapp, type WhatsAppStatus } from '@/lib/api';
 import MessengerLink from '@/components/settings/MessengerLink';
+import { ConfirmInline, PfHead } from '@/components/settings/ui';
+import { Toggle } from '@/components/settings/SettingRow';
 
-const primary = 'bg-(--accent-strong) hover:brightness-90 text-white text-sm font-medium px-4 py-2 rounded-control transition-[filter] disabled:opacity-50';
-const secondary = 'text-sm px-4 py-2 rounded-lg border border-(--border) text-(--text) hover:bg-(--border) transition-colors disabled:opacity-50';
 
 export default function WhatsAppSettingsPage() {
   const [st, setSt] = useState<WhatsAppStatus | null>(null);
@@ -39,65 +39,61 @@ export default function WhatsAppSettingsPage() {
     : st.enabled ? 'QR-code wordt opgehaald…'
     : 'Niet gekoppeld.';
 
+  const ok = !!st && st.linked && st.enabled && st.status === 'ok';
   return (
-    <div className="w-full">
-      <div className="mb-5">
-        <h1 className="text-xl font-semibold text-(--text)">WhatsApp</h1>
-        <p className="text-sm text-(--muted) mt-0.5">Bericht aan jezelf sturen; Claude antwoordt in die chat.</p>
-      </div>
+    <div className="pf w-full">
+      <PfHead title="WhatsApp" desc="Bericht aan jezelf sturen; Claude antwoordt in die chat." />
 
-      {notice && <div className="mb-4 bg-green-500/10 border border-green-500/30 rounded-lg px-4 py-3 text-green-400 text-sm" role="status">{notice}</div>}
-      {error && <div className="mb-4 bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-3 text-red-400 text-sm" role="alert">{error}</div>}
+      {notice && <div className="pf-note ok" role="status">{notice}</div>}
+      {error && <div className="pf-note bad" role="alert">{error}</div>}
 
       {st && (
-        <div className="bg-(--input) border border-(--border) rounded-card p-4 mb-6">
-          <div className="flex items-center gap-3">
-            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${st.linked && st.enabled && st.status === 'ok' ? 'bg-green-500' : st.linked ? 'bg-amber-500' : 'bg-(--muted)'}`} aria-hidden />
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium text-(--text) truncate">
-                {st.linked ? (st.name ? `${st.name} · ${st.phone}` : st.phone ?? 'WhatsApp') : 'Niet gekoppeld'}
-              </p>
+        <div className="pf-card pf-in" style={{ marginBottom: 24 }}>
+          <div className="pf-row">
+            <span className={`w-2 h-2 rounded-full shrink-0${ok ? ' pf-live' : ''}`}
+              style={{ background: ok ? 'var(--ok)' : st.linked ? 'var(--warn)' : 'var(--muted)' }} aria-hidden />
+            <span className="pf-t">
+              <b>{st.linked ? (st.name ? `${st.name} · ${st.phone}` : st.phone ?? 'WhatsApp') : 'Niet gekoppeld'}</b>
               {(st.statusMessage && st.status !== 'ok') ? (
-                <p className={`text-xs mt-0.5 ${st.status === 'error' || st.status === 'loggedout' ? 'text-red-400' : 'text-(--muted)'}`}>{st.statusMessage}</p>
+                <small style={st.status === 'error' || st.status === 'loggedout' ? { color: 'var(--bad)' } : undefined}>{st.statusMessage}</small>
               ) : st.linked ? (
-                <p className="text-xs text-(--muted) mt-0.5 tabular-nums">{st.contacts.total} contacten{st.enabled ? '' : ' · uitgeschakeld'}</p>
-              ) : null}
-            </div>
+                <small className="tabular-nums">{st.contacts.total} contacten{st.enabled ? '' : ' · uitgeschakeld'}</small>
+              ) : st.linked || st.qr || st.enabled ? <small>{statusText}</small> : null}
+            </span>
             {st.linked && (
-              <input type="checkbox" className="ios-switch shrink-0" checked={st.enabled} disabled={busy} aria-label="WhatsApp aan"
-                title={st.enabled ? 'WhatsApp uitzetten' : 'WhatsApp aanzetten'}
-                onChange={(e) => void run(() => whatsapp.save({ enabled: e.target.checked }), e.target.checked ? 'WhatsApp aangezet.' : 'WhatsApp uitgezet.')} />
+              <span className="pf-c">
+                <Toggle checked={st.enabled} disabled={busy} label="WhatsApp aan"
+                  onChange={(v) => void run(() => whatsapp.save({ enabled: v }), v ? 'WhatsApp aangezet.' : 'WhatsApp uitgezet.')} />
+              </span>
+            )}
+            {!st.linked && !st.qr && (
+              <span className="pf-c">
+                <button className="pf-btn pri wa-go" disabled={busy || (st.enabled && st.status === 'connecting')}
+                  onClick={() => void run(() => whatsapp.save({ enabled: true }), '')}>
+                  {st.status === 'qr_expired' || st.status === 'loggedout' ? 'Nieuwe QR-code' : 'Koppel WhatsApp'}
+                </button>
+              </span>
             )}
           </div>
 
-          {st.linked ? (
-            <div className="flex flex-wrap gap-2 mt-4">
-              <button className={secondary} disabled={busy || !st.enabled || st.status !== 'ok'}
+          {st.linked && (
+            <div className="pf-row" style={{ minHeight: 0, gap: 8, flexWrap: 'wrap' }}>
+              <button className="pf-btn" disabled={busy || !st.enabled || st.status !== 'ok'}
                 onClick={() => void run(() => whatsapp.syncContacts(), 'Contacten gesynchroniseerd.')}>
                 Synchroniseren
               </button>
-              <button className={secondary + ' hover:!text-red-400'} disabled={busy}
-                onClick={() => {
-                  if (confirm('WhatsApp ontkoppelen? Het apparaat verdwijnt ook uit Gekoppelde apparaten op je telefoon.')) {
-                    void run(() => whatsapp.unlink(), 'Ontkoppeld.');
-                  }
-                }}>
-                Ontkoppelen
-              </button>
+              <ConfirmInline prompt="Zeker? Het apparaat verdwijnt ook uit je telefoon" yes="Ontkoppelen"
+                onConfirm={() => void run(() => whatsapp.unlink(), 'Ontkoppeld.')}
+                trigger={(open) => <button className="pf-btn link bad" disabled={busy} onClick={open}>Ontkoppelen</button>} />
             </div>
-          ) : st.qr ? (
-            <div className="mt-4 flex flex-col items-start gap-3">
+          )}
+
+          {!st.linked && st.qr && (
+            <div className="pf-row pf-stack pf-fade">
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={st.qr} alt="WhatsApp QR-code" width={256} height={256} className="w-64 h-64 rounded-lg bg-white p-2" />
-              <p className="text-xs text-(--muted)">WhatsApp → Gekoppelde apparaten → Apparaat koppelen.</p>
-              <button className={secondary} disabled={busy} onClick={() => void run(() => whatsapp.save({ enabled: false }), '')}>Annuleren</button>
-            </div>
-          ) : (
-            <div className="mt-4">
-              <button className={primary} disabled={busy || (st.enabled && st.status === 'connecting')}
-                onClick={() => void run(() => whatsapp.save({ enabled: true }), '')}>
-                {st.status === 'qr_expired' || st.status === 'loggedout' ? 'Nieuwe QR-code' : 'Koppel WhatsApp'}
-              </button>
+              <img src={st.qr} alt="WhatsApp QR-code" width={256} height={256} className="w-64 h-64 rounded-lg bg-white p-2 max-w-full" />
+              <small style={{ color: 'var(--muted)', fontSize: 13 }}>WhatsApp → Gekoppelde apparaten → Apparaat koppelen.</small>
+              <div><button className="pf-btn" disabled={busy} onClick={() => void run(() => whatsapp.save({ enabled: false }), '')}>Annuleren</button></div>
             </div>
           )}
         </div>

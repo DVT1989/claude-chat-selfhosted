@@ -1,5 +1,6 @@
 'use client';
 
+import { ConfirmInline, IconBtn, Ico } from '@/components/settings/ui';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import EmptyState from '@/components/ui/EmptyState';
 import { NavIcons } from '@/components/navItems';
@@ -65,7 +66,7 @@ function AddSkill({ onDone, onCancel }: { onDone: (name: string) => void; onCanc
     <form onSubmit={save} className="space-y-4">
       <div className="flex justify-end">
         <button type="button" onClick={() => fileRef.current?.click()}
-          className="text-sm px-3 py-1.5 rounded-control border border-(--border) text-(--text) hover:bg-(--border)/40 transition-colors">
+          className="pf-btn pf-t32">
           {fromFile ? `Geladen: ${fromFile}` : 'SKILL.md uploaden'}
         </button>
         <input ref={fileRef} type="file" accept=".md,text/markdown,text/plain" className="hidden"
@@ -74,30 +75,30 @@ function AddSkill({ onDone, onCancel }: { onDone: (name: string) => void; onCanc
 
       <div className="grid gap-4 md:grid-cols-2">
         <label className="block">
-          <span className="block text-xs text-(--muted) mb-1.5">Naam</span>
+          <span className="block text-[12px] leading-4 text-(--muted) mb-1.5">Naam</span>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="bijv. offerte-schrijven" className={field} required />
         </label>
         <label className="block">
-          <span className="block text-xs text-(--muted) mb-1.5">Wanneer gebruiken (beschrijving)</span>
+          <span className="block text-[12px] leading-4 text-(--muted) mb-1.5">Wanneer gebruiken (beschrijving)</span>
           <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Gebruik bij het schrijven van een offerte voor een klant" className={field} required />
         </label>
       </div>
       <label className="block">
-        <span className="block text-xs text-(--muted) mb-1.5">Instructies voor Claude (Markdown)</span>
+        <span className="block text-[12px] leading-4 text-(--muted) mb-1.5">Instructies voor Claude (Markdown)</span>
         <textarea value={instructions} onChange={(e) => setInstructions(e.target.value)} rows={10}
           placeholder={'# Offerte schrijven\n\n1. Vraag naar de klant en het project.\n2. Gebruik de vaste opbouw: …'}
           className={`${field} font-mono text-[13px] leading-relaxed resize-y`} required />
       </label>
-      <p className="text-xs text-(--muted)">
+      <p className="text-[12px] leading-4 text-(--muted)">
         Claude kiest de skill op basis van de beschrijving. Zelfde naam als een gedeelde skill vervangt die voor jou.
       </p>
-      {error && <p className="text-sm text-red-400">{error}</p>}
+      {error && <p className="text-sm text-(--bad)">{error}</p>}
       <div className="flex gap-2">
         <button type="submit" disabled={busy}
-          className="px-4 py-2 rounded-control bg-(--accent-strong) text-white text-sm font-medium disabled:opacity-50">
+          className="pf-btn pri">
           {busy ? 'Opslaan…' : 'Skill opslaan'}
         </button>
-        <button type="button" onClick={onCancel} className="px-4 py-2 rounded-control text-sm text-(--muted) hover:text-(--text)">
+        <button type="button" onClick={onCancel} className="pf-btn">
           Annuleren
         </button>
       </div>
@@ -138,16 +139,16 @@ function ZipUpload({ onDone, onCancel }: { onDone: (msg: string) => void; onCanc
         onDrop={(e) => { e.preventDefault(); setOver(false); void send(e.dataTransfer.files?.[0]); }}
         className={`rounded-card border border-dashed px-4 py-8 text-center transition-colors ${over ? 'border-(--accent) bg-(--accent)/10' : 'border-(--border)'}`}>
         <p className="text-sm text-(--text)">Sleep een .skill- of .zip-bestand hierheen</p>
-        <p className="text-xs text-(--muted) mt-1">Zoals je het uit Claude Desktop downloadt. Scripts en andere bestanden in de skill gaan mee. Zelfde naam vervangt je eigen skill.</p>
+        <p className="text-[12px] leading-4 text-(--muted) mt-1">Zoals je het uit Claude Desktop downloadt. Scripts en andere bestanden in de skill gaan mee. Zelfde naam vervangt je eigen skill.</p>
         <button type="button" disabled={busy} onClick={() => ref.current?.click()}
-          className="mt-4 px-4 py-2 rounded-control bg-(--accent-strong) text-white text-sm font-medium disabled:opacity-50">
+          className="pf-btn pri mt-4">
           {busy ? 'Uploaden…' : 'Bestand kiezen'}
         </button>
         <input ref={ref} type="file" accept=".skill,.zip,application/zip" className="hidden"
           onChange={(e) => { void send(e.target.files?.[0]); e.target.value = ''; }} />
       </div>
-      {error && <p className="text-sm text-red-400">{error}</p>}
-      <button type="button" onClick={onCancel} className="px-4 py-2 rounded-control text-sm text-(--muted) hover:text-(--text)">Annuleren</button>
+      {error && <p className="text-sm text-(--bad)">{error}</p>}
+      <button type="button" onClick={onCancel} className="pf-btn">Annuleren</button>
     </div>
   );
 }
@@ -177,20 +178,20 @@ function GithubImport({ onDone, onCancel }: { onDone: (msg: string) => void; onC
   return (
     <form onSubmit={run} className="space-y-4">
       <label className="block">
-        <span className="block text-xs text-(--muted) mb-1.5">GitHub-link</span>
+        <span className="block text-[12px] leading-4 text-(--muted) mb-1.5">GitHub-link</span>
         <input value={url} onChange={(e) => setUrl(e.target.value)} required autoFocus
           placeholder="https://github.com/anthropics/skills/tree/main/skills/pdf" className={field} />
       </label>
-      <p className="text-xs text-(--muted)">
+      <p className="text-[12px] leading-4 text-(--muted)">
         Repo, map of SKILL.md (alleen publiek). Bestaande skill wordt bijgewerkt. Alleen vertrouwde bronnen: Claude kan de scripts uitvoeren.
       </p>
-      {error && <p className="text-sm text-red-400">{error}</p>}
+      {error && <p className="text-sm text-(--bad)">{error}</p>}
       <div className="flex gap-2">
         <button type="submit" disabled={busy}
-          className="px-4 py-2 rounded-control bg-(--accent-strong) text-white text-sm font-medium disabled:opacity-50">
+          className="pf-btn pri">
           {busy ? 'Ophalen…' : 'Importeren'}
         </button>
-        <button type="button" onClick={onCancel} className="px-4 py-2 rounded-control text-sm text-(--muted) hover:text-(--text)">
+        <button type="button" onClick={onCancel} className="pf-btn">
           Annuleren
         </button>
       </div>
@@ -268,7 +269,6 @@ export default function SkillsPage() {
   }
 
   async function remove(name: string) {
-    if (!confirm(`Skill "${name}" verwijderen?`)) return;
     try {
       await skillsApi.remove(name);
       setNotice(`"${name}" is verwijderd.`);
@@ -291,7 +291,7 @@ export default function SkillsPage() {
     return [...map.entries()];
   }, [data, q]);
 
-  if (error) return <p className="text-sm text-red-400">{error}</p>;
+  if (error) return <p className="text-sm text-(--bad)">{error}</p>;
 
   if (!data) {
     return (
@@ -315,7 +315,7 @@ export default function SkillsPage() {
         </div>
         {!adding && (
           <button onClick={() => { setAdding(true); setNotice(''); }}
-            className="px-4 py-2 rounded-control bg-(--accent-strong) text-white text-sm font-medium">
+            className="pf-btn pri">
             + Skill toevoegen
           </button>
         )}
@@ -329,7 +329,7 @@ export default function SkillsPage() {
           />
         </div>
       )}
-      {notice && <p className="mb-5 text-sm text-green-400">{notice}</p>}
+      {notice && <p className="mb-5 text-sm text-(--ok)">{notice}</p>}
 
       <input
         type="search"
@@ -341,7 +341,7 @@ export default function SkillsPage() {
       />
 
       <section className="mb-7">
-        <h2 className="text-xs font-medium text-(--muted) mb-2 px-1">Mijn skills ({own.length})</h2>
+        <h2 className="text-[12px] leading-4 font-medium text-(--muted) mb-2 px-1">Mijn skills ({own.length})</h2>
         {own.length === 0 ? (
           q ? (
             <p className="rounded-card border border-dashed border-(--border) px-4 py-4 text-sm text-(--muted)">Geen eigen skills gevonden.</p>
@@ -356,29 +356,24 @@ export default function SkillsPage() {
               <li key={s.name} data-focus-id={s.name} className="px-4 py-3 bg-(--input) flex items-start gap-3">
                 <div className="flex-1 min-w-0">
                   <span className="font-mono text-[13px] text-(--text) break-all">{s.name}</span>
-                  {s.shared && <span className="tr-line ml-2 align-middle text-[11px] px-1.5 py-0.5 rounded-full bg-(--accent)/10 text-(--accent)">
+                  {s.shared && <span className="tr-line ml-2 align-middle text-[12px] leading-4 px-1.5 py-0.5 rounded-full bg-(--accent)/10 text-(--accent)">
                     {s.share?.visibility === 'selected' ? `gedeeld met ${(s.share.users.length + s.share.groups.length)} keuze${(s.share.users.length + s.share.groups.length) === 1 ? '' : 's'}` : 'gedeeld met iedereen'}</span>}
                   {s.description && <p className="text-sm text-(--muted) mt-1 line-clamp-3">{s.description}</p>}
                   {isAdmin && <SkillSharePanel name={s.name} share={s.share ?? { visibility: 'private', users: [], groups: [] }} busy={sharing === s.name} onSave={share} />}
                   {s.source && (
-                    <a href={s.source} target="_blank" rel="noreferrer" className="inline-block mt-1 text-xs text-(--accent) hover:underline break-all">
+                    <a href={s.source} target="_blank" rel="noreferrer" className="inline-block mt-1 text-[12px] leading-4 text-(--accent) hover:underline break-all">
                       {s.source.replace(/^https:\/\/github\.com\//, 'github.com/').replace(/\/tree\/HEAD/, '')}
                     </a>
                   )}
                 </div>
                 {s.source && (
                   <button onClick={() => void update(s.name, s.source!)} disabled={updating === s.name} title="Opnieuw ophalen van GitHub"
-                    className="shrink-0 h-8 px-2.5 rounded-lg text-xs text-(--muted) hover:text-(--text) hover:bg-(--border)/40 transition-colors disabled:opacity-50">
+                    className="pf-btn pf-t32 shrink-0">
                     {updating === s.name ? 'Bijwerken…' : 'Bijwerken'}
                   </button>
                 )}
-                <button onClick={() => void remove(s.name)} title="Verwijderen" aria-label={`${s.name} verwijderen`}
-                  className="shrink-0 w-8 h-8 flex items-center justify-center rounded-lg text-(--muted) hover:text-red-400 hover:bg-red-500/10 transition-colors">
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                      d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                  </svg>
-                </button>
+                <ConfirmInline prompt="Verwijderen?" onConfirm={() => void remove(s.name)}
+                  trigger={(open) => <IconBtn label={`${s.name} verwijderen`} tone="bad" onClick={open}>{Ico.trash}</IconBtn>} />
               </li>
             ))}
           </ul>
@@ -387,13 +382,13 @@ export default function SkillsPage() {
 
       {byOthers.length > 0 && (
         <section className="mb-7">
-          <h2 className="text-xs font-medium text-(--muted) mb-2 px-1">Gedeeld door anderen ({byOthers.length})</h2>
+          <h2 className="text-[12px] leading-4 font-medium text-(--muted) mb-2 px-1">Gedeeld door anderen ({byOthers.length})</h2>
           <ul className="rounded-card border border-(--border) divide-y divide-(--border) overflow-hidden">
             {byOthers.map((s, i) => (
               <li key={s.name} style={{ '--i': Math.min(i, 8) } as React.CSSProperties} className="wa-row-in px-4 py-3 bg-(--input)">
                 <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                   <span className="font-mono text-[13px] text-(--text) break-all">{s.name}</span>
-                  <span className="text-[11px] px-1.5 py-0.5 rounded-full bg-(--accent)/10 text-(--accent) shrink-0">Gedeeld door {s.owner}</span>
+                  <span className="text-[12px] leading-4 px-1.5 py-0.5 rounded-full bg-(--accent)/10 text-(--accent) shrink-0">Gedeeld door {s.owner}</span>
                 </div>
                 {s.description && <p className="text-sm text-(--muted) mt-1 line-clamp-3">{s.description}</p>}
               </li>
@@ -406,13 +401,13 @@ export default function SkillsPage() {
 
       {groups.map(([source, list]) => (
         <section key={source} className="mb-7">
-          <h2 className="text-xs font-medium text-(--muted) mb-2 px-1">{sourceLabel(source)} ({list.length})</h2>
+          <h2 className="text-[12px] leading-4 font-medium text-(--muted) mb-2 px-1">{sourceLabel(source)} ({list.length})</h2>
           <ul className="rounded-card border border-(--border) divide-y divide-(--border) overflow-hidden">
             {list.map((s) => (
               <li key={s.folder} className="px-4 py-3 bg-(--input)">
                 <div className="flex items-baseline justify-between gap-3">
                   <span className="font-mono text-[13px] text-(--text) break-all">{s.name}</span>
-                  <span className="text-[11px] text-(--muted) shrink-0 tabular-nums">{s.sizeKB} KB</span>
+                  <span className="text-[12px] leading-4 text-(--muted) shrink-0 tabular-nums">{s.sizeKB} KB</span>
                 </div>
                 {s.description && <p className="text-sm text-(--muted) mt-1 line-clamp-3">{s.description}</p>}
               </li>
@@ -423,13 +418,13 @@ export default function SkillsPage() {
 
       {data.hooks && data.hooks.length > 0 && (
         <section className="mb-7">
-          <h2 className="text-xs font-medium text-(--muted) mb-2 px-1">Actieve hooks ({data.hooks.length})</h2>
+          <h2 className="text-[12px] leading-4 font-medium text-(--muted) mb-2 px-1">Actieve hooks ({data.hooks.length})</h2>
           <ul className="rounded-card border border-(--border) divide-y divide-(--border) overflow-hidden">
             {data.hooks.map((h) => (
               <li key={h.plugin + h.event} className="px-4 py-3 bg-(--input)">
                 <div className="flex items-baseline justify-between gap-3">
                   <span className="font-mono text-[13px] text-(--text)">{sourceLabel('plugin:' + h.plugin)}</span>
-                  <span className="text-[11px] text-(--muted) shrink-0">{h.event}</span>
+                  <span className="text-[12px] leading-4 text-(--muted) shrink-0">{h.event}</span>
                 </div>
                 <p className="text-sm text-(--muted) mt-1">{h.what}</p>
               </li>
@@ -451,13 +446,13 @@ function SkillSharePanel({ name, share, busy, onSave }: {
   const vis = share.visibility, users = share.users, groups = share.groups;
   useEffect(() => { if (open && !targets) agentsApi.shareTargets().then(setTargets).catch(() => undefined); }, [open, targets]);
   const flip = (arr: string[], id: string) => (arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
-  const seg = (on: boolean) => clsx('flex-1 px-3 py-1.5 rounded-lg text-sm transition-colors duration-200 disabled:opacity-60',
+  const seg = (on: boolean) => clsx('flex-1 px-3 py-1.5 min-h-[32px] pointer-coarse:min-h-[44px] rounded-lg text-sm transition-colors duration-200 disabled:opacity-60',
     on ? 'bg-(--accent-strong) text-white shadow-sm' : 'text-(--muted) hover:text-(--text)');
   const chip = (on: boolean) => clsx('min-h-11 rounded-xl border px-3 py-2 cursor-pointer transition-colors duration-200 flex items-center gap-2 text-sm text-(--text)',
     on ? 'border-(--accent) bg-(--accent)/10' : 'border-(--border) bg-(--bg) hover:border-(--accent)/50');
   return (
     <div className="mt-2">
-      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="text-xs text-(--muted) hover:text-(--text) transition-colors min-h-8">
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="pf-btn link pf-t32 pf-flush">
         Delen: {vis === 'all' ? 'iedereen' : vis === 'selected' ? 'keuze' : 'alleen ik'}
       </button>
       {open && (

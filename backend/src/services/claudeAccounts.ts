@@ -6,36 +6,66 @@ import { chownRun } from './runUsers';
 import { createUsageReader, type UsageRecord } from './usageCache';
 import { query } from '../db';
 
-/** Chat account choice of a user (users.preferences.account_switch). */
-export interface AccountSwitch { auto: boolean; slots: number[] | null; fixed: number }
-export const DEFAULT_SWITCH: AccountSwitch = { auto: true, slots: null, fixed: 0 };
+/**
+ * Chat account choice of a user (users.preferences.account_switch): one list in a chosen order.
+ * Position 1 goes first; with auto on the next one takes over at SWITCH_AT, with auto off only position 1 is used.
+ * order holds slot numbers; linked slots missing from it come last (by slot), unknown slots are ignored.
+ */
+export interface AccountSwitch { auto: boolean; order: number[]; /** slots that stay linked but do not take part in switching */ excluded: number[] }
+export const DEFAULT_SWITCH: AccountSwitch = { auto: true, order: [], excluded: [] };
+
+const isSlot = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 20;
+
+/** Pure (tested): the stored order; the older slots/fixed preference becomes an order (fixed first when auto is off). */
+export function parseSwitch(v: unknown): AccountSwitch {
+  if (!v || typeof v !== 'object') return DEFAULT_SWITCH;
+  const o = v as { auto?: unknown; order?: unknown; slots?: unknown; fixed?: unknown; excluded?: unknown };
+  const auto = o.auto !== false;
+  let order: number[];
+  if (Array.isArray(o.order)) order = o.order.filter(isSlot);
+  else {
+    order = [];
+    if (!auto && isSlot(o.fixed)) order.push(o.fixed);
+    if (Array.isArray(o.slots)) order.push(...o.slots.filter(isSlot));
+  }
+  const excluded = Array.isArray(o.excluded) ? [...new Set(o.excluded.filter(isSlot))] : [];
+  return { auto, order: [...new Set(order)], excluded };
+}
 
 export async function getAccountSwitch(userId: string): Promise<AccountSwitch> {
   try {
-    const r = await query<{ v: Partial<AccountSwitch> | null }>("SELECT preferences->'account_switch' AS v FROM users WHERE id = $1", [userId]);
-    const v = r.rows[0]?.v;
-    if (!v || typeof v !== 'object') return DEFAULT_SWITCH;
-    return {
-      auto: v.auto !== false,
-      slots: Array.isArray(v.slots) && v.slots.length ? v.slots.filter((n) => Number.isInteger(n) && n >= 0) : null,
-      fixed: Number.isInteger(v.fixed) && (v.fixed as number) >= 0 ? (v.fixed as number) : 0,
-    };
+    const r = await query<{ v: unknown }>("SELECT preferences->'account_switch' AS v FROM users WHERE id = $1", [userId]);
+    return parseSwitch(r.rows[0]?.v);
   } catch { return DEFAULT_SWITCH; }
 }
 
-/** Slots a user's own chats may use; null = all. Unknown slots are ignored by pickAccount (then all). */
-export async function chatSlots(userId: string): Promise<number[] | null> {
-  const c = await getAccountSwitch(userId);
-  if (!c.auto) return [c.fixed];
-  return c.slots;
+export async function saveAccountSwitch(userId: string, v: AccountSwitch): Promise<void> {
+  await query("UPDATE users SET preferences = COALESCE(preferences, '{}'::jsonb) || jsonb_build_object('account_switch', $1::jsonb) WHERE id = $2", [JSON.stringify(v), userId]);
 }
 
 /**
- * Several Claude subscriptions per user. Account 1 is the login in the user's home
+ * Pure: the accounts a chat may use. Excluded ones are skipped (the first taking part begins);
+ * with auto off only that first one. Never empty: when everything is excluded, all count.
+ */
+export function activePool<T extends { slot: number }>(accounts: T[], sw: AccountSwitch): T[] {
+  if (accounts.length < 2) return accounts;
+  const taking = accounts.filter((a) => !sw.excluded.includes(a.slot));
+  const pool = taking.length ? taking : accounts;
+  return sw.auto ? pool : pool.slice(0, 1);
+}
+
+/** Pure (tested): accounts in the chosen order; slots not in the order follow, by slot. */
+export function sortByOrder<T extends { slot: number }>(list: T[], order: number[]): T[] {
+  const rank = (s: number) => { const i = order.indexOf(s); return i < 0 ? order.length + s : i; };
+  return [...list].sort((a, b) => rank(a.slot) - rank(b.slot));
+}
+
+/**
+ * Several Claude subscriptions per user, in one list. Slot 0 is the login in the user's home
  * (~/.claude.json); extra accounts keep only their own login in ~/.accounts/<slot>/.claude.json.
  * Every run uses the user's home (so all conversations and --resume are shared) and only the
  * access token of the chosen account (CLAUDE_CODE_OAUTH_TOKEN). Before each run the account with
- * room is picked: account 1 while it is under SWITCH_AT percent, otherwise the next one.
+ * room is picked: position 1 of the user's order while it is under SWITCH_AT percent, otherwise the next one.
  */
 
 export const SWITCH_AT = 95;
@@ -86,23 +116,30 @@ function readLogin(dir: string): { token: string | null; email: string | null; p
   }
 }
 
-/** Accounts with a login, account 1 first. */
-export function listAccounts(userId: string): ClaudeAccount[] {
+/** Accounts with a login, by slot, or in the user's chosen order when `order` is given (see sortByOrder). */
+export function listAccounts(userId: string, order: number[] = []): ClaudeAccount[] {
   const slots = [0];
   const root = accountsRoot(userId);
   if (existsSync(root)) {
     for (const name of readdirSync(root)) if (/^[1-9]\d*$/.test(name)) slots.push(Number(name));
   }
-  return slots.sort((a, b) => a - b)
+  const list = slots.sort((a, b) => a - b)
     .map((slot) => ({ slot, dir: accountDir(userId, slot), ...readLogin(accountDir(userId, slot)) }))
     .filter((a) => a.token)
     .map(({ slot, dir, email, plan }) => ({ slot, dir, email, plan }));
+  return order.length ? sortByOrder(list, order) : list;
 }
 
-/** First free slot for a new account. */
+/** Accounts in the user's chosen order, with that choice. */
+export async function orderedAccounts(userId: string): Promise<{ accounts: ClaudeAccount[]; sw: AccountSwitch }> {
+  const sw = await getAccountSwitch(userId);
+  return { accounts: listAccounts(userId, sw.order), sw };
+}
+
+/** First free slot for a new account; slot 0 (the home login) is reused when it is empty. */
 export function nextSlot(userId: string): number {
   const used = new Set(listAccounts(userId).map((a) => a.slot));
-  let s = 1;
+  let s = 0;
   while (used.has(s)) s++;
   return s;
 }
@@ -119,20 +156,25 @@ export function ensureAccountDir(userId: string, slot: number): string {
   return dir;
 }
 
-/** Remove an extra account's login. Account 1 is removed with the normal logout. */
+/**
+ * Remove one account's login. Slot 0 is the login in the user's home: only its .claude.json goes
+ * (the home itself holds all conversations and stays). Other slots lose their own folder.
+ */
 export function removeAccount(userId: string, slot: number): boolean {
-  if (!Number.isInteger(slot) || slot < 1) return false;
+  if (!Number.isInteger(slot) || slot < 0) return false;
+  if (!listAccounts(userId).some((a) => a.slot === slot)) return false;
   const dir = accountDir(userId, slot);
-  if (!existsSync(dir)) return false;
-  rmSync(dir, { recursive: true, force: true });
+  if (slot === 0) rmSync(join(dir, '.claude.json'), { force: true });
+  else rmSync(dir, { recursive: true, force: true });
   void usageReader.drop(dir);
   limitedUntil.delete(dir);
   limitedAt.delete(dir);
   return true;
 }
 
-export function accountLabel(a: { slot: number; email: string | null }): string {
-  return a.email ? `account ${a.slot + 1} (${a.email})` : `account ${a.slot + 1}`;
+/** Position in the list (1-based) is the account's name for the user. */
+export function accountLabel(a: { email: string | null }, position: number): string {
+  return a.email ? `account ${position} (${a.email})` : `account ${position}`;
 }
 
 const limitedUntil = new Map<string, number>();
@@ -248,16 +290,20 @@ export interface PickedAccount {
 /** Account and token for the next run of this user. */
 export async function pickAccount(userId: string, allowed: number[] | null = null): Promise<PickedAccount> {
   const home = getUserHomeDir(userId);
-  const all = listAccounts(userId);
-  // no agent limit: the user's own choice (automatic switching over all or chosen accounts, or one fixed account)
-  if (!allowed?.length && all.length > 1) allowed = await chatSlots(userId);
+  const { accounts: all, sw } = await orderedAccounts(userId);
+  // no agent limit: the user's own choice (automatic switching over the list, or only position 1)
+  if (!allowed?.length) {
+    const pool = activePool(all, sw);
+    if (pool.length < all.length) allowed = pool.map((a) => a.slot);
+  }
   // an agent limited to certain accounts (agents.account_slots); none of them linked any more = all
   const only = allowed?.length ? all.filter((a) => allowed.includes(a.slot)) : [];
   const accounts = only.length ? only : all;
-  if (only.length === 1) {
-    return { slot: only[0].slot, dir: only[0].dir, token: await getValidAccessToken(only[0].dir, { forRun: true }), switched: null };
+  if (accounts.length === 1) {
+    // the one linked account, whatever its slot (slot 0 may have been unlinked)
+    return { slot: accounts[0].slot, dir: accounts[0].dir, token: await getValidAccessToken(accounts[0].dir, { forRun: true }), switched: null };
   }
-  if (accounts.length <= 1) {
+  if (accounts.length === 0) {
     return { slot: 0, dir: home, token: await getValidAccessToken(home, { forRun: true }), switched: null };
   }
   const rated = await Promise.all(accounts.map(async (a) => {
@@ -270,12 +316,13 @@ export async function pickAccount(userId: string, allowed: number[] | null = nul
   lastSlot.set(key, chosen.slot);
   let switched: PickedAccount['switched'] = null;
   if (chosen.slot !== prev) {
+    const pos = (slot: number) => all.findIndex((a) => a.slot === slot) + 1;
     const from = rated.find((a) => a.slot === prev);
     const why = from ? (from.limitedUntil > Date.now() ? 'zit aan zijn limiet' : `zit op ${Math.round(from.load)}%`) : 'is niet meer gekoppeld';
     switched = {
-      message: chosen.slot === 0
-        ? `Terug op ${accountLabel(chosen)}: daar is weer ruimte.`
-        : `Even gewisseld naar ${accountLabel(chosen)}: ${from ? accountLabel(from) : 'het vorige account'} ${why}. Het gesprek loopt gewoon door.`,
+      message: chosen.slot === accounts[0].slot
+        ? `Terug op ${accountLabel(chosen, pos(chosen.slot))}: daar is weer ruimte.`
+        : `Even gewisseld naar ${accountLabel(chosen, pos(chosen.slot))}: ${from ? accountLabel(from, pos(from.slot)) : 'het vorige account'} ${why}. Het gesprek loopt gewoon door.`,
     };
   }
   return { slot: chosen.slot, dir: chosen.dir, token: await getValidAccessToken(chosen.dir, { forRun: true }), switched };
@@ -299,15 +346,14 @@ export interface AccountOverview { slot: number; email: string | null; plan: str
 
 /** All accounts with their usage and which one the next message would use (read-only). */
 export async function accountsOverview(userId: string, opts: { swr?: boolean; fresh?: boolean } = {}): Promise<AccountOverview[]> {
-  const accounts = listAccounts(userId);
+  const { accounts, sw } = await orderedAccounts(userId);
   if (!accounts.length) return [];
   const rated = await Promise.all(accounts.map(async (a) => {
     const usage = await accountUsage(a.dir, opts);
     return { ...a, usage, load: load(usage), limitedUntil: lockFor(a.dir, usage) };
   }));
-  const allowed = accounts.length > 1 ? await chatSlots(userId) : null;
-  const chosen = allowed ? rated.filter((a) => allowed.includes(a.slot)) : [];
-  const pool = chosen.length ? chosen : rated;
+  // excluded accounts do not take part; auto off: only the first one that does (the others are reserve)
+  const pool = activePool(rated, sw);
   const active = chooseAccount(pool).slot;
   const now = Date.now();
   return rated.map((a) => {

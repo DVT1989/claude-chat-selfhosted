@@ -20,7 +20,7 @@ export const NavIcons = {
   claudeWhite: (c?: string) => <span className="claude-white inline-flex"><ClaudeLogo className={c ?? 'w-[22px] h-[22px]'} /></span>,
   connectors: (c?: string) => <Icon className={c}><path d="M12 22v-5" /><path d="M9 8V2M15 8V2" /><path d="M18 8v4a5 5 0 0 1-5 5h-2a5 5 0 0 1-5-5V8Z" /></Icon>,
   devices: (c?: string) => <Icon className={c}><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></Icon>,
-  m365: (c?: string) => <Icon className={c}><rect x="3" y="3" width="7.5" height="7.5" rx="1.5" /><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" /><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" /><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" /></Icon>,
+  m365: (c?: string) => <Icon className={c}><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="m3.5 7 8.5 6 8.5-6" /></Icon>,
   bot: (c?: string) => <Icon className={c}><path d="M12 8V4H8" /><rect x="4" y="8" width="16" height="12" rx="3" /><path d="M2 14h2M20 14h2M15 13v2M9 13v2" /></Icon>,
   whatsapp: (c?: string) => <Icon className={c}><rect x="5" y="2" width="14" height="20" rx="3" /><path d="M12 18h.01" /></Icon>,
   skills: (c?: string) => <Icon className={c}><path d="M9.94 15.5A2 2 0 0 0 8.5 14.06l-6.13-1.58a.5.5 0 0 1 0-.96L8.5 9.94A2 2 0 0 0 9.94 8.5l1.58-6.13a.5.5 0 0 1 .96 0L14.06 8.5A2 2 0 0 0 15.5 9.94l6.13 1.58a.5.5 0 0 1 0 .96L15.5 14.06a2 2 0 0 0-1.44 1.44l-1.58 6.13a.5.5 0 0 1-.96 0Z" /><path d="M20 3v4M22 5h-4" /></Icon>,
@@ -47,6 +47,8 @@ export const NavIcons = {
   assistant: (c?: string) => <Icon className={c}><path d="M7.5 19.8A9 9 0 1 0 4.2 16.5L3 21Z" /><path d="M12 8c.5 2 1.5 3 3.5 3.5-2 .5-3 1.5-3.5 3.5-.5-2-1.5-3-3.5-3.5 2-.5 3-1.5 3.5-3.5Z" /></Icon>,
   /** clock with a turning arrow: scheduled tasks */
   tasks: (c?: string) => <Icon className={c}><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6" /><path d="M20.5 3.5V8H16" /><path d="M12 7.5V12l3 2" /></Icon>,
+  /** circular arrow with a clock hand: session reset */
+  sessions: (c?: string) => <Icon className={c}><path d="M21 12a8.5 8.5 0 0 1-12.4 7.5L3.5 21l1.5-4.6A8.5 8.5 0 1 1 21 12Z" /><path d="M9 10.5a3.5 3.5 0 1 1 1 3.5" /><path d="M9 8v2.5h2.5" /></Icon>,
   plus: (c?: string) => <Icon className={c}><path d="M12 5v14M5 12h14" /></Icon>,
   /** map with a tab: project */
   folder: (c?: string) => <Icon className={c}><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5Z" /></Icon>,
@@ -64,6 +66,12 @@ export type NavItem = {
   href: string; label: string; short: string; icon: (c?: string) => React.ReactNode; tint: string; color?: string;
   /** Sub-pages shown as tabs; the item counts as active on any of them */
   children?: NavItem[];
+  /** child only: a divider before this tab in the tab strip (start of a second subgroup) */
+  sep?: boolean;
+  /** Beheer children: subgroup on the overview page; tabs only show siblings of the same subgroup */
+  section?: 'users' | 'system';
+  /** Beheer children: tile text on the overview page */
+  desc?: string;
 };
 
 /** Active check that also covers an item's sub-pages */
@@ -72,7 +80,7 @@ export function isItemActive(pathname: string, item: NavItem): boolean {
 }
 
 const COLORS: Record<string, string> = {
-  '/chat': 'var(--accent)',
+  '/chat': '#CC785C',
   '/settings/profiel': '#71717a',
   '/settings/claude': '#D97757',
   '/settings/connectors': '#3b82f6',
@@ -81,8 +89,9 @@ const COLORS: Record<string, string> = {
   '/settings/whatsapp': '#22c55e',
   '/settings/skills': '#8b5cf6',
   '/settings/taken': '#8b5cf6',
-  '/settings/apparaten': '#6366f1',
-  '/settings/agent': '#6366f1',
+  '/settings/sessies': '#8b5cf6',
+  '/settings/apparaten': '#0d9488',
+  '/settings/agent': '#0d9488',
   '/settings/agents': '#a855f7',
   '/settings/swarm': '#ec4899',
   '/settings/geheugen': '#ec4899',
@@ -91,9 +100,13 @@ const COLORS: Record<string, string> = {
   '/settings/admin': '#10b981',
   '/settings/backups': '#14b8a6',
   '/settings/changelog': '#f59e0b',
+  '/settings/verzoeken': '#8b5cf6',
+  '/settings/gebruiker-claude': '#D97757',
+  '/settings/mijn-claude': '#71717a',
   '/settings/installaties': '#8b5cf6',
   '/settings/groepen': '#0ea5e9',
   '/settings/kennis': '#f59e0b',
+  '/settings/beheer': '#64748b',
 };
 export function navColor(href: string): string {
   return COLORS[href] ?? 'var(--accent)';
@@ -102,66 +115,71 @@ export type NavGroup = { title: string; items: NavItem[] };
 
 type Labels = { profile: string; claudeCode: string; connectors: string; users: string; n?: (key: string) => string };
 
-/** The settings sections; the rail shows them as icons, the phone settings screen as an iOS list. */
+export const BEHEER_HREF = '/settings/beheer';
+
+/**
+ * One register for the rail, the phone tab bar, the tab strips and the Beheer overview (Designer 2026-11-27).
+ * Rail: Chats | Koppelingen, Assistent, Apparaten | Beheer (admins) + avatar. Missing items (e.g. no SSO on an
+ * installation) simply drop out: empty subgroups and groups disappear, nothing relies on counts or positions.
+ */
 export function settingsGroups(l: Labels, isAdmin: boolean): NavGroup[] {
   const n = l.n ?? ((k: string) => k);
+  const beheer: NavItem[] = isAdmin ? [
+    // Systeem
+    { href: '/settings/adminprompt', label: n('adminChat'), short: n('adminShort'), icon: NavIcons.terminal, tint: 'bg-slate-600', section: 'system', desc: n('descAdminChat') },
+    { href: '/settings/backups', label: n('backups'), short: n('backups'), icon: NavIcons.backups, tint: 'bg-teal-500', section: 'system', desc: n('descBackups') },
+    { href: '/settings/installaties', label: n('installations'), short: n('installations'), icon: NavIcons.federation, tint: 'bg-violet-500', section: 'system', desc: n('descInstallations') },
+    { href: '/settings/changelog', label: n('changelog'), short: n('changelog'), icon: NavIcons.changelog, tint: 'bg-amber-500', section: 'system', desc: n('descChangelog') },
+    // Gebruikers en toegang
+    { href: '/settings/admin', label: l.users, short: n('users'), icon: NavIcons.users, tint: 'bg-emerald-500', section: 'users', desc: n('descUsers') },
+    { href: '/settings/groepen', label: n('groups'), short: n('groups'), icon: NavIcons.groups, tint: 'bg-sky-500', section: 'users', desc: n('descGroups') },
+    { href: '/settings/verzoeken', label: n('requests'), short: n('requests'), icon: NavIcons.check, tint: 'bg-violet-500', section: 'users', desc: n('descRequests') },
+    { href: '/settings/gebruiker-claude', label: n('userClaude'), short: n('userClaude'), icon: NavIcons.claudeWhite, tint: 'bg-[#D97757]', section: 'users', desc: n('descUserClaude') },
+  ] : [];
   return [
     { title: 'Account', items: [
-      // admins: Installaties (federation) as a second tab under Profiel
-      isAdmin
-        ? { href: '/settings/profiel', label: l.profile, short: n('profile'), icon: NavIcons.profile, tint: 'bg-zinc-500', color: '#71717a', children: [
-            { href: '/settings/profiel', label: l.profile, short: n('profile'), icon: NavIcons.profile, tint: 'bg-zinc-500' },
-            { href: '/settings/installaties', label: 'Installaties', short: 'Installaties', icon: NavIcons.federation, tint: 'bg-violet-500' },
-          ] }
-        : { href: '/settings/profiel', label: l.profile, short: n('profile'), icon: NavIcons.profile, tint: 'bg-zinc-500' },
+      { href: '/settings/profiel', label: l.profile, short: n('profile'), icon: NavIcons.profile, tint: 'bg-zinc-500', color: '#71717a', children: [
+        { href: '/settings/profiel', label: l.profile, short: n('profile'), icon: NavIcons.profile, tint: 'bg-zinc-500' },
+        { href: '/settings/mijn-claude', label: n('myClaude'), short: n('myClaude'), icon: NavIcons.claude, tint: 'bg-[#3a2a24]' },
+      ] },
     ] },
-    // One rail item; the four pages are tabs inside it (see SubTabs in settings/layout.tsx)
-    { title: 'Koppelingen', items: [
-      // opens on the first tab (Claude Code); keeps the blue plug as its own tile
+    { title: 'Werk', items: [
+      // Koppelingen: Claude Code, Connectoren, Microsoft 365 | Telegram, WhatsApp, Agent installeren
       { href: '/settings/claude', label: n('connections'), short: n('connections'), icon: NavIcons.connectors, tint: 'bg-blue-500', color: '#3b82f6', children: [
         { href: '/settings/claude', label: l.claudeCode, short: n('claudeCode'), icon: NavIcons.claude, tint: 'bg-[#3a2a24]' },
         { href: '/settings/connectors', label: l.connectors, short: n('connectors'), icon: NavIcons.connectors, tint: 'bg-blue-500' },
         { href: '/settings/m365', label: n('m365'), short: n('m365'), icon: NavIcons.m365, tint: 'bg-sky-600' },
-        { href: '/settings/telegram', label: n('telegram'), short: n('telegram'), icon: NavIcons.bot, tint: 'bg-sky-400' },
+        { href: '/settings/telegram', label: n('telegram'), short: n('telegram'), icon: NavIcons.bot, tint: 'bg-sky-400', sep: true },
         { href: '/settings/whatsapp', label: n('whatsapp'), short: n('whatsapp'), icon: NavIcons.whatsapp, tint: 'bg-green-500' },
-        { href: '/settings/agent', label: n('installAgent'), short: n('installAgent'), icon: NavIcons.devices, tint: 'bg-indigo-500' },
+        { href: '/settings/agent', label: n('installAgent'), short: n('installAgent'), icon: NavIcons.devices, tint: 'bg-teal-600' },
       ] },
-    ] },
-    { title: 'Uitbreidingen', items: [
-      // Assistent as a group: Taken (opens first), Agents and Skills; the old addresses keep working
-      { href: '/settings/taken', label: n('assistant'), short: n('assistant'), icon: NavIcons.assistant, tint: 'bg-violet-500', color: '#8b5cf6', children: [
-        { href: '/settings/taken', label: n('tasks'), short: n('tasks'), icon: NavIcons.tasks, tint: 'bg-violet-500' },
+      // Assistent: Agents, Skills, Taken | Geheugen, Swarm, Leerlus, Gedeelde kennis (admins). Opens on Agents (first tab).
+      { href: '/settings/agents', label: n('assistant'), short: n('assistant'), icon: NavIcons.assistant, tint: 'bg-violet-500', color: '#8b5cf6', children: [
         { href: '/settings/agents', label: n('agents'), short: n('agents'), icon: NavIcons.agents, tint: 'bg-purple-500' },
         { href: '/settings/skills', label: n('skills'), short: n('skills'), icon: NavIcons.skills, tint: 'bg-violet-500' },
-      ] },
-      // Geheugen with the learning loop as a second tab: what was learned, skill proposals, token budget
-      // Geheugen as a group: Swarm (opens first), own memory, shared knowledge (admins only, as before), learning loop
-      { href: '/settings/swarm', label: n('memory'), short: n('memory'), icon: NavIcons.memory, tint: 'bg-pink-500', color: '#ec4899', children: [
+        { href: '/settings/taken', label: n('tasks'), short: n('tasks'), icon: NavIcons.tasks, tint: 'bg-violet-500' },
+        { href: '/settings/sessies', label: 'Sessies', short: 'Sessies', icon: NavIcons.sessions, tint: 'bg-violet-500' },
+        { href: '/settings/geheugen', label: n('memory'), short: n('memory'), icon: NavIcons.memory, tint: 'bg-pink-500', sep: true },
         { href: '/settings/swarm', label: n('swarm'), short: n('swarm'), icon: NavIcons.swarm, tint: 'bg-pink-500' },
-        { href: '/settings/geheugen', label: n('memory'), short: n('memory'), icon: NavIcons.memory, tint: 'bg-pink-500' },
-        ...(isAdmin ? [{ href: '/settings/kennis', label: n('sharedKnowledge'), short: n('sharedKnowledge'), icon: NavIcons.knowledge, tint: 'bg-amber-500' }] : []),
         { href: '/settings/leerlus', label: n('learningLoop'), short: n('learningLoop'), icon: NavIcons.learn, tint: 'bg-pink-500' },
+        ...(isAdmin ? [{ href: '/settings/kennis', label: n('sharedKnowledge'), short: n('sharedKnowledge'), icon: NavIcons.knowledge, tint: 'bg-amber-500' }] : []),
       ] },
-      { href: '/settings/apparaten', label: n('devices'), short: n('devices'), icon: NavIcons.devices, tint: 'bg-indigo-500' },
+      { href: '/settings/apparaten', label: n('devices'), short: n('devices'), icon: NavIcons.devices, tint: 'bg-teal-600', color: '#0d9488' },
     ] },
-    ...(isAdmin ? [{ title: ADMIN_GROUP, items: [
-      { href: '/settings/adminprompt', label: n('adminChat'), short: n('adminShort'), icon: NavIcons.terminal, tint: 'bg-slate-600' },
-      // Gebruikers as a group: accounts (opens first) and Groepen
-      { href: '/settings/admin', label: l.users, short: n('users'), icon: NavIcons.users, tint: 'bg-emerald-500', color: '#10b981', children: [
-        { href: '/settings/admin', label: l.users, short: n('users'), icon: NavIcons.users, tint: 'bg-emerald-500' },
-        { href: '/settings/groepen', label: n('groups'), short: n('groups'), icon: NavIcons.groups, tint: 'bg-sky-500' },
-      ] },
-      { href: '/settings/backups', label: n('backups'), short: n('backups'), icon: NavIcons.backups, tint: 'bg-teal-500' },
-      { href: '/settings/changelog', label: n('changelog'), short: n('changelog'), icon: NavIcons.changelog, tint: 'bg-amber-500' },
+    ...(beheer.length ? [{ title: 'Beheer', items: [
+      { href: BEHEER_HREF, label: n('adminTools'), short: n('adminTools'), icon: NavIcons.gear, tint: 'bg-slate-600', color: '#64748b', children: beheer },
     ] }] : []),
   ];
 }
 
-export const ADMIN_GROUP = 'Beheer';
-
-/** Phones: the admin sections behind one tab, opening the Admin tools overview. */
-export function adminToolsItem(children: NavItem[], n: (key: string) => string = (k) => k): NavItem {
-  return { href: '/settings/beheer', label: n('adminTools'), short: n('adminTools'), icon: NavIcons.shield, tint: 'bg-slate-600', color: '#64748b', children };
+/** Tabs to show for the current group: Beheer only shows the siblings of the open page's subgroup (none on the overview). */
+export function visibleTabs(item: NavItem | undefined, pathname: string): NavItem[] {
+  if (!item?.children) return [];
+  if (item.href !== BEHEER_HREF) return item.children;
+  const open = item.children.find((c) => isNavActive(pathname, c.href));
+  if (!open) return [];
+  const sib = item.children.filter((c) => c.section === open.section);
+  return sib.length > 1 ? sib : [];
 }
 
 export function isNavActive(pathname: string, href: string): boolean {

@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import ClaudeLogo from '@/components/ClaudeLogo';
 import { agentAssist, type AssistDraft, type AssistQuestion } from '@/lib/api';
@@ -19,23 +19,40 @@ const MODEL_LABEL: Record<AssistDraft['model'], string> = { haiku: 'Haiku', sonn
 
 const field = 'w-full px-3.5 py-2.5 rounded-control bg-(--input) border border-(--border) text-(--text) text-sm placeholder-(--muted) outline-none focus:border-(--accent) transition-colors';
 
-function Stepper({ step }: { step: Step }) {
-  const steps: Array<[Step, string]> = [['idea', 'Idee'], ['questions', 'Vragen'], ['draft', 'Voorstel']];
-  const at = steps.findIndex(([s]) => s === step);
+function Stepper({ labels, at, off }: { labels: string[]; at: number; off?: boolean }) {
   return (
-    <div className="flex items-center gap-2 w-full sm:w-auto pl-9 sm:pl-0">
-      {steps.map(([s, label], i) => (
-        <div key={s} className="flex items-center gap-2 min-w-0">
-          <span className={clsx('w-6 h-6 rounded-full text-[11px] font-semibold flex items-center justify-center shrink-0 transition-colors',
-            i < at ? 'bg-(--accent-strong) text-white' : i === at ? 'border-2 border-(--accent) text-(--accent)' : 'border border-(--border) text-(--muted)')}>
-            {i < at ? (
-              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeLinejoin="round"><path d="m5 12 5 5 9-10" /></svg>
-            ) : i + 1}
-          </span>
-          <span className={clsx('text-xs hidden sm:inline', i === at ? 'text-(--text) font-medium' : 'text-(--muted)')}>{label}</span>
-          {i < steps.length - 1 && <span className={clsx('w-6 sm:w-10 h-px', i < at ? 'bg-(--accent)' : 'bg-(--border)')} />}
+    <div className={clsx('am-stepper', off && 'is-off')} aria-hidden={off || undefined} role="list">
+      {labels.map((label, i) => (
+        <div key={label} className="contents">
+          <div role="listitem" aria-current={i === at ? 'step' : undefined} className={clsx('am-st', i < at && 'is-done', i === at && 'is-cur')}>
+            <span className="am-dot">
+              <b>{i + 1}</b>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeLinejoin="round"><path d="m5 12 5 5 9-10" /></svg>
+            </span>
+            <span className="am-lbl">{label}</span>
+          </div>
+          {i < labels.length - 1 && <span className={clsx('am-bar', i < at && 'is-fill')}><i /></span>}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** Fades the old content out (200 ms), then the new one in (translateY 10 px to 0, 300 ms): the panel swap of the maker. */
+function Swap({ k, children }: { k: string; children: React.ReactNode }) {
+  const [shown, setShown] = useState(k);
+  const last = useRef<React.ReactNode>(children);
+  if (shown === k) last.current = children;
+  useEffect(() => {
+    if (shown === k) return;
+    const reduce = typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const t = setTimeout(() => setShown(k), reduce ? 0 : 200);
+    return () => clearTimeout(t);
+  }, [k, shown]);
+  const leaving = shown !== k;
+  return (
+    <div className={clsx('am-swap', leaving && 'is-leaving')}>
+      <div key={shown} className="am-in">{leaving ? last.current : children}</div>
     </div>
   );
 }
@@ -102,7 +119,7 @@ function DraftCard({ d }: { d: AssistDraft }) {
       <div className="flex items-center gap-3 p-4">
         <AgentAvatar name={d.name} color={d.color} className="w-12 h-12 text-base" />
         <div className="min-w-0 flex-1">
-          <p className="text-base font-semibold" style={{ color: d.color }}>{d.name}</p>
+          <p className="text-base font-semibold ag-ink" style={{ ['--ag' as string]: d.color }}>{d.name}</p>
           <p className="text-sm text-(--muted)">{d.summary}</p>
         </div>
       </div>
@@ -118,6 +135,10 @@ function DraftCard({ d }: { d: AssistDraft }) {
           <span className="text-xs text-(--muted) w-24 shrink-0 pt-0.5">Wanneer inzetten</span>
           <p className="text-sm text-(--text) min-w-0">{d.description}</p>
         </div>
+        {(d.tone || d.emotion || d.character) && <div className="px-4 py-3 flex gap-3">
+          <span className="text-xs text-(--muted) w-24 shrink-0 pt-0.5">Karakter</span>
+          <p className="text-sm text-(--text) min-w-0">{[d.tone, d.emotion].filter(Boolean).join(', ')}{d.character ? `${d.tone || d.emotion ? '. ' : ''}${d.character}` : ''}</p>
+        </div>}
         <div className="px-4 py-3">
           <button type="button" onClick={() => setOpen((o) => !o)} className="flex items-center gap-2 text-xs text-(--muted) hover:text-(--text)">
             <svg className={clsx('w-3 h-3 transition-transform', !open && '-rotate-90')} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" /></svg>
@@ -130,16 +151,35 @@ function DraftCard({ d }: { d: AssistDraft }) {
   );
 }
 
+const AUTO_LABELS = ['Idee', 'Vragen', 'Voorstel'];
+const SEG_ICON = {
+  auto: <path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8z" />,
+  manual: <path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17zM14 7l3 3" />,
+};
+
 /**
- * Claude works an idea out into a complete agent: it analyses the idea, asks the open points as
- * clickable questions, then proposes name, model, "when to use" and the full prompt. Nothing is
- * saved here; onApply fills the form and the user saves it.
+ * The agent maker: one block with a toggle Automatisch | Handmatig. Automatisch: Claude works an idea out into a
+ * complete agent (analysis, clickable questions, proposal). Handmatig: the same fields as before, spread over steps
+ * (the caller supplies them). Nothing is saved here; the caller's onSubmit saves. Switching to Handmatig with a
+ * proposal present copies its values into the manual fields (onApply).
  */
-export default function AgentWizard({ current, onApply, onCancel }: {
+export default function AgentWizard({ current, onApply, onCancel, manual, onSubmit, onDelete, busy: saving, error: saveError, readOnly, embedded, startManual }: {
   current?: { name: string; description: string; prompt: string; model: string } | null;
   onApply: (d: AssistDraft) => void;
   onCancel: () => void;
+  /** manual steps: label and panel content */
+  manual: Array<{ label: string; node: React.ReactNode }>;
+  /** save from the last manual step; returns a step index to jump to when something is missing */
+  onSubmit: () => Promise<number | void>;
+  onDelete?: () => void;
+  busy?: boolean;
+  error?: string;
+  readOnly?: boolean;
+  embedded?: boolean;
+  startManual?: boolean;
 }) {
+  const [mode, setMode] = useState<'auto' | 'manual'>(readOnly || startManual ? 'manual' : 'auto');
+  const [mStep, setMStep] = useState(0);
   const [step, setStep] = useState<Step>('idea');
   const [idea, setIdea] = useState('');
   const [summary, setSummary] = useState('');
@@ -150,6 +190,7 @@ export default function AgentWizard({ current, onApply, onCancel }: {
   const [round, setRound] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const applied = useRef<AssistDraft | null>(null);
 
   const answered = useMemo(() => questions.filter((q) => (answers[q.id]?.picked.length ?? 0) > 0 || answers[q.id]?.other.trim()).length, [questions, answers]);
 
@@ -182,107 +223,166 @@ export default function AgentWizard({ current, onApply, onCancel }: {
     void call(Math.min(round + 1, 2), all, round === 0 ? 'Claude schrijft het voorstel…' : 'Claude werkt het voorstel bij…');
   };
 
-  return (
-    <div className="rounded-card border border-(--border) overflow-hidden" style={{ background: 'color-mix(in srgb, var(--g-bg-base) 85%, transparent)' }}>
-      <div className="flex flex-wrap items-center gap-3 px-5 py-4 border-b border-(--border)">
-        <ClaudeLogo className="w-6 h-6" />
-        <div className="flex-1 min-w-0">
-          <p className="text-sm font-semibold text-(--text)">{current ? 'Verbeteren met Claude' : 'Uitwerken met Claude'}</p>
-          <p className="text-xs text-(--muted)">Er wordt pas iets opgeslagen als jij op Opslaan drukt.</p>
-        </div>
-        <Stepper step={step} />
-      </div>
+  /** Copy the proposal into the manual fields (once per proposal, so later manual edits are kept). */
+  const takeOver = () => {
+    if (draft && applied.current !== draft) { applied.current = draft; onApply(draft); }
+  };
+  const pick = (m: 'auto' | 'manual') => {
+    if (m === mode) return;
+    if (m === 'manual') takeOver();
+    setMode(m);
+  };
 
-      <div className="p-5 space-y-4">
-        {busy ? <Thinking text={busy} /> : step === 'idea' ? (
-          <>
-            <label className="block space-y-2">
-              <span className="text-sm text-(--text)">{current ? `Wat wil je verbeteren aan ${current.name}?` : 'Beschrijf wat deze agent moet doen'}</span>
-              <textarea autoFocus className={`${field} min-h-[140px] text-[15px] leading-relaxed`} value={idea} onChange={(e) => setIdea(e.target.value)}
-                placeholder={current ? 'Bijv. hij moet eerst vragen voor hij iets aanpast, en korter antwoorden. Leeg laten mag: dan kijkt Claude zelf wat ontbreekt.' : 'Gewoon in je eigen woorden: wat moet hij doen, voor wie, waar let hij op?'} />
-            </label>
-            {!current && !idea && (
-              <div className="space-y-2">
-                <p className="text-xs text-(--muted)">Of begin met een voorbeeld</p>
-                <div className="flex flex-col gap-2">
-                  {EXAMPLES.map((ex) => (
-                    <button key={ex} type="button" onClick={() => setIdea(ex)}
-                      className="text-left text-sm text-(--muted) hover:text-(--text) rounded-lg border border-dashed border-(--border) hover:border-(--muted) px-3 py-2 transition-colors">{ex}</button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </>
-        ) : step === 'questions' ? (
-          <>
-            {draft && round >= 1 ? (
-              <div className="space-y-2">
-                <p className="text-xs text-(--muted)">Voorstel tot nu toe</p>
-                <DraftCard d={draft} />
-                <p className="text-sm text-(--text) pt-2">Nog een paar dingen om het af te maken:</p>
-              </div>
-            ) : summary && (
-              <div className="rounded-xl px-4 py-3 border-l-4 border-(--accent)" style={{ background: 'color-mix(in srgb, var(--accent) 8%, transparent)' }}>
-                <p className="text-xs font-medium text-(--accent) mb-1">Dit begrijp ik ervan</p>
-                <p className="text-sm text-(--text) leading-relaxed">{summary}</p>
-              </div>
-            )}
-            <div className="flex items-center gap-3">
-              <div className="flex-1 h-1.5 rounded-full bg-(--border) overflow-hidden">
-                <div className="h-full bg-(--accent) transition-all duration-300" style={{ width: `${questions.length ? (answered / questions.length) * 100 : 0}%` }} />
-              </div>
-              <span className="text-xs text-(--muted) shrink-0">{answered} van {questions.length} beantwoord</span>
+  const autoAt = step === 'idea' ? 0 : step === 'questions' ? 1 : 2;
+  const lastManual = mStep === manual.length - 1;
+  const manualLabels = manual.map((x) => x.label);
+
+  const body = mode === 'manual' ? manual[Math.min(mStep, manual.length - 1)].node : busy ? <Thinking text={busy} /> : step === 'idea' ? (
+    <>
+      <label className="block space-y-2">
+        <span className="text-sm text-(--text)">{current ? `Wat wil je verbeteren aan ${current.name}?` : 'Beschrijf wat deze agent moet doen'}</span>
+        <textarea autoFocus className={`${field} min-h-[140px] text-[15px] leading-relaxed`} value={idea} onChange={(e) => setIdea(e.target.value)}
+          placeholder={current ? 'Bijv. hij moet eerst vragen voor hij iets aanpast, en korter antwoorden. Leeg laten mag: dan kijkt Claude zelf wat ontbreekt.' : 'Gewoon in je eigen woorden: wat moet hij doen, voor wie, waar let hij op?'} />
+      </label>
+      {!current && !idea && (
+        <div className="space-y-2">
+          <p className="text-xs text-(--muted)">Of begin met een voorbeeld</p>
+          <div className="flex flex-col gap-2">
+            {EXAMPLES.map((ex) => (
+              <button key={ex} type="button" onClick={() => setIdea(ex)}
+                className="text-left text-sm text-(--muted) hover:text-(--text) rounded-lg border border-dashed border-(--border) hover:border-(--muted) px-3 py-2 transition-colors">{ex}</button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  ) : step === 'questions' ? (
+    <>
+      {draft && round >= 1 ? (
+        <div className="space-y-2">
+          <p className="text-xs text-(--muted)">Voorstel tot nu toe</p>
+          <DraftCard d={draft} />
+          <p className="text-sm text-(--text) pt-2">Nog een paar dingen om het af te maken:</p>
+        </div>
+      ) : summary && (
+        <div className="rounded-xl px-4 py-3 border-l-4 border-(--accent)" style={{ background: 'color-mix(in srgb, var(--accent) 8%, transparent)' }}>
+          <p className="text-xs font-medium text-(--accent) mb-1">Dit begrijp ik ervan</p>
+          <p className="text-sm text-(--text) leading-relaxed">{summary}</p>
+        </div>
+      )}
+      <div className="flex items-center gap-3">
+        <div className="flex-1 h-1.5 rounded-full bg-(--border) overflow-hidden">
+          <div className="h-full bg-(--accent) transition-all duration-300" style={{ width: `${questions.length ? (answered / questions.length) * 100 : 0}%` }} />
+        </div>
+        <span className="text-xs text-(--muted) shrink-0">{answered} van {questions.length} beantwoord</span>
+      </div>
+      <div className="space-y-3">
+        {questions.map((q, i) => (
+          <div key={q.id} className="wa-row-in" style={{ '--i': i } as React.CSSProperties}><QuestionCard q={q} index={i} a={answers[q.id] ?? { picked: [], other: '' }}
+            onChange={(a) => setAnswers((x) => ({ ...x, [q.id]: a }))} /></div>
+        ))}
+      </div>
+      {answered < questions.length && <p className="text-xs text-(--muted)">Vragen die je overslaat, vult Claude zelf in zoals het hem het beste lijkt.</p>}
+    </>
+  ) : draft && (
+    <>
+      <p className="text-sm text-(--text)">Dit is het voorstel. Neem het over in Handmatig; daar kun je alles nog aanpassen en een afbeelding kiezen.</p>
+      <DraftCard d={draft} />
+    </>
+  );
+
+  const bodyKey = mode === 'manual' ? `m${mStep}` : busy ? 'busy' : step;
+  const ghost = 'px-3 py-2 min-h-10 rounded-lg text-sm text-(--muted) hover:text-(--text) transition-colors';
+  const pri = 'am-pri flex items-center justify-center gap-2 px-4 min-h-11 rounded-control bg-(--accent-strong) hover:brightness-110 text-white text-sm font-medium disabled:opacity-40 transition-[filter,transform,opacity]';
+  const err = mode === 'auto' ? error : saveError;
+
+  return (
+    <form data-mode={mode} noValidate className={clsx('am-blk overflow-hidden', embedded ? 'am-embedded' : 'rounded-card border border-(--border)')}
+      style={embedded ? undefined : { background: 'color-mix(in srgb, var(--g-bg-base) 85%, transparent)' }}
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (mode === 'auto' || saving) return;
+        if (!lastManual) { setMStep(mStep + 1); return; }
+        const j = await onSubmit();
+        if (typeof j === 'number') setMStep(j);
+      }}>
+      <div className="px-5 pt-4 pb-3.5 border-b border-(--border) grid gap-3.5">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex gap-3 items-center flex-[1_1_220px] min-w-0">
+            <ClaudeLogo className="w-6 h-6 shrink-0" />
+            <div className="min-w-0">
+              <p className="am-t1 text-sm font-semibold text-(--text)">
+                <span className="am-tA">{current ? 'Verbeteren met Claude' : 'Uitwerken met Claude'}</span>
+                <span className="am-tM">{readOnly ? 'Alleen bekijken' : 'Zelf instellen'}</span>
+              </p>
+              <p className="text-xs text-(--muted)">{readOnly ? 'De eigenaar beheert deze agent.' : 'Er wordt pas iets opgeslagen als jij op Opslaan drukt.'}</p>
             </div>
-            <div className="space-y-3">
-              {questions.map((q, i) => (
-                <div key={q.id} className="wa-row-in" style={{ '--i': i } as React.CSSProperties}><QuestionCard q={q} index={i} a={answers[q.id] ?? { picked: [], other: '' }}
-                  onChange={(a) => setAnswers((x) => ({ ...x, [q.id]: a }))} /></div>
+          </div>
+          {!readOnly && (
+            <div className="am-seg" role="tablist" aria-label="Maakwijze">
+              <i className="am-pill" />
+              {(['auto', 'manual'] as const).map((m) => (
+                <button key={m} type="button" role="tab" aria-selected={mode === m} className={clsx(mode === m && 'is-on')} onClick={() => pick(m)}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden>{SEG_ICON[m]}</svg>
+                  {m === 'auto' ? 'Automatisch' : 'Handmatig'}
+                </button>
               ))}
             </div>
-            {answered < questions.length && <p className="text-xs text-(--muted)">Vragen die je overslaat, vult Claude zelf in zoals het hem het beste lijkt.</p>}
-          </>
-        ) : draft && (
-          <>
-            <p className="text-sm text-(--text)">Dit is het voorstel. Neem het over in het formulier; daar kun je alles nog aanpassen en een afbeelding kiezen.</p>
-            <DraftCard d={draft} />
-          </>
-        )}
+          )}
+        </div>
+        <div className="am-srow">
+          {!readOnly && <Stepper labels={AUTO_LABELS} at={autoAt} off={mode !== 'auto'} />}
+          <Stepper labels={manualLabels} at={mStep} off={mode !== 'manual'} />
+        </div>
+      </div>
 
-        {error && <p className="text-sm text-red-400">{error}</p>}
+      <div className="p-5">
+        <Swap k={bodyKey}><div className="space-y-4">{body}</div></Swap>
+        {err && <p className="text-sm text-red-400 mt-4" role="alert">{err}</p>}
       </div>
 
       {!busy && (
-        <div className="flex flex-wrap items-center gap-2 px-5 py-4 border-t border-(--border)">
-          <button type="button" onClick={onCancel} className="px-3 py-2 rounded-lg text-sm text-(--muted) hover:text-(--text)">Annuleren</button>
-          {step !== 'idea' && (
-            <button type="button" onClick={() => { setStep('idea'); setQuestions([]); setHistory([]); setDraft(null); setRound(0); }}
-              className="px-3 py-2 rounded-lg text-sm text-(--muted) hover:text-(--text)">Opnieuw beginnen</button>
-          )}
-          <div className="flex-1" />
-          {step === 'idea' && (
-            <button type="button" disabled={!idea.trim() && !current} onClick={() => void call(0, [], 'Claude analyseert je idee…')}
-              className="flex items-center gap-2 px-4 py-2 rounded-control bg-(--accent-strong) hover:brightness-110 text-white text-sm font-medium disabled:opacity-40 transition-colors">
-              <span className="claude-white inline-flex"><ClaudeLogo className="w-4 h-4" /></span>
-              Analyseren
-            </button>
-          )}
-          {step === 'questions' && (
-            <>
-              {draft && round >= 1 && (
-                <button type="button" onClick={() => setStep('draft')} className="px-3 py-2 rounded-lg text-sm text-(--muted) hover:text-(--text)">Overslaan</button>
-              )}
-              <button type="button" onClick={next}
-                className="flex items-center gap-2 px-4 py-2 rounded-control bg-(--accent-strong) hover:brightness-110 text-white text-sm font-medium transition-colors">
-                <span className="claude-white inline-flex"><ClaudeLogo className="w-4 h-4" /></span>
-                {round === 0 ? 'Voorstel maken' : 'Voorstel bijwerken'}
-              </button>
-            </>
-          )}
-          {step === 'draft' && draft && (
-            <button type="button" onClick={() => onApply(draft)} className="px-4 py-2 rounded-control bg-(--accent-strong) text-white text-sm font-medium">Overnemen in formulier</button>
-          )}
+        <div className="flex flex-wrap items-center gap-2 px-5 py-3.5 border-t border-(--border) am-foot">
+          <div key={`${mode}:${mode === 'auto' ? step : mStep}`} className="ak-fade flex flex-wrap items-center gap-2 w-full">
+            {mode === 'auto' ? (
+              <>
+                <button type="button" onClick={onCancel} className={ghost}>Annuleren</button>
+                {step !== 'idea' && (
+                  <button type="button" onClick={() => { setStep('idea'); setQuestions([]); setHistory([]); setDraft(null); setRound(0); applied.current = null; }} className={ghost}>Opnieuw beginnen</button>
+                )}
+                <div className="flex-1" />
+                {step === 'idea' && (
+                  <button type="button" disabled={!idea.trim() && !current} onClick={() => void call(0, [], 'Claude analyseert je idee…')} className={pri}>
+                    <span className="claude-white inline-flex"><ClaudeLogo className="w-4 h-4" /></span>Analyseren
+                  </button>
+                )}
+                {step === 'questions' && (
+                  <>
+                    {draft && round >= 1 && <button type="button" onClick={() => setStep('draft')} className={ghost}>Overslaan</button>}
+                    <button type="button" onClick={next} className={pri}>
+                      <span className="claude-white inline-flex"><ClaudeLogo className="w-4 h-4" /></span>{round === 0 ? 'Voorstel maken' : 'Voorstel bijwerken'}
+                    </button>
+                  </>
+                )}
+                {step === 'draft' && draft && (
+                  <button type="button" onClick={() => { takeOver(); setMStep(0); setMode('manual'); }} className={pri}>Overnemen in Handmatig</button>
+                )}
+              </>
+            ) : (
+              <>
+                <button type="button" onClick={onCancel} className={ghost}>{readOnly ? 'Sluiten' : 'Annuleren'}</button>
+                {mStep > 0 && <button type="button" onClick={() => setMStep(mStep - 1)} className={ghost}>Terug</button>}
+                <div className="flex-1" />
+                {lastManual && onDelete && !readOnly && (
+                  <button type="button" disabled={saving} onClick={onDelete} className="px-3 py-2 min-h-10 text-sm text-red-400 hover:underline">Verwijderen</button>
+                )}
+                {!lastManual && <button type="button" onClick={() => setMStep(mStep + 1)} className={pri}>Volgende</button>}
+                {lastManual && !readOnly && <button type="submit" disabled={saving} className={pri}>{saving ? 'Opslaan…' : 'Opslaan'}</button>}
+              </>
+            )}
+          </div>
         </div>
       )}
-    </div>
+    </form>
   );
 }

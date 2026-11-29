@@ -26,7 +26,7 @@ import { listAgents, type Agent } from './agents';
 import * as broker from './streamBroker';
 import { getScheduledResumeAt } from './scheduler';
 
-export type DelegationStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted';
+export type DelegationStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted' | 'stopped';
 export const MAX_RUNNING = 3;
 const PUMP_MS = 30_000;
 const RUN_TOKEN_TTL_SEC = 24 * 3600;
@@ -49,7 +49,7 @@ export async function ensureDelegationsSchema(): Promise<void> {
       parent_conversation_id UUID REFERENCES conversations(id) ON DELETE SET NULL,
       conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed', 'interrupted')),
+      status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed', 'interrupted', 'stopped')),
       result_summary TEXT,
       prompt TEXT NOT NULL,
       parent_message_id UUID,
@@ -63,6 +63,12 @@ export async function ensureDelegationsSchema(): Promise<void> {
   await query('CREATE INDEX IF NOT EXISTS agent_delegations_parent_idx ON agent_delegations (parent_conversation_id, created_at)');
   await query('CREATE INDEX IF NOT EXISTS agent_delegations_conv_idx ON agent_delegations (conversation_id)');
   await query("CREATE INDEX IF NOT EXISTS agent_delegations_open_idx ON agent_delegations (user_id) WHERE status IN ('queued', 'running')");
+  // 'stopped' (user pressed Stop): widen the CHECK of older tables, idempotent
+  const ck = await query<{ def: string }>(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'agent_delegations'::regclass AND contype = 'c' AND conname = 'agent_delegations_status_check'`);
+  if (ck.rows[0] && !ck.rows[0].def.includes("'stopped'")) {
+    await query('ALTER TABLE agent_delegations DROP CONSTRAINT agent_delegations_status_check');
+    await query("ALTER TABLE agent_delegations ADD CONSTRAINT agent_delegations_status_check CHECK (status IN ('queued', 'running', 'done', 'failed', 'interrupted', 'stopped'))");
+  }
   // Claude runs are children of the backend: a run still 'running' at boot died with the previous process.
   // resumeInterrupted continues it in its own conversation; that run start sets it to 'running' again.
   await query(`UPDATE agent_delegations SET status = 'interrupted', error = 'Onderbroken door een herstart' WHERE status = 'running'`);
@@ -284,8 +290,12 @@ export async function pump(onlyUser?: string): Promise<void> {
 export async function onRunStarted(conversationId: string, metadata: Record<string, unknown>): Promise<void> {
   if (!metadata?.delegation_id) return;
   // also after done/failed: a steering message from the card starts a new round, the card shows it live again
-  await query(`UPDATE agent_delegations SET status = 'running', error = NULL, started_at = COALESCE(started_at, now())
-    WHERE id = $1 AND status IN ('queued', 'interrupted', 'done', 'failed')`, [metadata.delegation_id]).catch(() => {});
+  const d = (await query<Delegation>(`UPDATE agent_delegations SET status = 'running', error = NULL, finished_at = NULL, reported_at = NULL,
+      started_at = COALESCE(started_at, now())
+    WHERE id = $1 AND status IN ('queued', 'interrupted', 'done', 'failed', 'stopped') RETURNING ${COLS}`, [metadata.delegation_id]).catch(() => null))?.rows[0];
+  // the card in the parent shows the new round live again instead of "Klaar"
+  // not awaited: updateCard may wait for a streaming parent, the run must not wait for that
+  if (d) void updateCard(d).catch((e) => console.error('[delegations] card update failed:', e));
 }
 
 const SUMMARY_SYSTEM = `Je vat het resultaat samen van werk dat een agent in een eigen werkplek deed, voor een kaartje en een pushmelding.
@@ -324,19 +334,46 @@ export function hasCutOffAgent(content: string): boolean {
 async function finish(id: string, status: DelegationStatus, summary: string | null, error: string | null): Promise<Delegation | null> {
   const d = (await query<Delegation>(
     `UPDATE agent_delegations SET status = $2, result_summary = COALESCE($3, result_summary), error = $4,
-       finished_at = CASE WHEN $2 IN ('done', 'failed') THEN now() ELSE finished_at END
+       finished_at = CASE WHEN $2 IN ('done', 'failed', 'stopped') THEN now() ELSE finished_at END
      WHERE id = $1 RETURNING ${COLS}`, [id, status, summary, error])).rows[0] ?? null;
   if (d) await updateCard(d).catch((e) => console.error('[delegations] card update failed:', e));
   return d;
 }
 
+/** Stop a workplace: abort the run, leave the queue, cancel planned resumes, end status 'stopped'. Null when not found. */
+export async function stopDelegation(userId: string, id: string): Promise<{ status: DelegationStatus; wasRunning: boolean } | null> {
+  const d = (await query<Delegation>(`SELECT ${COLS} FROM agent_delegations WHERE id = $1 AND user_id = $2`, [id, userId])).rows[0];
+  if (!d) return null;
+  if (d.status === 'done' || d.status === 'failed' || d.status === 'stopped') return { status: d.status, wasRunning: false };
+  // status first: onRunFinished then ignores the aborted run, and the pump no longer sees it as queued
+  const upd = await query("UPDATE agent_delegations SET status = 'stopped' WHERE id = $1 AND status IN ('queued', 'running', 'interrupted')", [id]);
+  if (!upd.rowCount) return { status: d.status, wasRunning: false };
+  const { stopConversation } = await import('../routes/stream');
+  const wasRunning = await stopConversation(d.conversation_id).catch(() => false);
+  const done = await finish(d.id, 'stopped', 'Gestopt door gebruiker.', 'Gestopt door gebruiker');
+  await query('DELETE FROM message_queue WHERE conversation_id = $1', [d.conversation_id]).catch(() => {});
+  void pump().catch(() => {}); // a slot came free
+  return { status: done?.status ?? 'stopped', wasRunning };
+}
+
 export interface FinishedRun { convId: string; userId: string; assistantMsgId: string; failed: boolean; limitHit: boolean; aborted: boolean; error: string }
 
 /** Called after every run; only acts in a workplace with a delegation that is running. Never throws. */
+/** A newer round already started or waits in the queue of this workplace: an older run must not close the delegation. */
+async function newerRoundPending(convId: string, assistantMsgId: string): Promise<boolean> {
+  const r = await query<{ n: string }>(
+    `SELECT (SELECT count(*) FROM messages WHERE conversation_id = $1 AND role = 'assistant' AND id <> $2
+               AND created_at > COALESCE((SELECT created_at FROM messages WHERE id = $2), '-infinity'))
+          + (SELECT count(*) FROM message_queue WHERE conversation_id = $1) AS n`, [convId, assistantMsgId]).catch(() => null);
+  return Number(r?.rows[0]?.n ?? 0) > 0;
+}
+
 export async function onRunFinished(f: FinishedRun): Promise<void> {
   try {
     const d = (await query<Delegation>(`SELECT ${COLS} FROM agent_delegations WHERE conversation_id = $1 AND status IN ('running', 'interrupted')`, [f.convId])).rows[0];
     if (!d) return;
+    // a revision or steering round is already on its way: that run closes the delegation, not this one
+    if (await newerRoundPending(f.convId, f.assistantMsgId)) return;
     const msg = (await query<{ content: string }>('SELECT content FROM messages WHERE id = $1', [f.assistantMsgId])).rows[0];
     const content = msg?.content ?? '';
     if (f.limitHit || f.aborted || hasCutOffAgent(content)) {
@@ -358,6 +395,8 @@ export async function onRunFinished(f: FinishedRun): Promise<void> {
           if (out.summary?.trim()) summary = shortText(out.summary);
         } catch (e) { console.error('[delegations] summary failed:', (e as Error).message); }
       }
+      // the summary takes seconds: a new round may have started meanwhile
+      if (await newerRoundPending(f.convId, f.assistantMsgId)) return;
       const done = await finish(d.id, 'done', summary, null);
       // a Coach proposal of kind 'other' that was handed to this delegation is now carried out
       if (done) await query(`UPDATE agent_proposals SET status = 'applied', applied_at = now() WHERE delegation_id = $1 AND status IN ('open', 'reverted')`, [d.id]).catch(() => {});
@@ -380,11 +419,17 @@ async function cardUrl(d: Delegation): Promise<string> {
 }
 
 async function notify(d: Delegation, failed: boolean): Promise<void> {
+  // The bell of the parent conversation decides (metadata.push_on, off by default), like a normal answer.
+  if (d.parent_conversation_id) {
+    const p = (await query<{ on: boolean | null }>("SELECT (metadata->>'push_on')::boolean AS on FROM conversations WHERE id = $1", [d.parent_conversation_id])).rows[0];
+    if (!p?.on) return;
+  }
   const agent = d.agent_id ? (await listAgents(d.user_id)).find((a) => a.id === d.agent_id) : undefined;
   await sendPushToUser(d.user_id, {
     title: `${agent?.name ?? 'Agent'} ${failed ? 'liep vast' : 'is klaar'}: ${d.title}`,
     body: d.result_summary ?? '',
     url: await cardUrl(d),
+    conversationId: d.parent_conversation_id ?? d.conversation_id ?? undefined,
     tag: `delegation-${d.id}`,
   }).catch(() => {});
 }

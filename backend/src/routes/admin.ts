@@ -13,6 +13,7 @@ import { spawn } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { updateStatus, runUpdate } from '../services/appUpdate';
+import * as deployQueue from '../services/deployQueue';
 import { createBackup, listBackups, restoreBackup, deleteBackup, restartBackend, BACKUP_ROOT } from '../services/backup';
 
 export const adminRouter = Router();
@@ -155,7 +156,7 @@ adminRouter.post('/system/conversation/reset', async (req: Request, res: Respons
   try {
     // Mark all existing system conversations for this user as deleted
     await query(
-      `UPDATE conversations SET status = 'deleted'
+      `UPDATE conversations SET status = 'deleted', metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('deletedAt', now())
        WHERE user_id = $1 AND (metadata->>'isSystem')::boolean = true AND status != 'deleted'`,
       [req.user!.userId],
     );
@@ -274,6 +275,26 @@ adminRouter.post('/update', async (req: Request, res: Response, next: NextFuncti
     await auditLog(req.user!.userId, 'app.update', 'system', null, req.ip ?? '', { services: r.services });
     res.json(r);
   } catch (err) { next(err); }
+});
+
+// Deploy queue: builds wait here until an admin rolls everything out at once (all-or-nothing)
+adminRouter.get('/deploy', async (_req: Request, res: Response, next: NextFunction) => {
+  try { res.json(await deployQueue.status()); } catch (err) { next(err); }
+});
+adminRouter.post('/deploy/apply', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const mode = req.body?.mode === 'wait' ? 'wait' : 'now';
+    if (mode === 'wait') await deployQueue.requestWait(req.user!.userId);
+    else await deployQueue.applyNow(req.user!.userId);
+    await auditLog(req.user!.userId, 'deploy.apply', 'system', null, req.ip ?? '', { mode });
+    res.json(await deployQueue.status());
+  } catch (err) {
+    if (err instanceof deployQueue.DeployError) { res.status(err.status).json({ error: err.message }); return; }
+    next(err);
+  }
+});
+adminRouter.post('/deploy/cancel-wait', async (_req: Request, res: Response, next: NextFunction) => {
+  try { await deployQueue.cancelWait(); res.json(await deployQueue.status()); } catch (err) { next(err); }
 });
 
 // Changelog of what was built or changed (CHANGELOG.md in the project folder), shown in Settings > Beheer > Wijzigingen

@@ -7,7 +7,6 @@ package main
 // the app uses.
 
 import (
-	"bytes"
 	_ "embed"
 	"image"
 	"image/color"
@@ -40,43 +39,14 @@ func loadInter() bool {
 	return interOK
 }
 
-// decodeAvatar turns the operator's photo into a square RGBA image of size d (centre crop).
+// decodeAvatar turns the operator's photo into a square RGBA image of size d (centre crop, area average).
 func decodeAvatar(data []byte, d int) *image.RGBA {
-	src, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
+	src := decodePhoto(data)
+	if src == nil {
 		return nil
 	}
-	b := src.Bounds()
-	side := b.Dx()
-	if b.Dy() < side {
-		side = b.Dy()
-	}
-	x0, y0 := b.Min.X+(b.Dx()-side)/2, b.Min.Y+(b.Dy()-side)/2
-	out := image.NewRGBA(image.Rect(0, 0, d, d))
-	// box filter down to d x d
-	for y := 0; y < d; y++ {
-		for x := 0; x < d; x++ {
-			sx0, sx1 := x0+x*side/d, x0+(x+1)*side/d
-			sy0, sy1 := y0+y*side/d, y0+(y+1)*side/d
-			if sx1 <= sx0 {
-				sx1 = sx0 + 1
-			}
-			if sy1 <= sy0 {
-				sy1 = sy0 + 1
-			}
-			var r, g, bl, n uint32
-			for yy := sy0; yy < sy1; yy++ {
-				for xx := sx0; xx < sx1; xx++ {
-					cr, cg, cb, _ := src.At(xx, yy).RGBA()
-					r, g, bl, n = r+cr>>8, g+cg>>8, bl+cb>>8, n+1
-				}
-			}
-			out.Set(x, y, color.RGBA{uint8(r / n), uint8(g / n), uint8(bl / n), 255})
-		}
-	}
-	return out
+	return scaleSquare(src, d)
 }
-
 
 var (
 	claudePolyOnce sync.Once

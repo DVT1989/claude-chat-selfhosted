@@ -4,7 +4,7 @@ import path from 'path';
 import { query } from '../db';
 import { AppError } from '../middleware/errorHandler';
 import * as mem from '../services/memory';
-import { render, saveAttachment, allowedRoots, insideRoots, parseHosts, type RenderOpts } from '../services/render';
+import { render, saveAttachment, saveFileAttachment, allowedRoots, insideRoots, parseHosts, type RenderOpts } from '../services/render';
 
 /** POST /render/claude: Claude in this container renders HTML/URL to PNG and gets chat attachments back. */
 export const renderRouter = Router();
@@ -70,6 +70,37 @@ claude.post('/', async (req, res, next) => {
       out.push(item);
     }
     res.json({ shots: out, hint: conversationId ? 'Zet de markdown-regels letterlijk in je antwoord: dan ziet de gebruiker de afbeeldingen in de chat.' : undefined });
+  } catch (err) { next(err); }
+});
+
+/** POST /render/claude/file: share a file from the workspace as a downloadable attachment in the chat. */
+const MIME: Record<string, string> = {
+  pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', md: 'text/markdown', json: 'application/json', html: 'text/html',
+  zip: 'application/zip', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+};
+const SECRET_NAME = /(^\.|\.env|\.pass$|\.token$|\.pem$|\.key$|id_rsa|id_ed25519|credentials|secret)/i;
+const MAX_SHARE = 50 * 1024 * 1024;
+claude.post('/file', async (req, res, next) => {
+  try {
+    const userId = (req as Request & { memUser?: string }).memUser!;
+    const b = (req.body ?? {}) as { conversationId?: string; path?: string; name?: string };
+    if (!b.conversationId || !b.path) throw new AppError(400, 'Geef conversationId en path');
+    const u = await query<{ role: string }>('SELECT role FROM users WHERE id = $1 AND is_active', [userId]);
+    if (!u.rows.length) throw new AppError(403, 'Gebruiker niet actief');
+    const c = await (await import('../services/sharedProjects')).convAccess(b.conversationId, userId);
+    if (!c) throw new AppError(404, 'Gesprek niet gevonden');
+    const real = insideRoots(path.resolve(b.path), allowedRoots(userId, u.rows[0].role === 'admin'));
+    if (!real || !fs.statSync(real).isFile()) throw new AppError(400, 'Bestand niet gevonden of buiten je werkruimte');
+    if (SECRET_NAME.test(path.basename(real))) throw new AppError(400, 'Dit bestand lijkt geheimen te bevatten en wordt niet gedeeld');
+    const st = fs.statSync(real);
+    if (st.size > MAX_SHARE) throw new AppError(400, 'Bestand te groot (max 50 MB)');
+    const name = String(b.name || path.basename(real)).replace(/[^\w .()\-]/g, '_').slice(0, 100) || 'bestand';
+    const ext = path.extname(name).slice(1).toLowerCase();
+    const a = await saveFileAttachment(userId, b.conversationId, name, fs.readFileSync(real), MIME[ext] ?? 'application/octet-stream');
+    res.json({ url: a.url, name, bytes: st.size, markdown: `[${name}](${a.url})`, hint: 'Zet de markdown-regel letterlijk in je antwoord: de gebruiker krijgt dan een downloadknop.' });
   } catch (err) { next(err); }
 });
 

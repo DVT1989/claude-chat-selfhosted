@@ -27,7 +27,7 @@ export function getMe(token: string): Promise<{ id: number; username: string; fi
 }
 
 export function getUpdates(token: string, offset: number, timeoutSec: number, signal?: AbortSignal): Promise<TgUpdate[]> {
-  return call(token, 'getUpdates', { offset, timeout: timeoutSec, allowed_updates: ['message'] }, (timeoutSec + 15) * 1000, signal);
+  return call(token, 'getUpdates', { offset, timeout: timeoutSec, allowed_updates: ['message', 'callback_query'] }, (timeoutSec + 15) * 1000, signal);
 }
 
 export async function sendMessage(token: string, chatId: number, text: string, html = false): Promise<void> {
@@ -46,4 +46,18 @@ export async function setProfile(token: string, name: string, description: strin
 
 export async function setCommands(token: string, commands: Array<{ command: string; description: string }>): Promise<void> {
   await call(token, 'setMyCommands', { commands });
+}
+
+export interface InlineButton { text: string; callback_data: string }
+
+export async function sendMessageKeyboard(token: string, chatId: number, html: string, rows: InlineButton[][]): Promise<{ message_id: number }> {
+  return call(token, 'sendMessage', { chat_id: chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: rows } });
+}
+
+export async function editMessageText(token: string, chatId: number, messageId: number, html: string): Promise<void> {
+  await call(token, 'editMessageText', { chat_id: chatId, message_id: messageId, text: html, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } });
+}
+
+export async function answerCallback(token: string, id: string, text: string): Promise<void> {
+  await call(token, 'answerCallbackQuery', { callback_query_id: id, text: text.slice(0, 190) });
 }

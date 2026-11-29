@@ -10,8 +10,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -342,24 +345,50 @@ func (in *winInjector) apply(ev inputEvent) {
 		}
 		send([]winInput{key(0, sc&0xFF, f)})
 	case "text":
-		var items []winInput
-		for _, r := range ev.S {
-			if r == '\n' {
-				items = append(items, key(0, 0x1C, kScan), key(0, 0x1C, kScan|kUp))
-				continue
-			}
-			if r == '\r' {
-				continue
-			}
+		typeText(ev.S, ev.D)
+	case "clip":
+		if secureDesktop() {
+			// the secure desktop has its own clipboard handling: type the text instead
+			typeText(ev.S, ev.D)
+			return
+		}
+		if err := setClipboardText(ev.S); err != nil {
+			log.Printf("klembord zetten: %v", err)
+			return
+		}
+		if ev.Paste {
+			time.Sleep(50 * time.Millisecond)
+			send([]winInput{key(0, 0x1D, kScan), key(0, 0x2F, kScan), key(0, 0x2F, kScan|kUp), key(0, 0x1D, kScan|kUp)})
+		}
+	}
+}
+
+// typeText types text as Unicode key strokes; delay > 0 waits that many ms after each character
+// (slow targets such as consoles and remote sessions inside the session).
+func typeText(s string, delay int) {
+	var items []winInput
+	for _, r := range s {
+		if r == '\r' {
+			continue
+		}
+		var one []winInput
+		if r == '\n' {
+			one = append(one, key(0, 0x1C, kScan), key(0, 0x1C, kScan|kUp))
+		} else {
 			for _, u := range windows.StringToUTF16(string(r)) {
-				if u == 0 {
-					continue
+				if u != 0 {
+					one = append(one, key(0, u, kUnicode), key(0, u, kUnicode|kUp))
 				}
-				items = append(items, key(0, u, kUnicode), key(0, u, kUnicode|kUp))
 			}
 		}
-		send(items)
+		if delay > 0 {
+			send(one)
+			time.Sleep(time.Duration(delay) * time.Millisecond)
+			continue
+		}
+		items = append(items, one...)
 	}
+	send(items)
 }
 
 func (in *winInjector) close() {
@@ -492,4 +521,199 @@ func watchEditable(flag *atomic.Bool, stop *atomic.Bool) {
 		flag.Store(ed)
 		time.Sleep(250 * time.Millisecond)
 	}
+}
+
+// ── Secure desktop, monitors, clipboard ─────────────────────
+
+var (
+	pGetUserObjectInformation = modUser32.NewProc("GetUserObjectInformationW")
+	pEnumDisplayMonitors      = modUser32.NewProc("EnumDisplayMonitors")
+	pGetMonitorInfo           = modUser32.NewProc("GetMonitorInfoW")
+	pOpenClipboard            = modUser32.NewProc("OpenClipboard")
+	pCloseClipboard           = modUser32.NewProc("CloseClipboard")
+	pEmptyClipboard           = modUser32.NewProc("EmptyClipboard")
+	pGetClipboardData         = modUser32.NewProc("GetClipboardData")
+	pSetClipboardData         = modUser32.NewProc("SetClipboardData")
+	pIsClipboardFormatAvail   = modUser32.NewProc("IsClipboardFormatAvailable")
+	pClipSeq                  = modUser32.NewProc("GetClipboardSequenceNumber")
+	pRegClipFormat            = modUser32.NewProc("RegisterClipboardFormatW")
+	modKernel32c              = windows.NewLazySystemDLL("kernel32.dll")
+	pGlobalAlloc              = modKernel32c.NewProc("GlobalAlloc")
+	pGlobalFree               = modKernel32c.NewProc("GlobalFree")
+	pGlobalLock               = modKernel32c.NewProc("GlobalLock")
+	pGlobalUnlock             = modKernel32c.NewProc("GlobalUnlock")
+	pGlobalSize               = modKernel32c.NewProc("GlobalSize")
+)
+
+// secureDesktop: the input desktop is not "Default" (UAC prompt, lock screen, Ctrl+Alt+Del screen).
+func secureDesktop() bool {
+	const readObjects = 0x0001
+	h, _, _ := pOpenInputDesktop.Call(0, 0, readObjects)
+	if h == 0 {
+		return true // cannot even open it: treat as secure
+	}
+	defer pCloseDesktop.Call(h)
+	var name [64]uint16
+	var need uint32
+	const uoiName = 2
+	if r, _, _ := pGetUserObjectInformation.Call(h, uoiName, uintptr(unsafe.Pointer(&name[0])), unsafe.Sizeof(name), uintptr(unsafe.Pointer(&need))); r == 0 {
+		return false
+	}
+	return !strings.EqualFold(windows.UTF16ToString(name[:]), "Default")
+}
+
+var monScratch struct {
+	sync.Mutex
+	list []monInfo
+	vx, vy int
+}
+
+var monCallback = syscall.NewCallback(func(hmon, hdc, rc, lparam uintptr) uintptr {
+	var mi struct {
+		Size    uint32
+		Monitor [4]int32
+		Work    [4]int32
+		Flags   uint32
+	}
+	mi.Size = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := pGetMonitorInfo.Call(hmon, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		return 1
+	}
+	m := mi.Monitor
+	monScratch.list = append(monScratch.list, monInfo{
+		ID: len(monScratch.list) + 1, X: int(m[0]) - monScratch.vx, Y: int(m[1]) - monScratch.vy,
+		W: int(m[2] - m[0]), H: int(m[3] - m[1]), Primary: mi.Flags&1 != 0,
+	})
+	return 1
+})
+
+// listMonitors: all monitors, relative to the top-left corner of the virtual screen (the picture we send).
+func listMonitors() []monInfo {
+	monScratch.Lock()
+	defer monScratch.Unlock()
+	monScratch.list = nil
+	monScratch.vx, monScratch.vy = sysMetric(76), sysMetric(77)
+	pEnumDisplayMonitors.Call(0, 0, monCallback, 0)
+	return append([]monInfo(nil), monScratch.list...)
+}
+
+func clipStamp() uint64 {
+	r, _, _ := pClipSeq.Call()
+	return uint64(r)
+}
+
+func openClipboard() bool {
+	for i := 0; i < 10; i++ {
+		if r, _, _ := pOpenClipboard.Call(0); r != 0 {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+func clipFormat(name string) uintptr {
+	r, _, _ := pRegClipFormat.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(name))))
+	return r
+}
+
+const cfUnicodeText = 13
+
+// clipRead: the text on the clipboard; false when there is none or when the source asked not to be
+// recorded (password managers: ExcludeClipboardContentFromMonitorProcessing, CanIncludeInClipboardHistory=0).
+func clipRead() (string, bool) {
+	if r, _, _ := pIsClipboardFormatAvail.Call(cfUnicodeText); r == 0 {
+		return "", false
+	}
+	if !openClipboard() {
+		return "", false
+	}
+	defer pCloseClipboard.Call()
+	if f := clipFormat("ExcludeClipboardContentFromMonitorProcessing"); f != 0 {
+		if r, _, _ := pIsClipboardFormatAvail.Call(f); r != 0 {
+			return "", false
+		}
+	}
+	if f := clipFormat("CanIncludeInClipboardHistory"); f != 0 {
+		if r, _, _ := pIsClipboardFormatAvail.Call(f); r != 0 {
+			if h, _, _ := pGetClipboardData.Call(f); h != 0 {
+				if p, _, _ := pGlobalLock.Call(h); p != 0 {
+					v := *(*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&p)))
+					pGlobalUnlock.Call(h)
+					if v == 0 {
+						return "", false
+					}
+				}
+			}
+		}
+	}
+	h, _, _ := pGetClipboardData.Call(cfUnicodeText)
+	if h == 0 {
+		return "", false
+	}
+	size, _, _ := pGlobalSize.Call(h)
+	p, _, _ := pGlobalLock.Call(h)
+	if p == 0 || size < 2 {
+		return "", false
+	}
+	defer pGlobalUnlock.Call(h)
+	if size > 400*1024 {
+		return "", false
+	}
+	u := unsafe.Slice((*uint16)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), size/2)
+	return windows.UTF16ToString(u), true
+}
+
+// clipWrite replaces the clipboard text. The item is marked so that clipboard history and cloud
+// clipboard leave it out (it is often a password).
+func clipWrite(s string) error {
+	u, err := windows.UTF16FromString(s)
+	if err != nil {
+		return err
+	}
+	if !openClipboard() {
+		return errors.New("klembord is in gebruik")
+	}
+	defer pCloseClipboard.Call()
+	pEmptyClipboard.Call()
+	alloc := func(n uintptr) (uintptr, unsafe.Pointer) {
+		h, _, _ := pGlobalAlloc.Call(0x0002 /*GMEM_MOVEABLE*/, n)
+		if h == 0 {
+			return 0, nil
+		}
+		p, _, _ := pGlobalLock.Call(h)
+		if p == 0 {
+			pGlobalFree.Call(h)
+			return 0, nil
+		}
+		return h, *(*unsafe.Pointer)(unsafe.Pointer(&p))
+	}
+	h, p := alloc(uintptr(len(u)) * 2)
+	if h == 0 {
+		return errors.New("geheugen toewijzen mislukt")
+	}
+	copy(unsafe.Slice((*uint16)(p), len(u)), u)
+	pGlobalUnlock.Call(h)
+	if r, _, _ := pSetClipboardData.Call(cfUnicodeText, h); r == 0 {
+		pGlobalFree.Call(h)
+		return errors.New("SetClipboardData mislukt")
+	}
+	if f := clipFormat("CanIncludeInClipboardHistory"); f != 0 {
+		if h2, p2 := alloc(4); h2 != 0 {
+			*(*uint32)(p2) = 0
+			pGlobalUnlock.Call(h2)
+			if r, _, _ := pSetClipboardData.Call(f, h2); r == 0 {
+				pGlobalFree.Call(h2)
+			}
+		}
+	}
+	if f := clipFormat("ExcludeClipboardContentFromMonitorProcessing"); f != 0 {
+		if h3, _ := alloc(4); h3 != 0 {
+			pGlobalUnlock.Call(h3)
+			if r, _, _ := pSetClipboardData.Call(f, h3); r == 0 {
+				pGlobalFree.Call(h3)
+			}
+		}
+	}
+	return nil
 }

@@ -3,9 +3,12 @@ import express from 'express';
 import { simpleParser } from 'mailparser';
 import type { ImapFlow } from 'imapflow';
 import { AppError } from '../middleware/errorHandler';
-import { icloudForToken, withIcloud } from '../services/icloud';
+import { icloudForToken, withIcloud, sendMail, SendBlocked } from '../services/icloud';
+import { auditLog } from '../middleware/auth';
+import { sendPushToUser } from '../services/pushNotifications';
+import { redis } from '../redis';
 
-/** Claude inside this container: loopback + per-run token (x-icloud-token). Read, search, move, flag, draft; no send, no delete. */
+/** Claude inside this container: loopback + per-run token (x-icloud-token / x-mail-token). Read, search, move, flag, draft; send only when the owner allowed it (daily limit); no delete. */
 export const icloudRouter = Router();
 const claude = Router();
 claude.use(express.json({ limit: '5mb' }));
@@ -14,7 +17,7 @@ claude.use(async (req: Request, _res: Response, next: NextFunction) => {
   try {
     const addr = req.socket.remoteAddress ?? '';
     if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(addr)) throw new AppError(403, 'Alleen lokaal bereikbaar');
-    const who = await icloudForToken(String(req.headers['x-icloud-token'] ?? ''));
+    const who = await icloudForToken(String(req.headers['x-icloud-token'] ?? req.headers['x-mail-token'] ?? ''));
     if (!who) throw new AppError(401, 'Token ongeldig of verlopen (alleen toegekende agents krijgen een token)');
     (req as Request & { ic?: Who }).ic = who;
     next();
@@ -104,7 +107,7 @@ claude.post('/read', wrap(async (req, res) => {
       const text = (p.text && p.text.trim()) ? p.text : html.replace(/<(style|script)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim();
       return {
         uid, flags: [...(m.flags ?? [])], from: p.from?.text ?? '', to: p.to ? (Array.isArray(p.to) ? p.to.map((x) => x.text).join(', ') : p.to.text) : '',
-        cc: p.cc ? (Array.isArray(p.cc) ? p.cc.map((x) => x.text).join(', ') : p.cc.text) : '', subject: p.subject ?? '', date: p.date ?? null,
+        cc: p.cc ? (Array.isArray(p.cc) ? p.cc.map((x) => x.text).join(', ') : p.cc.text) : '', subject: p.subject ?? '', date: p.date ?? null, messageId: p.messageId ?? null,
         attachments: (p.attachments ?? []).map((a) => ({ filename: a.filename ?? '(naamloos)', contentType: a.contentType, size: a.size })),
         text: text.slice(0, MAX_BODY), truncated: text.length > MAX_BODY,
       };
@@ -161,11 +164,45 @@ claude.post('/draft', wrap(async (req, res) => {
       'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', 'X-Unsent: 1', '',
       (Buffer.from(text, 'utf8').toString('base64').match(/.{1,76}/g) ?? []).join('\r\n'), '',
     ].filter((l, i) => l !== '' || i >= 8).join('\r\n');
-    const r = await c.append('Drafts', raw, ['\\Draft', '\\Seen']);
-    return { ok: true, folder: 'Drafts', uid: r ? r.uid ?? null : null };
+    // drafts folder by SPECIAL-USE (Gmail: "[Gmail]/Concepten" in Dutch), fallback "Drafts"
+    const drafts = (await c.list()).find((m) => m.specialUse === '\\Drafts')?.path ?? 'Drafts';
+    const r = await c.append(drafts, raw, ['\\Draft', '\\Seen']);
+    return { ok: true, folder: drafts, uid: r ? r.uid ?? null : null };
   });
   res.json(out);
 }));
 
-claude.use((_req, _res, next) => next(new AppError(404, 'Onbekend pad: gebruik /folders, /messages, /search, /read, /move, /flag of /draft')));
+const addrList = (v: unknown, what: string, required: boolean): string => {
+  if (v === undefined || v === null || v === '') { if (required) throw new AppError(400, `${what} ontbreekt`); return ''; }
+  if (typeof v !== 'string' || v.length > 1000) throw new AppError(400, `${what} is ongeldig`);
+  const parts = clean(v).split(/[,;]/).map((x) => x.trim()).filter(Boolean);
+  if (parts.length > 20) throw new AppError(400, `${what}: hooguit 20 adressen`);
+  for (const p of parts) if (!/^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(p.replace(/^.*<([^>]+)>$/, '$1'))) throw new AppError(400, `${what}: "${p}" is geen geldig e-mailadres`);
+  return parts.join(', ');
+};
+
+// POST /send {to, subject, text, cc?, bcc?, inReplyTo?}  -> SMTP, copy in Sent. Only when the owner switched sending on; daily limit.
+claude.post('/send', wrap(async (req, res) => {
+  const w = (req as Request & { ic?: Who }).ic!;
+  const b = req.body as Record<string, unknown>;
+  const to = addrList(b.to, 'to', true), cc = addrList(b.cc, 'cc', false), bcc = addrList(b.bcc, 'bcc', false);
+  const subject = clean(typeof b.subject === 'string' ? b.subject : '').slice(0, 300);
+  const text = str(b.text, 'text', 100000);
+  const inReplyTo = typeof b.inReplyTo === 'string' && /^<[^<>\s]{3,300}>$/.test(b.inReplyTo.trim()) ? b.inReplyTo.trim() : undefined;
+  if (!subject) throw new AppError(400, 'subject ontbreekt');
+  try {
+    const r = await sendMail(w.userId, w.connectorId, { to, cc, bcc, subject, text, inReplyTo });
+    await auditLog(w.userId, 'mail.send', 'connector', w.connectorId, '127.0.0.1', { from: r.from, to, cc, bcc, subject, messageId: r.messageId, count: r.count, limit: r.limit });
+    res.json({ ok: true, messageId: r.messageId, from: r.from, sentFolder: r.sentFolder, sentToday: r.count, dailyLimit: r.limit });
+  } catch (e) {
+    if (!(e instanceof SendBlocked)) throw e;
+    await auditLog(w.userId, 'mail.send.blocked', 'connector', w.connectorId, '127.0.0.1', { to, subject, status: e.status, reason: e.message.slice(0, 200) });
+    if (e.limitHit && await redis.set(`mailsend-notified:${w.connectorId}:${new Date().toISOString().slice(0, 10)}`, '1', 'EX', 26 * 3600, 'NX')) {
+      await sendPushToUser(w.userId, { title: 'Daglimiet mail bereikt', body: `Claude probeerde meer mail te versturen dan de daglimiet toestaat. Niets verstuurd; verhoog de limiet onder Instellingen > E-mail als dat de bedoeling was.`, url: '/settings/m365', tag: `mailsend-${w.connectorId}` }).catch(() => undefined);
+    }
+    throw new AppError(e.status, e.message);
+  }
+}));
+
+claude.use((_req, _res, next) => next(new AppError(404, 'Onbekend pad: gebruik /folders, /messages, /search, /read, /move, /flag, /draft of /send')));
 icloudRouter.use('/claude', claude);

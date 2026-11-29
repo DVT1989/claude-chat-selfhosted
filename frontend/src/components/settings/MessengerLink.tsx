@@ -1,6 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { Toggle } from '@/components/settings/SettingRow';
+import { ConfirmInline } from '@/components/settings/ui';
 import { messenger, type MessengerStatus, type MessengerSettings } from '@/lib/api';
 
 type Channel = 'telegram' | 'whatsapp';
@@ -34,7 +36,7 @@ export default function MessengerLink({ channel }: { channel: Channel }) {
     void save({ recipientsPerHour: n });
   }
 
-  if (!st) return error ? <p className="text-xs text-red-400 mt-4">{error}</p> : null;
+  if (!st) return error ? <p className="text-xs text-(--bad) mt-4">{error}</p> : null;
   const otherState = st.channels.find((c) => c.channel === other);
 
   const rows: Array<{ k: BoolKey; title: string; hint?: string }> = [
@@ -52,36 +54,58 @@ export default function MessengerLink({ channel }: { channel: Channel }) {
   }
   const disabled = (k: BoolKey) => busy || (k === 'contactsWhatsapp' && !st.settings.claudeWhatsapp);
 
+  const claudeOn = st.settings.claudeWhatsapp;
   return (
-    <div className="bg-(--input) border border-(--border) rounded-card p-4 mt-6 space-y-3">
-      <div>
-        <h2 className="text-sm font-semibold text-(--text)">Samen met {LABEL[other]}</h2>
-        <p className="text-xs text-(--muted) mt-0.5">
-          {LABEL[other]}: {otherState?.ready ? 'verbonden' : (otherState?.reason ?? 'onbekend')}
-        </p>
-      </div>
-      {error && <p className="text-xs text-red-400">{error}</p>}
-      <div className="divide-y divide-(--border)">
-        {rows.map((r) => (
-          <label key={r.k} className="flex items-start justify-between gap-4 py-2.5 cursor-pointer">
-            <span className="min-w-0">
-              <span className="block text-sm text-(--text)">{r.title}</span>
-              {r.hint && <span className="block text-xs text-(--muted) mt-0.5">{r.hint}</span>}
-            </span>
-            <input type="checkbox" className="w-4 h-4 mt-0.5 accent-(--accent) shrink-0" checked={st.settings[r.k]} disabled={disabled(r.k)}
-              onChange={(e) => void toggle(r.k, e.target.checked)} />
-          </label>
-        ))}
+    <div className="pf pf-sec mt-6">
+      <h2>Samen met {LABEL[other]}</h2>
+      <div className="pf-card">
+        <div className="pf-row">
+          <span className="pf-t">
+            <b>{LABEL[other]}</b>
+            {(() => { const t = otherState?.ready ? 'verbonden' : (otherState?.reason ?? 'onbekend'); return /^(niet gekoppeld|verbonden)\.?$/i.test(t) ? null : <small>{t}</small>; })()}
+          </span>
+          <span className="pf-c"><span className={`pf-pill ${otherState?.ready ? 'ok' : ''}`}>{otherState?.ready ? 'Verbonden' : 'Niet gekoppeld'}</span></span>
+        </div>
+        {error && <div className="pf-row"><span className="pf-note bad" style={{ margin: 0, flex: 1 }} role="alert">{error}</span></div>}
+        {rows.map((r, i) => {
+          const sensitive = r.k === 'contactsWhatsapp';
+          const on = st.settings[r.k];
+          const off = disabled(r.k);
+          const blocked = sensitive && !claudeOn;
+          const label = r.title;
+          return (
+            <div key={r.k} className="pf-row pf-in" style={{ '--i': i, minHeight: r.hint ? 60 : 56, opacity: blocked ? 0.45 : 1 } as React.CSSProperties}>
+              <span className="pf-t">
+                <b>{r.title}</b>
+                {(r.hint || blocked) && (
+                  <small key={`${on}-${blocked}`} className="pf-fade" style={sensitive && on ? { color: 'var(--warn)' } : undefined}>
+                    {blocked ? 'Eerst "Claude mag berichten sturen" aanzetten.' : r.hint}
+                  </small>
+                )}
+              </span>
+              <span className="pf-c">
+                {sensitive && !on ? (
+                  <ConfirmInline prompt="Zeker?" yes="Aanzetten" onConfirm={() => void toggle(r.k, true)}
+                    trigger={(open) => <Toggle checked={false} label={label} disabled={off} onChange={() => open()} />} />
+                ) : (
+                  <Toggle checked={on} label={label} disabled={off} onChange={(v) => void toggle(r.k, v)} />
+                )}
+              </span>
+            </div>
+          );
+        })}
         {channel === 'whatsapp' && st.settings.contactsWhatsapp && (
-          <div className="flex items-start justify-between gap-4 py-2.5">
-            <span className="min-w-0">
-              <span className="block text-sm text-(--text)">Verschillende ontvangers per uur</span>
-              <span className="block text-xs text-(--muted) mt-0.5">0 = onbeperkt. Telt alleen nieuwe ontvangers.</span>
+          <div className="pf-row pf-in">
+            <span className="pf-t">
+              <b>Verschillende ontvangers per uur</b>
+              <small>0 = onbeperkt. Telt alleen nieuwe ontvangers.</small>
             </span>
-            <input type="number" min={0} max={10000} step={1} inputMode="numeric" disabled={busy}
-              className="w-20 shrink-0 bg-(--bg) border border-(--border) rounded-lg px-2 py-1 text-sm text-(--text) text-right focus:outline-none focus:border-(--accent)"
-              value={perHour} onChange={(e) => setPerHour(e.target.value)} onBlur={savePerHour}
-              onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+            <span className="pf-c">
+              <input type="number" min={0} max={10000} step={1} inputMode="numeric" disabled={busy} aria-label="Verschillende ontvangers per uur"
+                className="pf-field text-right" style={{ width: 88 }}
+                value={perHour} onChange={(e) => setPerHour(e.target.value)} onBlur={savePerHour}
+                onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+            </span>
           </div>
         )}
       </div>

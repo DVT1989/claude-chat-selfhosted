@@ -1,10 +1,12 @@
 'use client';
 
+import { useTranslations } from '@/lib/i18n';
 import { useEffect, useMemo, useState } from 'react';
 import EmptyState from '@/components/ui/EmptyState';
 import { NavIcons } from '@/components/navItems';
 import clsx from 'clsx';
 import { useFocusParam } from '@/components/useFocusParam';
+import { ConfirmInline, IconBtn, Ico, PfHead } from '@/components/settings/ui';
 
 interface Memory {
   id: string; topic: string; content: string; tags: string; pinned: boolean;
@@ -34,26 +36,33 @@ function Item({ m, onChange }: { m: Memory; onChange: (list: Memory[]) => void }
   const [text, setText] = useState(m.content);
   const [topic, setTopic] = useState(m.topic);
   const [busy, setBusy] = useState(false);
+  const [gone, setGone] = useState(false);
+  const [conf, setConf] = useState(false);
   const patch = async (body: Partial<Memory>) => {
     setBusy(true);
     try { onChange((await api<{ memories: Memory[] }>(`/${m.id}`, { method: 'PATCH', body: JSON.stringify(body) })).memories); setEdit(false); }
     finally { setBusy(false); }
   };
+  // the row fades (150 ms), then folds away (220 ms), then the list is replaced
+  const remove = () => {
+    setGone(true);
+    setTimeout(() => { void api<{ memories: Memory[] }>(`/${m.id}`, { method: 'DELETE' }).then((d) => onChange(d.memories)).catch(() => setGone(false)); }, 380);
+  };
   return (
-    <div className="group flex items-start gap-3 px-4 py-3">
-      <button onClick={() => void patch({ pinned: !m.pinned })} disabled={busy}
-        title={m.pinned ? 'Losmaken' : 'Vastzetten: altijd in elk gesprek'}
-        className={clsx('mt-0.5 shrink-0 transition-colors', m.pinned ? 'text-(--accent)' : 'text-(--muted) opacity-40 group-hover:opacity-100 hover:text-(--text)')}>
+    <div className={clsx('pf-collapse', gone && 'is-shut')}><div>
+    <div className={clsx('group pf-reveal flex items-start gap-2 px-3 py-2', conf && 'is-conf')}>
+      <IconBtn label={m.pinned ? 'Losmaken' : 'Vastzetten: altijd in elk gesprek'} disabled={busy} onClick={() => void patch({ pinned: !m.pinned })}
+        className={clsx(m.pinned && '!text-(--accent)')}>
         <PinIcon on={m.pinned} />
-      </button>
-      <div className="flex-1 min-w-0">
+      </IconBtn>
+      <div className="flex-1 min-w-0 pt-1.5">
         {edit ? (
           <div className="space-y-2">
             <textarea className={field} rows={Math.min(10, Math.max(2, text.split('\n').length + 1))} value={text} onChange={(e) => setText(e.target.value)} />
             <div className="flex items-center gap-2">
               <input className={`${field} max-w-40 py-1.5`} value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="topic" />
-              <button onClick={() => void patch({ content: text, topic })} disabled={busy} className="px-3 py-1.5 rounded-control bg-(--accent-strong) text-white text-sm">Opslaan</button>
-              <button onClick={() => { setEdit(false); setText(m.content); setTopic(m.topic); }} className="px-3 py-1.5 text-sm text-(--muted) hover:text-(--text)">Annuleren</button>
+              <button onClick={() => void patch({ content: text, topic })} disabled={busy} className="pf-btn pri">Opslaan</button>
+              <button onClick={() => { setEdit(false); setText(m.content); setTopic(m.topic); }} className="pf-btn">Annuleren</button>
             </div>
           </div>
         ) : (
@@ -68,15 +77,17 @@ function Item({ m, onChange }: { m: Memory; onChange: (list: Memory[]) => void }
         </p>
       </div>
       {!edit && (
-        <button disabled={busy} onClick={async () => { if (confirm('Dit uit het geheugen verwijderen?')) onChange((await api<{ memories: Memory[] }>(`/${m.id}`, { method: 'DELETE' })).memories); }}
-          className="text-xs text-red-400 hover:underline shrink-0 opacity-60 group-hover:opacity-100">Verwijderen</button>
+        <ConfirmInline prompt="Verwijderen?" onOpenChange={setConf} onConfirm={remove}
+          trigger={(open) => <IconBtn label="Verwijderen" tone="bad" rv disabled={busy} onClick={open}>{Ico.trash}</IconBtn>} />
       )}
     </div>
+    </div></div>
   );
 }
 
 /** Personal memory: what Claude remembers about this user, shared by all its sessions and accounts. */
 export default function GeheugenPage() {
+  const tnav = useTranslations('nav');
   const [list, setList] = useState<Memory[] | null>(null);
   const [q, setQ] = useState('');
   const [topic, setTopic] = useState<string | null>(null);
@@ -118,17 +129,11 @@ export default function GeheugenPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start gap-3">
-        <div className="flex-1 min-w-[240px]">
-          <h1 className="text-xl font-semibold text-(--text)">Geheugen</h1>
-          <p className="text-sm text-(--muted)">Wat Claude over jou onthoudt. Al je sessies en Claude-accounts lezen en schrijven hierin. Alleen de vastgezette en meest gebruikte feiten gaan elk gesprek mee; de rest zoekt Claude op wanneer hij het nodig heeft.</p>
-        </div>
-        <div className="flex gap-2">
-          <button onClick={() => void doImport()} disabled={busy} className="px-3 py-2 rounded-lg border border-(--border) text-sm text-(--text) hover:border-(--muted) disabled:opacity-50">Importeren uit bestanden</button>
-          <button onClick={() => setAdding((a) => !a)} className="px-3 py-2 rounded-control bg-(--accent-strong) text-white text-sm font-medium">Toevoegen</button>
-        </div>
-      </div>
+    <div className="pf space-y-6">
+      <PfHead title={tnav('memory')} desc="Wat Claude over jou onthoudt. Al je sessies en Claude-accounts lezen en schrijven hierin. Alleen de vastgezette en meest gebruikte feiten gaan elk gesprek mee; de rest zoekt Claude op wanneer hij het nodig heeft." two>
+        <button onClick={() => void doImport()} disabled={busy} className="pf-btn">Importeren uit bestanden</button>
+        <button onClick={() => setAdding((a) => !a)} className="pf-btn pri">Toevoegen</button>
+      </PfHead>
 
       {list && (
         <div className="grid grid-cols-3 gap-3">
@@ -146,8 +151,8 @@ export default function GeheugenPage() {
           <textarea autoFocus className={field} rows={3} value={nText} onChange={(e) => setNText(e.target.value)} placeholder="Bijv. Bij klant X staat de firewall op een FortiGate 60F, beheer via ..." required />
           <div className="flex items-center gap-2">
             <input className={`${field} max-w-40 py-1.5`} value={nTopic} onChange={(e) => setNTopic(e.target.value)} placeholder="topic" />
-            <button type="submit" disabled={busy} className="px-3 py-1.5 rounded-control bg-(--accent-strong) text-white text-sm">Opslaan</button>
-            <button type="button" onClick={() => setAdding(false)} className="px-3 py-1.5 text-sm text-(--muted) hover:text-(--text)">Annuleren</button>
+            <button type="submit" disabled={busy} className="pf-btn pri">Opslaan</button>
+            <button type="button" onClick={() => setAdding(false)} className="pf-btn">Annuleren</button>
           </div>
         </form>
       )}
@@ -159,10 +164,10 @@ export default function GeheugenPage() {
         <div className="flex flex-wrap items-center gap-2">
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Zoeken"
             className="w-48 bg-(--input) border border-(--border) rounded-lg px-3 py-1.5 text-sm text-(--text) outline-none focus:border-(--accent)" />
-          <button onClick={() => setTopic(null)} className={clsx('px-2.5 py-1 rounded-full text-xs border transition-colors', !topic ? 'border-(--accent) text-(--accent)' : 'border-(--border) text-(--muted) hover:text-(--text)')}>Alles</button>
+          <button onClick={() => setTopic(null)} aria-pressed={!topic} className="pf-pick sm">Alles</button>
           {topics.map(([t, n]) => (
             <button key={t} onClick={() => setTopic(topic === t ? null : t)}
-              className={clsx('px-2.5 py-1 rounded-full text-xs border transition-colors', topic === t ? 'border-(--accent) text-(--accent)' : 'border-(--border) text-(--muted) hover:text-(--text)')}>
+              aria-pressed={topic === t} className="pf-pick sm">
               {t} <span className="opacity-60">{n}</span>
             </button>
           ))}
@@ -178,7 +183,7 @@ export default function GeheugenPage() {
       {groups.map((g) => (
         <section key={g} className="space-y-2">
           <h2 className="text-xs font-medium uppercase tracking-wide text-(--muted)">{g}</h2>
-          <div className="rounded-xl border border-(--border) bg-(--input) divide-y divide-(--border)">
+          <div className="rounded-xl border border-(--border) bg-(--input) divide-y divide-(--border) overflow-hidden">
             {shown.filter((m) => m.topic === g).map((m, i) => <div key={m.id} data-focus-id={m.id} className="wa-row-in" style={{ '--i': Math.min(i, 10) } as React.CSSProperties}><Item m={m} onChange={setList} /></div>)}
           </div>
         </section>

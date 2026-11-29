@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import clsx from 'clsx';
+import { CopyButton, Disclosure, PfHead, Step } from '../settings/ui';
 import { api, ago, getAllUsers, setAllUsers, alertsOf, Badge, btn, Device, DeviceIcon, diskUsedPct, ghost, osLabel, primary, UsageBar } from './shared';
 
 interface Enroll { code: string; expiresAt: string; windowsUrl: string; macCommand: string }
@@ -218,6 +219,67 @@ export default function DevicesView({ mode }: { mode: 'monitor' | 'manage' }) {
   function startAdd() {
     setAdding(true); setEnroll(null); setMsg(null); setCodeErr('');
     void makeCode();
+  }
+
+  // Agent installeren: code at once, countdown, watch for the new device
+  const [tick, setTick] = useState(Date.now());
+  useEffect(() => { if (manage) void makeCode(); }, [manage]);
+  useEffect(() => { if (!manage || !enroll) return; const t = setInterval(() => setTick(Date.now()), 1000); return () => clearInterval(t); }, [manage, enroll]);
+
+  if (manage) {
+    const left = enroll ? Math.max(0, Math.floor((new Date(enroll.expiresAt).getTime() - tick) / 1000)) : 0;
+    const expired = !!enroll && left <= 0;
+    const mmss = `${String(Math.floor(left / 60)).padStart(2, '0')}:${String(left % 60).padStart(2, '0')}`;
+    const lastDev = devices && devices.length ? [...devices].filter((d) => d.os !== 'nasbrowser').sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0] : null;
+    return (
+      <div className="pf">
+        <PfHead title="Agent installeren" desc="Installeer de Claude-agent op een computer om hem op afstand te beheren." />
+        {msg && <div className={clsx('pf-note pf-fade', msg.ok ? 'ok' : 'bad')} role="status">{msg.text}</div>}
+        <div className="pf-steps">
+          <Step n={1} title="Koppelscript uitvoeren" i={0}>
+            <p className="pf-sub">Plak de opdracht in een terminal. De koppelcode zit er al in.</p>
+            {!enroll ? <div className="pf-sub">Koppelcode maken…</div> : (
+              <div className="space-y-3">
+                <div><div className="pf-sub">Windows (PowerShell als administrator)</div><CopyLine text={`irm "${origin}/api/devices/download/windows.ps1?code=${enroll.code}" | iex`} /></div>
+                <div><div className="pf-sub">Mac (Terminal)</div><CopyLine text={`curl -fsSL ${origin}/api/devices/download/mac | sudo bash -s -- ${enroll.code}`} /></div>
+              </div>
+            )}
+            <Disclosure summary="Lukt het script niet? Installer voor Windows">
+              <div className="space-y-2">
+                <p className="pf-sub">Alleen als het script niet werkt. Open het bestand en volg de stappen; de koppelcode zit al in de installer.</p>
+                <a className="pf-btn inline-flex items-center justify-center" style={{ maxWidth: 320 }} href={enroll ? `/api/devices/download/windows?code=${encodeURIComponent(enroll.code)}` : '/api/devices/download/windows'}>Download installer (.exe)</a>
+                {data?.latestAgent && <p className="pf-sub">Versie {data.latestAgent}</p>}
+              </div>
+            </Disclosure>
+          </Step>
+          <Step n={2} title="Koppelcode" i={1}>
+            {codeErr ? <div className="text-xs text-(--bad)">{codeErr}</div> : !enroll ? <div className="pf-sub">Koppelcode maken…</div> : (
+              <div key={expired ? 'x' : 'c'} className="pf-fade">
+                {expired ? (
+                  <div className="flex items-center gap-3 flex-wrap"><span className="pf-sub">De code is verlopen.</span><button type="button" className="pf-btn" onClick={() => void makeCode()}>Nieuwe code</button></div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-3 flex-wrap"><code className="pf-code">{enroll.code}</code><CopyButton value={enroll.code} /></div>
+                    <p className="pf-sub">verloopt over {mmss}</p>
+                  </>
+                )}
+              </div>
+            )}
+          </Step>
+          <Step n={3} title="Controleren" i={2}>
+            <p className="pf-sub">Het apparaat verschijnt in Apparaten. <Link href="/settings/apparaten" className="text-(--accent) hover:underline">Naar Apparaten ›</Link></p>
+            {lastDev && <p className="pf-sub">Laatst gekoppeld: {lastDev.display_name || lastDev.name} · {ago(lastDev.last_seen_at)}</p>}
+          </Step>
+        </div>
+        {devices && devices.length > 0 && (
+          <Disclosure plain summary="Gekoppelde apparaten beheren" count={devices.length} attention={devices.some((d) => d.os !== 'nasbrowser' && alertsOf(d, data?.latestAgent ?? null).length > 0)}>
+            <section className="rounded-xl border border-(--border) bg-(--input) divide-y divide-(--border)">
+              {devices.map((d) => <ManageRow key={d.id} d={d} latest={data?.latestAgent ?? null} onChanged={() => void load()} showOwner={all} />)}
+            </section>
+          </Disclosure>
+        )}
+      </div>
+    );
   }
 
   return (

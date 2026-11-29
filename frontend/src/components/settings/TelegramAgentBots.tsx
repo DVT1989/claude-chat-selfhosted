@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import EmptyState from '@/components/ui/EmptyState';
+import { NavIcons } from '@/components/navItems';
 import { AgentAvatar } from '@/components/chat/AgentBubble';
 import { telegramBots, type AgentBot, type AgentBotOverview, type AgentBotChatter } from '@/lib/api';
 import MessengerLink from '@/components/settings/MessengerLink';
@@ -22,6 +24,7 @@ export default function TelegramAgentBots() {
   const [data, setData] = useState<AgentBotOverview | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [help, setHelp] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -53,11 +56,19 @@ export default function TelegramAgentBots() {
         </h1>
         {!adding && <button type="button" className={primary} onClick={() => setAdding(true)}>Bot toevoegen</button>}
       </div>
+      <p className="text-[13px] leading-snug text-(--muted) mb-2">
+        Koppel een Telegram-bot aan Claude of aan je agents.
+        <button type="button" className="ml-1.5 text-(--accent-text) underline-offset-2 hover:underline" aria-expanded={help} aria-controls="tg-help" onClick={() => setHelp((h) => !h)}>Hoe werkt het</button>
+      </p>
+      <div id="tg-help" className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${help ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`} aria-hidden={!help}>
+      <div className="overflow-hidden min-h-0">
       <p className="text-xs text-(--muted) mb-4">
         Zonder agents praat je bot met Claude zelf, met agents met die agents. Jezelf koppel je met de koppellink; anderen komen binnen met een uitnodigingslink of na jouw goedkeuring.
         Elke chatter ziet alleen zijn eigen gesprekken; jij ziet in de bot al je gesprekken (of, met agents, de gesprekken met die agents).
         Een nieuwe bot maak je bij <a className="text-(--accent) underline" href="https://t.me/BotFather" target="_blank" rel="noreferrer">@BotFather</a> met <code>/newbot</code>; plak daarna de token.
       </p>
+      </div>
+      </div>
 
       {error && <div className="mb-3 bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-3 text-red-400 text-sm">{error}</div>}
 
@@ -72,9 +83,7 @@ export default function TelegramAgentBots() {
             onToggle={() => setOpen(open === b.id ? null : b.id)} act={act} />
         ))}
         {data && !data.bots.length && !adding && (
-          <p className="text-sm text-(--muted) bg-(--input) border border-(--border) rounded-card p-4">
-            Nog geen bots. Kies &quot;Bot toevoegen&quot; en plak de token van @BotFather.
-          </p>
+          <EmptyState icon={NavIcons.bot('w-6 h-6')} title="Nog geen bots" text="Voeg een bot toe en plak de token van @BotFather." action={{ label: 'Bot toevoegen', onClick: () => setAdding(true) }} />
         )}
       </div>
     </section>
@@ -201,7 +210,7 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
     try { const url = await resizeToDataUrl(file, 256); await act(() => telegramBots.update(bot.id, { avatar: url })); }
     catch (e) { setErr((e as Error).message); }
   }
-  const opt = (k: 'optCommands' | 'optFull' | 'optMessenger', v: boolean) => void act(() => telegramBots.update(bot.id, { [k]: v }));
+  const opt = (k: 'optCommands' | 'optFull' | 'optMessenger' | 'optPreMessage', v: boolean) => void act(() => telegramBots.update(bot.id, { [k]: v }));
   function reset() { setIds(bot.agentIds); setName(bot.name); setRate(String(bot.ratePerHour)); }
 
   const rowProps = { bot, busy, act, menu, setMenu };
@@ -267,7 +276,18 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
             <section className="tg-sec" style={sec(1)}>
               <div className="tg-sec-h">Agents</div>
               <AgentPicker agents={agents} value={ids} onChange={setIds} />
-              <p className="tg-hint mt-2.5">Geen agent gekozen: Claude zelf antwoordt. Meer agents: @naam of het team kiest.</p>
+              <p className="tg-hint mt-2.5">Geen agent gekozen: Claude zelf antwoordt. Meer agents: @naam of de gespreksleider kiest.</p>
+              <div className="tg-lead mt-4">
+                    <label htmlFor={`lead-${bot.id}`} className="min-w-0">
+                      <span className="block text-sm text-(--text)">Gespreksleider</span>
+                      <span className="tg-hint block">{bot.agentIds.length >= 2 ? 'Bepaalt wie antwoordt als dat niet duidelijk is. Vraag je het aan iedereen, dan antwoordt elke agent kort.' : 'Kies en bewaar minstens 2 agents om een gespreksleider te kiezen.'}</span>
+                    </label>
+                    <select id={`lead-${bot.id}`} className={`${input} tg-lead-sel`} disabled={busy || bot.agentIds.length < 2}
+                      value={bot.leaderAgentId ?? ''} onChange={(e) => void act(() => telegramBots.update(bot.id, { leaderAgentId: e.target.value || null }))}>
+                      <option value="">Claude (standaard)</option>
+                      {agents.filter((x) => bot.agentIds.includes(x.id)).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+                    </select>
+              </div>
               <div className="flex items-center justify-between gap-4 mt-4">
                 <label htmlFor={`rate-${bot.id}`} className="min-w-0">
                   <span className="block text-sm text-(--text)">Berichten per uur per gast</span>
@@ -349,6 +369,8 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
                         label="Commando's" hint="/resume, /nieuw en /status: doorgaan op een eerder gesprek of een nieuw beginnen. Zonder agents zie jij al je gesprekken, met agents alleen die met die agents; gasten alleen hun eigen." />
                       <Opt checked={bot.optFull} disabled={busy} onChange={(v) => opt('optFull', v)}
                         label="Volledige antwoorden" hint="Ook code en commando's in de antwoorden, zoals in de app. Uit: alleen gewone taal. Geldt voor jou als eigenaar; gasten krijgen altijd gewone taal." />
+                      <Opt checked={bot.optPreMessage} disabled={busy} onChange={(v) => opt('optPreMessage', v)}
+                        label="Voorafberichtje bij lang antwoord" hint="Duurt een antwoord langer dan 5 seconden, dan stuurt de bot eerst een kort berichtje als 'Momentje, ik ga het even voor je uitzoeken'. Uit: alleen de typ-indicator ('typt...')." />
                       <Opt checked={bot.optMessenger} disabled={busy} onChange={(v) => opt('optMessenger', v)}
                         label="WhatsApp-koppeling" hint="Deze bot is je berichtenkanaal: gesprekken uit de app doorzetten, meldingen van taken en /whatsapp. Kan maar bij één bot aan staan." />
                       {bot.optMessenger && <div className="wa-row-in" style={{ padding: 12 }}><MessengerLink channel="telegram" /></div>}
@@ -408,6 +430,12 @@ function ChatterRow({ c, bot, busy, act, menu, setMenu }: {
 }) {
   const active = c.status === 'approved';
   const isOpen = menu === c.id;
+  const [menuMounted, setMenuMounted] = useState(false);
+  useEffect(() => {
+    if (isOpen) { setMenuMounted(true); return; }
+    const id = setTimeout(() => setMenuMounted(false), 150);
+    return () => clearTimeout(id);
+  }, [isOpen]);
   const meta = active
     ? (c.lastActive ? `Laatst actief ${when(c.lastActive)}` : `Goedgekeurd ${when(c.decidedAt)}`)
     : (c.status === 'denied' ? 'Geweigerd' : 'Ingetrokken');
@@ -433,8 +461,8 @@ function ChatterRow({ c, bot, busy, act, menu, setMenu }: {
         disabled={busy} onClick={() => setMenu(isOpen ? null : c.id)}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden><circle cx="12" cy="5" r="1.7" /><circle cx="12" cy="12" r="1.7" /><circle cx="12" cy="19" r="1.7" /></svg>
       </button>
-      {isOpen && (
-        <div className="tg-menu" role="menu">
+      {(isOpen || menuMounted) && (
+        <div className="tg-menu" role="menu" data-state={isOpen ? 'open' : 'closed'}>
           {c.conversationId && (
             <Link href={`/chat/${c.conversationId}`} role="menuitem" className="tg-mi" onClick={() => setMenu(null)}>Gesprek openen</Link>
           )}

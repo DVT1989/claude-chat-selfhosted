@@ -31,17 +31,29 @@ import { federationRouter } from './routes/federation';
 import { ensureFederationSchema, startFederationScheduler } from './services/federation';
 import { ensureConsultSchema, startConsultScheduler } from './services/federationChat';
 import { agentsRouter } from './routes/agents';
+import { characterRouter } from './routes/character';
+import { watchdogMailRouter } from './routes/watchdogMail';
+import { userFilesRouter } from './routes/userFiles';
+import { adminRequestsRouter } from './routes/adminRequests';
+import { ensureAdminRequestsSchema, startRequestSweeper } from './services/adminRequests';
+import { ensureUserFilesSchema } from './services/userFiles';
 import { memoryRouter } from './routes/memory';
 import { ensureMemorySchema } from './services/memory';
 import { historyRouter } from './routes/history';
 import { tasksRouter } from './routes/tasks';
+import { sessionResetRouter } from './routes/sessionReset';
+import { startSessionResetScheduler } from './services/sessionReset';
 import { ensureTasksSchema, startTaskScheduler } from './services/tasks';
+import { startConversationPurge } from './services/conversationPurge';
 import { assistantRouter } from './routes/assistant';
 import { insightsRouter } from './routes/insights';
 import { ninjaoneRouter } from './routes/ninjaone';
 import { grippRouter } from './routes/gripp';
+import { m365appRouter } from './routes/m365app';
 import { renderRouter } from './routes/render';
 import { icloudRouter } from './routes/icloud';
+import { gmailOauthRouter } from './routes/gmailOauth';
+import { outlookRouter } from './routes/outlook';
 import { ensureInsightsSchema } from './services/insights';
 import { ensureHistorySchema } from './services/history';
 import { ensureContextSchema } from './services/contextBudget';
@@ -75,6 +87,7 @@ import { messengerRouter } from './routes/messenger';
 import cron from 'node-cron';
 import { createBackup } from './services/backup';
 import { BOOT_ID, announceRestart } from './services/sseEvents';
+import { initDeployQueue, startDeployWatcher, enqueue as deployEnqueue, recordDone as deployRecordDone } from './services/deployQueue';
 import { ensureMessengerSchema } from './services/messenger';
 import { startWhatsApp, ensureWhatsAppSchema } from './services/whatsapp/manager';
 
@@ -152,6 +165,26 @@ app.post('/internal/restart-notice', (req, res) => {
   res.json(announceRestart(seconds, list));
 });
 
+// Deploy queue (selfupdate): a finished build is queued instead of restarted; --apply reports its duration.
+app.post('/internal/deploy-enqueue', async (req, res) => {
+  const key = process.env.INTERNAL_API_KEY;
+  if (!key || req.get('x-internal-key') !== key) { res.status(403).json({ error: 'forbidden' }); return; }
+  try {
+    const raw = req.body?.services;
+    const services = (Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[\s,]+/) : []).filter((x: unknown): x is string => typeof x === 'string');
+    const id = await deployEnqueue({ services, title: String(req.body?.title ?? ''), conversationId: String(req.body?.conversationId ?? '') });
+    res.json({ id });
+  } catch (e) { res.status(400).json({ error: (e as Error).message }); }
+});
+app.post('/internal/deploy-done', async (req, res) => {
+  const key = process.env.INTERNAL_API_KEY;
+  if (!key || req.get('x-internal-key') !== key) { res.status(403).json({ error: 'forbidden' }); return; }
+  try {
+    await deployRecordDone(Number(req.body?.runId), Number(req.body?.seconds) || 0, req.body?.ok !== false);
+    res.json({ ok: true });
+  } catch (e) { res.status(400).json({ error: (e as Error).message }); }
+});
+
 // Agents still at work (selfupdate asks before restarting the backend). Loopback + INTERNAL_API_KEY.
 app.get('/internal/active-agents', async (req, res) => {
   const key = process.env.INTERNAL_API_KEY;
@@ -182,10 +215,15 @@ app.use('/federation', federationRouter);
 // ── General rate limiting ─────────────────────────────────────
 app.use(rateLimit({
   windowMs: 60 * 1000,
-  limit: 120,
+  // Whole office shares one IP (browsers plus device agents), so 120 was hit in normal use.
+  limit: 300,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests' },
+  // Cheap, token-guarded or status calls never count: a 429 here hid the login options.
+  skip: (req) => req.path.startsWith('/devices/agent/')
+    || (req.method === 'GET' && req.path === '/auth/me')
+    || req.path === '/push/presence',
 }));
 
 // ── Routes ────────────────────────────────────────────────────
@@ -197,6 +235,9 @@ app.use('/conversations', streamRouter);
 app.use('/claude-auth', claudeAuthRouter);
 app.use('/connectors/google', googleRouter);
 app.use('/connectors', connectorsRouter);
+app.use('/admin/google-mail', watchdogMailRouter);
+app.use('/profile', userFilesRouter);
+app.use('/requests', adminRequestsRouter);
 app.use('/admin', adminRouter);
 app.use('/usage', usageRouter);
 app.use('/claude-ai', claudeAiRouter);
@@ -214,15 +255,22 @@ app.use('/m365', m365Router);
 app.use('/devices', devicesRouter);
 app.use('/lessons', lessonsRouter);
 app.use('/agents', agentsRouter);
+app.use('/character', characterRouter);
 app.use('/memory', memoryRouter);
 app.use('/history', historyRouter);
 app.use('/tasks', tasksRouter);
+app.use('/session-reset', sessionResetRouter);
 app.use('/assistant', assistantRouter);
 app.use('/insights', insightsRouter);
 app.use('/ninjaone', ninjaoneRouter);
 app.use('/gripp', grippRouter);
+app.use('/m365app', m365appRouter);
 app.use('/render', renderRouter);
 app.use('/icloud', icloudRouter);
+app.use('/gmail/oauth', gmailOauthRouter);
+app.use('/gmail', icloudRouter);
+app.use('/imap', icloudRouter);
+app.use('/outlook', outlookRouter);
 
 // ── Error handler ─────────────────────────────────────────────
 app.use(errorHandler);
@@ -324,6 +372,9 @@ async function start() {
     await ensureAgentsSchema();
     await ensureAgentBotSchema(); // after agents: it references them
     await ensureMemorySchema();
+    await ensureUserFilesSchema();
+    await ensureAdminRequestsSchema();
+    startRequestSweeper();
     await ensureHistorySchema();
     await ensureContextSchema();
     await ensureLearningSchema();
@@ -366,6 +417,7 @@ async function start() {
 
 
   try { await initRunUsers(); } catch (err) { console.error('✗ Run users init failed:', err); }
+  try { await initDeployQueue(); } catch (err) { console.error('✗ Deploy queue init failed:', err); }
   try { guardProjectDir(); } catch (err) { console.error('✗ Project dir guard failed:', err); }
 
   // Verify Redis connection
@@ -384,9 +436,12 @@ async function start() {
   startScheduler();
   startProjectMemoryWatcher();
   startTaskScheduler();
+  startSessionResetScheduler();
+  startConversationPurge();
   startFederationScheduler();
   startConsultScheduler();
   startDelegations();
+  startDeployWatcher();
   void resumeQueues();
   // the conversation that started a selfupdate continues by itself and checks the rollout (no "typ verder")
   const deployConv = parseDeployMarker(await redis.getdel(SELFUPDATE_RESUME_KEY).catch(() => null));

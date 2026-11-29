@@ -8,7 +8,7 @@
  * v4: auto-refresh assets when new SW activates
  */
 
-const CACHE = 'claude-code-v12';
+const CACHE = 'claude-code-v14';
 
 const PRECACHE = [
   '/manifest.json',
@@ -26,7 +26,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+      .then(keys => Promise.all(keys.filter(k => k !== CACHE && k !== 'push-open').map(k => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -110,19 +110,45 @@ self.addEventListener('push', (e) => {
   })());
 });
 
-// ── Notification click — focus existing window or open new ──
+// ── Notification click — open the conversation in an existing window or a new one ──
+// The url is made absolute within the scope. An open window gets a postMessage (the app's
+// router switches; most robust on iOS PWA) and navigate() as fallback when it does not answer.
+let pendingAck = null;
+const PENDING_CACHE = 'push-open';
+const PENDING_KEY = '/__push-open';
+self.addEventListener('message', (e) => {
+  if (e.data && e.data.type === 'OPEN_URL_ACK' && pendingAck) pendingAck();
+});
+
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
-  const targetUrl = e.notification.data?.url || '/chat';
+  const d = e.notification.data || {};
+  let path = d.url || (d.conversationId ? '/chat/' + d.conversationId : '/chat');
+  let target;
+  try {
+    const u = new URL(path, self.location.origin);
+    target = u.origin === self.location.origin ? u.pathname + u.search + u.hash : '/chat';
+  } catch (_) { target = '/chat'; }
+  const abs = self.location.origin + target;
   e.waitUntil((async () => {
+    // Remember the target: on iOS the PWA is often frozen or cold-started at start_url, so the
+    // app picks this up itself when it becomes visible (SwRegister) if the message below is lost.
+    try { const c = await caches.open(PENDING_CACHE); await c.put(PENDING_KEY, new Response(JSON.stringify({ url: target, at: Date.now() }))); } catch (_) { /* best effort */ }
     // an action button: run it (same origin, with the login cookie), then open the conversation to watch
-    if (e.action && e.notification.data?.actionUrl) {
-      try { await fetch(e.notification.data.actionUrl, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch (_) { /* the chat still shows the button */ }
+    if (e.action && d.actionUrl) {
+      try { await fetch(d.actionUrl, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch (_) { /* the chat still shows the button */ }
     }
     const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    for (const w of wins) {
-      if ('focus' in w) { await w.focus(); if ('navigate' in w) await w.navigate(targetUrl); return; }
+    const w = wins.find((c) => c.focused) || wins.find((c) => c.visibilityState === 'visible') || wins[0];
+    if (w) {
+      try { if ('focus' in w) await w.focus(); } catch (_) { /* iOS may refuse */ }
+      const acked = new Promise((resolve) => { pendingAck = () => resolve(true); setTimeout(() => resolve(false), 800); });
+      try { w.postMessage({ type: 'OPEN_URL', url: target, conversationId: d.conversationId }); } catch (_) { /* fall through */ }
+      const ok = await acked;
+      pendingAck = null;
+      if (ok) { try { await (await caches.open(PENDING_CACHE)).delete(PENDING_KEY); } catch (_) { /* ignore */ } return; }
+      try { if ('navigate' in w) { await w.navigate(abs); return; } } catch (_) { /* fall through */ }
     }
-    if (self.clients.openWindow) await self.clients.openWindow(targetUrl);
+    if (self.clients.openWindow) await self.clients.openWindow(abs);
   })());
 });

@@ -5,6 +5,7 @@ import { useChatStore } from '@/lib/store';
 import ConvAvatar from '@/components/ConvAvatar';
 import MobileTopBar from '@/components/MobileTopBar';
 import PushBell from '@/components/chat/PushBell';
+import { useBusyConversations } from '@/lib/useBusyConversations';
 
 export default function ChatLayout({ children }: { children: React.ReactNode }) {
   const conversations = useChatStore((s) => s.conversations);
@@ -12,12 +13,13 @@ export default function ChatLayout({ children }: { children: React.ReactNode }) 
   // On /chat itself the conversation list is the page and brings its own header.
   const convId = (usePathname() ?? '').split('/')[2];
   const conv = convId ? conversations.find((c) => c.id === convId) : undefined;
+  const busyIds = useBusyConversations();
 
   return (
     <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
       {convId && (
         <MobileTopBar back={{ href: '/chat', label: 'Terug naar gesprekken' }} right={<PushBell conversationId={convId} />}>
-          {conv && <ConvAvatar id={conv.id} title={conv.title} className="w-9 h-9 text-xs" />}
+          {conv && <ConvAvatar id={conv.id} title={conv.title} avatar={conv.avatar} busy={busyIds.has(conv.id)} className="w-9 h-9 text-xs" />}
           <h1 className="truncate text-[16px] font-semibold text-(--text)">{conv?.title ?? 'Gesprek'}</h1>
         </MobileTopBar>
       )}

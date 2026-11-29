@@ -3,11 +3,12 @@ import { z } from 'zod';
 import { query } from '../db';
 import { requireAuth, auditLog } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
+import { SOUL_MAX } from '../services/agentCharacter';
 import { listAgents, agentView, setAgentSharing, setAgentConnectors, setSharedAgentActive, uniqueSlug, createAgent, assistPrompt, ASSIST_SYSTEM } from '../services/agents';
 import { runStructured } from '../services/claudeCode';
 import { startTraining, trainingStatus, setKnowledge, revertKnowledge } from '../services/agentTraining';
 import { userForMemoryToken } from '../services/memory';
-import { createDelegation, listDelegations, getDelegation, runTokenInfo } from '../services/delegations';
+import { createDelegation, listDelegations, getDelegation, runTokenInfo, stopDelegation } from '../services/delegations';
 
 export const agentsRouter = Router();
 
@@ -67,9 +68,82 @@ claude.post('/delegations/:id/message', async (req, res, next) => {
     res.json({ ok: true, delegationId: id, conversationId: d.conversationId });
   } catch (err) { next(err); }
 });
+
+// ── Own agents from a normal chat ("maak Designer vrolijker"): strictly the agents of the token's user (user_id in every query) ──
+const MINE_COLS = 'id, name, description, prompt, soul, tone, emotion, is_active';
+const oneLine = (max: number) => z.string().trim().min(1).max(max).regex(/^[^\x00-\x1f\x7f]+$/, 'Geen regeleinden of stuurtekens');
+// Allowlist of fields (strict: unknown fields give 400). No model, avatar, colour, account_slots, sharing or training here.
+const mineFields = {
+  name: oneLine(60),
+  description: z.string().trim().min(5).max(1000),
+  prompt: z.string().trim().min(5).max(20000),
+  soul: z.string().trim().max(SOUL_MAX).nullable(),
+  character: z.string().trim().max(SOUL_MAX).nullable(), // old name of soul, still accepted
+  tone: oneLine(80).nullable(),
+  emotion: oneLine(80).nullable(),
+  connector_ids: z.array(z.string().uuid()).max(50),
+};
+const mineCreateSchema = z.object({ ...mineFields, soul: mineFields.soul.optional(), character: mineFields.character.optional(), tone: mineFields.tone.optional(), emotion: mineFields.emotion.optional(), connector_ids: mineFields.connector_ids.optional() }).strict();
+const minePatchSchema = z.object(mineFields).partial().strict().refine((b) => Object.keys(b).length > 0, 'Geef minstens een veld mee');
+const mineView = async (userId: string, id?: string) => (await query(
+  `SELECT ${MINE_COLS.split(', ').map((c) => `a.${c}`).join(', ')},
+          COALESCE((SELECT array_agg(ac.connector_id::text) FROM agent_connectors ac JOIN connectors c ON c.id = ac.connector_id AND c.user_id = a.user_id WHERE ac.agent_id = a.id), '{}') AS connector_ids
+   FROM agents a WHERE a.user_id = $1 ${id ? 'AND a.id = $2' : ''} ORDER BY a.created_at`, id ? [userId, id] : [userId])).rows;
+claude.get('/mine', async (req, res, next) => {
+  try { res.json({ agents: await mineView(cuid(req)) }); } catch (err) { next(err); }
+});
+claude.post('/mine', async (req, res, next) => {
+  try {
+    const userId = cuid(req);
+    const b = mineCreateSchema.parse(req.body);
+    const id = await createAgent(userId, { name: b.name, description: b.description, prompt: b.prompt, soul: b.soul ?? b.character, tone: b.tone, emotion: b.emotion });
+    if (b.connector_ids?.length) await setAgentConnectors(userId, id, b.connector_ids);
+    await auditLog(userId, 'agent.create', 'agent', id, '', { via: 'chat', name: b.name, connectors: b.connector_ids?.length ?? 0 });
+    res.status(201).json({ agent: (await mineView(userId, id))[0] });
+  } catch (err) { next(err); }
+});
+claude.patch('/mine/:id', async (req, res, next) => {
+  try {
+    const userId = cuid(req), id = String(req.params.id);
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new AppError(404, 'Agent niet gevonden');
+    const { connector_ids, character, ...b } = minePatchSchema.parse(req.body);
+    if (character !== undefined && b.soul === undefined) b.soul = character;
+    const before = (await mineView(userId, id))[0] as Record<string, unknown> | undefined;
+    if (!before) throw new AppError(404, 'Agent niet gevonden');
+    const cur = (await query<{ slug: string }>('SELECT slug FROM agents WHERE id = $1 AND user_id = $2', [id, userId])).rows[0];
+    const n = { ...before, ...b } as Record<string, string | null>;
+    const slug = b.name && b.name !== before.name ? await uniqueSlug(userId, b.name, id) : cur.slug;
+    const empty = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+    await query(
+      `UPDATE agents SET name=$3, slug=$4, description=$5, prompt=$6, soul=$7, tone=$8, emotion=$9, updated_at=now()
+       WHERE id = $1 AND user_id = $2`,
+      [id, userId, n.name, slug, n.description, n.prompt, empty(n.soul), empty(n.tone), empty(n.emotion)]);
+    if (connector_ids) await setAgentConnectors(userId, id, connector_ids);
+    const agent = (await mineView(userId, id))[0] as Record<string, unknown>;
+    const changed: Record<string, unknown> = {};
+    for (const k of [...Object.keys(b), ...(connector_ids ? ['connector_ids'] : [])]) changed[k] = before[k];
+    await auditLog(userId, 'agent.update', 'agent', id, '', { via: 'chat', fields: Object.keys(changed), before: changed });
+    res.json({ agent, before: changed });
+  } catch (err) { next(err); }
+});
 agentsRouter.use('/claude', claude);
 
+/** Stop a workplace (also queued or waiting for a resume). Idempotent. */
+async function stopHandler(userId: string, rawId: string): Promise<{ ok: true; delegationId: string; status: string; wasRunning: boolean }> {
+  if (!/^[0-9a-f-]{36}$/i.test(rawId)) throw new AppError(400, 'Ongeldig id');
+  const r = await stopDelegation(userId, rawId);
+  if (!r) throw new AppError(404, 'Werkplek niet gevonden');
+  await auditLog(userId, 'agent.delegate.stop', 'delegation', rawId, '', { wasRunning: r.wasRunning });
+  return { ok: true, delegationId: rawId, status: r.status, wasRunning: r.wasRunning };
+}
+claude.post('/delegations/:id/stop', async (req, res, next) => {
+  try { res.json(await stopHandler(cuid(req), String(req.params.id))); } catch (err) { next(err); }
+});
+
 agentsRouter.use(requireAuth);
+agentsRouter.post('/delegations/:delegationId/stop', async (req: Request, res: Response, next: NextFunction) => {
+  try { res.json(await stopHandler(req.user!.userId, String(req.params.delegationId))); } catch (err) { next(err); }
+});
 
 // ── The app: the cards in a conversation ──
 agentsRouter.get('/delegations', async (req: Request, res: Response, next: NextFunction) => {
@@ -102,6 +176,10 @@ const agentSchema = z.object({
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#6366f1'),
   is_active: z.boolean().default(true),
   account_slots: z.array(z.number().int().min(0).max(20)).max(20).nullable().optional(),
+  soul: z.string().trim().max(SOUL_MAX).nullable().optional(),
+  character: z.string().trim().max(SOUL_MAX).nullable().optional(), // old name of soul
+  tone: z.string().trim().max(80).nullable().optional(),
+  emotion: z.string().trim().max(80).nullable().optional(),
 });
 
 agentsRouter.get('/', async (req: Request, res: Response, next: NextFunction) => {
@@ -179,10 +257,11 @@ agentsRouter.put('/:id', async (req: Request, res: Response, next: NextFunction)
     if (!cur.rows[0]) throw new AppError(404, 'Agent niet gevonden');
     const slug = cur.rows[0].name === b.name ? cur.rows[0].slug : await uniqueSlug(userId, b.name, id);
     await query(
-      `UPDATE agents SET name=$1, slug=$2, description=$3, prompt=$4, model=$5, avatar=$6, color=$7, is_active=$8, account_slots=$11, updated_at=now()
+      `UPDATE agents SET name=$1, slug=$2, description=$3, prompt=$4, model=$5, avatar=$6, color=$7, is_active=$8, account_slots=$11, soul=$12, tone=$13, emotion=$14, updated_at=now()
        WHERE id = $9 AND user_id = $10`,
       [b.name, slug, b.description, b.prompt, b.model, b.avatar ?? null, b.color, b.is_active, id, userId,
-       b.account_slots?.length ? [...new Set(b.account_slots)].sort((x, y) => x - y) : null]);
+       b.account_slots?.length ? [...new Set(b.account_slots)].sort((x, y) => x - y) : null,
+       (b.soul ?? b.character)?.trim() || null, b.tone?.trim() || null, b.emotion?.trim() || null]);
     await auditLog(userId, 'agent.update', 'agent', id, req.ip ?? '', { name: b.name });
     res.json({ agents: agentView(userId, await listAgents(userId)) });
   } catch (err) { next(err); }

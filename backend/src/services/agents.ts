@@ -8,11 +8,15 @@ import { writeFileSync, chownSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { query } from '../db';
 import { AppError } from '../middleware/errorHandler';
+import { characterBlock } from './agentCharacter';
+export { characterBlock };
 
 export interface Agent {
   id: string; name: string; slug: string; description: string; prompt: string;
   model: string; avatar: string | null; color: string; is_active: boolean; created_at: string;
   knowledge: string | null; trained_at: string | null; trained_conversations: number;
+  /** Personality (free text), tone and emotional style; all optional */
+  soul: string | null; character: string | null; tone: string | null; emotion: string | null;
   /** Claude account slots this agent may use in its own runs (workplaces, tasks); null = all accounts */
   account_slots: number[] | null;
   /** Sharing by an admin: private (owner only), selected (share_users + share_groups) or all */
@@ -53,6 +57,10 @@ export async function ensureAgentsSchema(): Promise<void> {
   await query(`ALTER TABLE agents ADD COLUMN IF NOT EXISTS knowledge TEXT,
     ADD COLUMN IF NOT EXISTS trained_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS trained_conversations INTEGER NOT NULL DEFAULT 0`);
   await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS account_slots INTEGER[]');
+  await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS character TEXT, ADD COLUMN IF NOT EXISTS tone TEXT, ADD COLUMN IF NOT EXISTS emotion TEXT');
+  // soul document replaces character (character stays as a column, no longer written)
+  await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS soul TEXT');
+  await query("UPDATE agents SET soul = character WHERE soul IS NULL AND character IS NOT NULL AND btrim(character) <> ''");
   // sharing by admins: visibility + chosen users/groups; a shared agent always runs with the account of whoever uses it
   await query(`ALTER TABLE agents ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private',
     ADD COLUMN IF NOT EXISTS share_users UUID[] NOT NULL DEFAULT '{}', ADD COLUMN IF NOT EXISTS share_groups UUID[] NOT NULL DEFAULT '{}'`);
@@ -114,7 +122,7 @@ export function slugify(name: string): string {
 export async function listAgents(userId: string, opts: { ownOnly?: boolean } = {}): Promise<Agent[]> {
   const r = await query<Agent>(
     `SELECT a.id, a.name, a.slug, a.description, a.prompt, a.model, a.avatar, a.color, a.created_at,
-            a.visibility, a.share_users::text[] AS share_users, a.share_groups::text[] AS share_groups, a.user_id AS owner_id,
+            a.soul, a.character, a.tone, a.emotion, a.visibility, a.share_users::text[] AS share_users, a.share_groups::text[] AS share_groups, a.user_id AS owner_id,
             CASE WHEN a.user_id = $1 THEN a.is_active ELSE (a.is_active AND COALESCE(p.is_active, TRUE)) END AS is_active,
             CASE WHEN a.user_id = $1 THEN a.knowledge END AS knowledge,
             CASE WHEN a.user_id = $1 THEN a.trained_at END AS trained_at,
@@ -165,7 +173,7 @@ export async function uniqueSlug(userId: string, name: string, exceptId?: string
   throw new AppError(409, 'Kies een andere naam');
 }
 
-export interface NewAgent { name: string; description: string; prompt: string; model?: string; avatar?: string | null; color?: string; is_active?: boolean; account_slots?: number[] | null }
+export interface NewAgent { name: string; description: string; prompt: string; model?: string; avatar?: string | null; color?: string; is_active?: boolean; account_slots?: number[] | null; soul?: string | null; character?: string | null; tone?: string | null; emotion?: string | null }
 
 /** Create an agent for this user (max 30). Used by the agents page and the task wizard. Returns the new id. */
 export async function createAgent(userId: string, a: NewAgent): Promise<string> {
@@ -173,9 +181,10 @@ export async function createAgent(userId: string, a: NewAgent): Promise<string> 
   if (Number(count.rows[0].n) >= 30) throw new AppError(400, 'Maximaal 30 agents');
   const slug = await uniqueSlug(userId, a.name);
   const r = await query<{ id: string }>(
-    `INSERT INTO agents (user_id, name, slug, description, prompt, model, avatar, color, is_active, account_slots)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
-    [userId, a.name, slug, a.description, a.prompt, a.model ?? 'inherit', a.avatar ?? null, a.color ?? '#6366f1', a.is_active ?? true, a.account_slots?.length ? a.account_slots : null]);
+    `INSERT INTO agents (user_id, name, slug, description, prompt, model, avatar, color, is_active, account_slots, soul, tone, emotion)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
+    [userId, a.name, slug, a.description, a.prompt, a.model ?? 'inherit', a.avatar ?? null, a.color ?? '#6366f1', a.is_active ?? true, a.account_slots?.length ? a.account_slots : null,
+     (a.soul ?? a.character)?.trim() || null, a.tone?.trim() || null, a.emotion?.trim() || null]);
   return r.rows[0].id;
 }
 
@@ -199,7 +208,7 @@ export async function writeAgentsFile(userId: string, home: string, uid: number,
   for (const a of agents) {
     def[a.slug] = {
       description: `${a.name}: ${a.description}`,
-      prompt: `Je bent ${a.name}.\n\n${a.prompt}\n${knowledgeBlock(a)}${CHAT_RULES}\n${colleaguesBlock(a, agents)}`,
+      prompt: `Je bent ${a.name}.\n\n${a.prompt}\n${characterBlock(a)}${knowledgeBlock(a)}${CHAT_RULES}\n${colleaguesBlock(a, agents)}`,
       ...(a.model && a.model !== 'inherit' ? { model: a.model } : {}),
     };
   }
@@ -279,8 +288,9 @@ const ANALYZE_SCHEMA = {
 const DRAFT_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['draft', 'questions'],
   properties: {
-    draft: { type: 'object', additionalProperties: false, required: ['name', 'color', 'description', 'prompt', 'model', 'model_reason', 'summary'],
+    draft: { type: 'object', additionalProperties: false, required: ['name', 'color', 'description', 'prompt', 'model', 'model_reason', 'summary', 'character', 'tone', 'emotion'],
       properties: {
+        character: { type: 'string' }, tone: { type: 'string' }, emotion: { type: 'string' },
         name: { type: 'string' }, color: { type: 'string', enum: AGENT_COLORS }, description: { type: 'string' }, prompt: { type: 'string' },
         model: { type: 'string', enum: ['haiku', 'sonnet', 'opus'] }, model_reason: { type: 'string' }, summary: { type: 'string' },
       } },
@@ -296,6 +306,7 @@ Vragen stellen:
 - Alleen over wat echt onduidelijk is en de werking van de agent verandert: grenzen (wat mag hij zelf, wat eerst vragen), gedrag bij twijfel of fouten, gewenste vorm van het antwoord, toon, scope, belangrijke situaties uit het idee.
 - Elke vraag concreet, met 2 tot 5 keuzes die direct aanklikbaar zijn. label kort (max 6 woorden), detail een korte uitleg van wat die keuze betekent. multi=true alleen als meerdere keuzes samen logisch zijn.
 - why: één korte zin waarom dit uitmaakt.
+- Stel in de eerste ronde altijd één vraag over het karakter: toon en emotionele stijl (bijv. formeel, zakelijk, informeel, speels; nuchter, rustig, warm, vrolijk, enthousiast). Heeft het idee of de bestaande agent dat al duidelijk, sla die vraag dan over.
 - Geen vragen over naam, kleur of model: die stel jij zelf voor.
 
 Het voorstel (draft):
@@ -303,6 +314,7 @@ Het voorstel (draft):
 - description: 1 tot 2 zinnen "wanneer inzetten", met de concrete onderwerpen en signaalwoorden, zodat de hoofd-Claude hem betrouwbaar kiest en niet te vaak.
 - prompt: volledige systeemprompt in de jij-vorm aan de agent. Opbouw met korte kopjes in platte tekst: Rol, Taak, Werkwijze (stappen), Regels en grenzen (inclusief de keuzes van de gebruiker uit de antwoorden), Bij twijfel of fouten, Antwoordvorm. Concreet en toetsbaar, geen algemeenheden. Begin niet met "Je bent <naam>", dat zet de app er zelf voor.
 - model: haiku voor eenvoudige, snelle, routinematige taken; sonnet voor de meeste taken met analyse, schrijven, code of meerdere stappen; opus alleen voor zware redeneer- of architectuurtaken waar kwaliteit duidelijk zwaarder weegt dan snelheid en kosten. model_reason: één zin waarom.
+- tone: een van formeel, zakelijk, informeel, speels, of lege tekst als er niets is gekozen. emotion: een van nuchter, rustig, warm, vrolijk, enthousiast, of lege tekst. character: 1 tot 2 zinnen persoonlijkheid in de jij-vorm op basis van de antwoorden, of lege tekst. Zet het karakter niet ook in de prompt.
 - summary: één zin wat de agent gaat doen.
 - color: kies een kleur die bij het onderwerp past.`;
 

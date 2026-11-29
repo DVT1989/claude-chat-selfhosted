@@ -1,5 +1,6 @@
 'use client';
 
+import { useTranslations } from '@/lib/i18n';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import clsx from 'clsx';
@@ -62,6 +63,7 @@ function GroupForm({ initial, people, onSave, onCancel, onDelete }: {
 
 /** Beheer: simple user groups (admins only). Groups are used to share agents. */
 export default function GroupsPage() {
+  const tnav = useTranslations('nav');
   const router = useRouter();
   const user = useAuthStore((s) => s.user);
   const [groups, setGroups] = useState<UserGroup[] | null>(null);
@@ -83,7 +85,7 @@ export default function GroupsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex-1">
-          <h1 className="text-xl font-semibold text-(--text)">Groepen</h1>
+          <h1 className="text-xl font-semibold text-(--text)">{tnav('groups')}</h1>
           <p className="text-sm text-(--muted)">Zet gebruikers in een groep om er sneller iets mee te delen, bijvoorbeeld een agent.</p>
         </div>
         {editing !== 'new' && (

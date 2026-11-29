@@ -2,7 +2,7 @@
 
 import { useAuthStore } from '@/lib/store';
 import { useTranslations } from '@/lib/i18n';
-import { NavIcons, settingsGroups, adminToolsItem, ADMIN_GROUP, type NavItem } from '@/components/navItems';
+import { NavIcons, settingsGroups, type NavItem } from '@/components/navItems';
 
 /**
  * The main navigation, shared by the desktop rail and the phone tab bar so both always show the
@@ -22,9 +22,7 @@ export function useNav(): { top: NavItem[]; groups: NavItem[][]; phoneItems: Nav
   const top: NavItem[] = [
     { href: '/chat', label: n('chats'), short: n('chats'), icon: NavIcons.chats, tint: '' },
   ];
-  // Phones: same buttons, but the admin sections sit behind one "Admin tools" tab
-  const admin = all.find((g) => g.title === ADMIN_GROUP)?.items ?? [];
-  const rest = all.filter((g) => g.title !== ADMIN_GROUP).flatMap((g) => g.items).filter((i) => i.href !== '/settings/profiel');
-  const phoneItems = [...top, ...rest, ...(admin.length ? [adminToolsItem(admin, n)] : [])];
+  // Phones: the same buttons as the rail (Beheer is one tile there too), Profiel sits behind the avatar
+  const phoneItems = [...top, ...groups.flat()];
   return { top, groups, phoneItems };
 }

@@ -136,23 +136,6 @@ function parseStructured(content: string): StoredEvent[] | null {
   return null;
 }
 
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      onClick={() => {
-        navigator.clipboard.writeText(text).then(() => {
-          setCopied(true);
-          setTimeout(() => setCopied(false), 2000);
-        });
-      }}
-      className="text-(--muted) hover:text-(--text) transition-colors text-xs px-2 py-1 rounded"
-    >
-      {copied ? 'Gekopieerd' : 'Kopieer'}
-    </button>
-  );
-}
-
 /** Action row under an answer, like the Claude app: shown on hover (always on touch screens). */
 function MessageActions({ text, onReply }: { text: string; onReply?: () => void }) {
   const [copied, setCopied] = useState(false);
@@ -194,6 +177,23 @@ const mdComponents = {
     }
     return plainPre(children, props);
   },
+  // files shared via /render/claude/file: a download button instead of a plain link
+  a: ({ href, children, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => {
+    if (href && /^\/api\/conversations\/[\w-]+\/attachments\/[\w-]+\/content$/.test(href)) {
+      return (
+        <a
+          href={href}
+          download
+          className="my-1 inline-flex items-center gap-2 rounded-xl border border-(--border) bg-white/[.04] px-3 h-9 text-sm no-underline hover:bg-white/10 transition-[background-color,transform] duration-150 active:scale-[.98]"
+        >
+          <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14" /></svg>
+          <span className="truncate">{children}</span>
+          <span className="text-[11px] text-[#a7a1b8] shrink-0">Downloaden</span>
+        </a>
+      );
+    }
+    return <a href={href} {...props} target="_blank" rel="noreferrer">{children}</a>;
+  },
   // screenshots from /render/claude (and other images): open in the lightbox on click
   img: ({ src, alt }: React.ImgHTMLAttributes<HTMLImageElement>) => {
     if (!src || typeof src !== 'string') return null;
@@ -201,18 +201,63 @@ const mdComponents = {
   },
 };
 
+/** Plain text of a (highlighted) code element: rehype-highlight splits it into spans. */
+function textOf(n: React.ReactNode): string {
+  if (n == null || typeof n === 'boolean') return '';
+  if (typeof n === 'string' || typeof n === 'number') return String(n);
+  if (Array.isArray(n)) return n.map(textOf).join('');
+  return textOf((n as React.ReactElement<{ children?: React.ReactNode }>).props?.children);
+}
+
+const LANG_LABEL: Record<string, string> = {
+  powershell: 'PowerShell', ps1: 'PowerShell', ps: 'PowerShell', pwsh: 'PowerShell', bash: 'Bash', sh: 'Shell', shell: 'Shell',
+  zsh: 'Shell', console: 'Terminal', cmd: 'CMD', bat: 'CMD', batch: 'CMD', js: 'JavaScript', javascript: 'JavaScript',
+  ts: 'TypeScript', typescript: 'TypeScript', tsx: 'TSX', jsx: 'JSX', json: 'JSON', yaml: 'YAML', yml: 'YAML', sql: 'SQL',
+  python: 'Python', py: 'Python', go: 'Go', html: 'HTML', css: 'CSS', xml: 'XML', ini: 'INI', nginx: 'Nginx', dockerfile: 'Dockerfile',
+  csharp: 'C#', cs: 'C#', php: 'PHP', diff: 'Diff', text: 'Tekst', txt: 'Tekst', plaintext: 'Tekst',
+};
+
+/** A code block as its own window: language on top, copy button always visible (also on touch). */
 function plainPre(children: React.ReactNode, props: React.HTMLAttributes<HTMLPreElement>) {
+  const code = children as React.ReactElement<{ className?: string }> | undefined;
+  const lang = /\blanguage-([\w+#-]+)/.exec(code?.props?.className ?? '')?.[1]?.toLowerCase() ?? '';
+  const label = LANG_LABEL[lang] ?? (lang ? lang.charAt(0).toUpperCase() + lang.slice(1) : 'Code');
+  const text = textOf(children).replace(/\n$/, '');
   return (
-    <div className="relative group">
-      <pre {...props} className="!mt-2 !mb-2">
+    <div className="my-2 rounded-xl border border-(--border) overflow-hidden bg-[#0d1117]">
+      <div className="flex items-center justify-between gap-2 pl-3 pr-1 h-8 border-b border-white/10 bg-white/[.04]">
+        <span className="text-[11px] font-medium tracking-wide text-[#a7a1b8] select-none">{label}</span>
+        <CodeCopyButton text={text} />
+      </div>
+      <pre {...props} className="!m-0 !rounded-none !border-0 !bg-transparent overflow-x-auto">
         {children}
       </pre>
-      <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity">
-        <CopyButton
-          text={((children as React.ReactElement<{ children?: string }>)?.props?.children as string) ?? ''}
-        />
-      </div>
     </div>
+  );
+}
+
+function CodeCopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      title="Kopieer code"
+      aria-label="Kopieer code"
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1500);
+        }, () => undefined);
+      }}
+      className="hit-44 flex items-center gap-1.5 h-6 px-2 rounded-md text-[11px] text-[#a7a1b8] hover:text-white hover:bg-white/10 transition-[color,background-color,transform] duration-150 active:scale-95"
+    >
+      {copied ? (
+        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
+      ) : (
+        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" strokeWidth={2} /><path strokeLinecap="round" strokeWidth={2} d="M5 15V6a2 2 0 012-2h9" /></svg>
+      )}
+      <span>{copied ? 'Gekopieerd' : 'Kopieer'}</span>
+    </button>
   );
 }
 

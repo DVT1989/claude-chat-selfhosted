@@ -179,7 +179,7 @@ async function processScheduled(): Promise<void> {
         await scheduleResume(item, new Date(Date.now() + 60_000));
         continue;
       }
-      if ((conv.metadata as { push_on?: boolean }).push_on) await notifyUserIfAway(item.userId, 'Claude is weer bezig', `Vervolg op: ${conv.title ?? 'gesprek'}`, `/chat/${item.conversationId}`).catch(() => {});
+      if ((conv.metadata as { push_on?: boolean }).push_on) await notifyUserIfAway(item.userId, 'Claude is weer bezig', `Vervolg op: ${conv.title ?? 'gesprek'}`, `/chat/${item.conversationId}`, item.conversationId).catch(() => {});
       console.log(`[scheduler] resume started for conversation ${item.conversationId}`);
     } catch (err) {
       console.error(`[scheduler] Error processing ${item.conversationId}:`, err);
@@ -200,6 +200,6 @@ export function startScheduler(): void {
 
 
 // Push notification helper — only sends when user is not actively connected via SSE
-export async function notifyUserIfAway(userId: string, title: string, body: string, url?: string): Promise<void> {
-  await sendPushToUser(userId, { title, body, url, tag: 'scheduler' }, { onlyAway: true }).catch(() => {});
+export async function notifyUserIfAway(userId: string, title: string, body: string, url?: string, conversationId?: string): Promise<void> {
+  await sendPushToUser(userId, { title, body, url, conversationId, tag: 'scheduler' }, { onlyAway: true }).catch(() => {});
 }

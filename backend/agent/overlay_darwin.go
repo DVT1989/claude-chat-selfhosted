@@ -200,6 +200,11 @@ func (b *banner) setHangup(f func()) {
 
 func (b *banner) close() { b.o.stop() }
 
+// viewers: the Mac island shows the operator of this session only (one person)
+func (b *banner) viewers([]viewer) []string { return nil }
+
+func (b *banner) viewerAvatar(string, []byte) {}
+
 const overlayJS = `ObjC.import('Cocoa');
 ObjC.bindFunction('getppid', ['int', []]);
 

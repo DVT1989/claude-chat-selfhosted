@@ -20,6 +20,8 @@ const taskSchema = z.object({
   enabled: z.boolean().optional(),
   autonomous: z.boolean().optional(),
   source_pattern: z.string().max(80).nullable().optional(),
+  memory_mode: z.enum(['stack', 'fresh']).optional(),
+  wish: z.string().trim().max(4000).nullable().optional(),
 });
 const patchSchema = taskSchema.partial();
 const newAgentSchema = z.object({
@@ -163,6 +165,29 @@ tasksRouter.post('/:id/execute', async (req, res, next) => {
     await auditLog(userId, 'task.execute', 'task', String(req.params.id), req.ip ?? '', { status: r.status });
     res.json({ result: r });
   } catch (err) { next(err); }
+});
+
+// "Vorige versie terugzetten" (also the undo after saving a refined prompt)
+tasksRouter.post('/:id/restore-prompt', async (req, res, next) => {
+  try {
+    const userId = req.user!.userId;
+    const t = await tasks.restorePrompt(userId, String(req.params.id));
+    await auditLog(userId, 'task.restore_prompt', 'task', t.id, req.ip ?? '', {});
+    res.json({ task: view(t), ...await listAll(userId) });
+  } catch (err) { next(err); }
+});
+
+// "Maak strak": own words → a tight prompt (proposal only; saving is a normal PATCH with prompt)
+const refineBusy = new Set<string>();
+tasksRouter.post('/:id/refine', async (req, res, next) => {
+  const userId = req.user!.userId;
+  let mine = false;
+  try {
+    const b = z.object({ want: z.string().trim().min(8).max(4000) }).parse(req.body);
+    if (refineBusy.has(userId)) throw new AppError(429, 'Claude is al bezig met een voorstel');
+    refineBusy.add(userId); mine = true;
+    res.json(await tasks.refinePrompt(userId, String(req.params.id), b.want));
+  } catch (err) { next(err); } finally { if (mine) refineBusy.delete(userId); }
 });
 
 // Wizard: plain language → proposal. Nothing is saved here.

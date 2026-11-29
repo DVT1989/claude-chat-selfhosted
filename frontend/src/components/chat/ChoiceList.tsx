@@ -206,7 +206,7 @@ export default function ChoiceList({ src }: { src: string }) {
       onKeyDown={(e) => { if (showFoot && (e.metaKey || e.ctrlKey) && e.key === 'Enter' && sel.length) { e.preventDefault(); send(sel); } }}>
       <div className="kz-head">
         <span className="kz-title">{spec.title || 'Maak een keuze'}</span>
-        {(noteText || sentLabel) && <span className="kz-note">{single ? `Gekozen: ${sentLabel}` : noteText}</span>}
+        {(noteText || sentLabel) && <span className="kz-note">{single && sentLabel ? `Gekozen: ${sentLabel}` : noteText}</span>}
         {!multiGroups && !single && !isLocked && !inert && spec.items.length > 1 && (
           <button type="button" className="kz-link" onClick={() => setGroup('', sel.length < total)}>{sel.length < total ? 'Alles' : 'Niets'}</button>
         )}

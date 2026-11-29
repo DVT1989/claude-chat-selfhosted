@@ -2,12 +2,14 @@
 
 import LanguagePicker from '@/components/LanguagePicker';
 import { useState, FormEvent, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useAuthStore } from '@/lib/store';
 import { auth as authApi, models as modelsApi, totp as totpApi, push as pushApi } from '@/lib/api';
 import { useTranslations } from '@/lib/i18n';
 import type { User, ModelOption } from '@/types';
 import UserAvatar from '@/components/UserAvatar';
 import AppUpdate from '@/components/settings/AppUpdate';
+import { Toggle, SettingRow } from '@/components/settings/SettingRow';
 import { syncDevicePush, subscribeDevice, setPushOptOut } from '@/lib/pushClient';
 
 const DEFAULT_ACCENT = '#CC785C';
@@ -61,6 +63,7 @@ export default function ProfileSettings() {
   const [spellOn, setSpellOn] = useState(user?.preferences?.spellcheck !== false);
   const [spellLang, setSpellLang] = useState<'nl' | 'en' | 'auto'>(user?.preferences?.spell_lang ?? 'nl');
   const [bgMotion, setBgMotion] = useState<boolean>(user?.preferences?.bg_motion ?? true);
+  const [tokenMeter, setTokenMeter] = useState<boolean>(user?.preferences?.token_meter ?? true);
   const [promptSuggest, setPromptSuggest] = useState<boolean>(user?.preferences?.prompt_suggestions ?? false);
   const [remoteNotice, setRemoteNotice] = useState<boolean>(user?.preferences?.remote_notice ?? true);
   const [renderHosts, setRenderHosts] = useState<string>(user?.preferences?.render_hosts ?? '');
@@ -77,7 +80,7 @@ export default function ProfileSettings() {
   const [totpBusy, setTotpBusy] = useState(false);
 
   // Push notifications
-  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushEnabled, setPushEnabled] = useState<boolean | null>(null); // null = still checking
   const [pushSupported, setPushSupported] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushMsg, setPushMsg] = useState('');
@@ -87,6 +90,7 @@ export default function ProfileSettings() {
     setPushSupported(supported);
     // The device's own subscription counts, not the server row (that can outlive a cleared cache)
     if (supported) syncDevicePush().then(setPushEnabled).catch(() => setPushEnabled(false));
+    else setPushEnabled(false);
   }, []);
 
 
@@ -292,7 +296,7 @@ export default function ProfileSettings() {
         accent_color: accentColor !== (user?.accent_color ?? DEFAULT_ACCENT) ? accentColor : undefined,
         avatar: avatarPreview !== user?.avatar ? (avatarPreview ?? null) : undefined,
         default_model: newDefaultModel !== currentDefaultModel ? newDefaultModel : undefined,
-        preferences: { spellcheck: spellOn, spell_lang: spellLang, bg_motion: bgMotion, remote_notice: remoteNotice, prompt_suggestions: promptSuggest, render_hosts: renderHosts },
+        preferences: { spellcheck: spellOn, spell_lang: spellLang, bg_motion: bgMotion, remote_notice: remoteNotice, prompt_suggestions: promptSuggest, token_meter: tokenMeter, render_hosts: renderHosts },
       });
       const updated = (res as { ok: boolean; user?: User }).user;
       if (updated && user) setUser(updated);
@@ -306,380 +310,280 @@ export default function ProfileSettings() {
     }
   }
 
+  const dirty = !!user && (
+    name !== (user.name ?? '') ||
+    avatarPreview !== (user.avatar ?? null) ||
+    accentColor.toUpperCase() !== (user.accent_color ?? DEFAULT_ACCENT).toUpperCase() ||
+    selectedModel !== (user.default_model ?? '') ||
+    spellOn !== (user.preferences?.spellcheck !== false) ||
+    spellLang !== (user.preferences?.spell_lang ?? 'nl') ||
+    bgMotion !== (user.preferences?.bg_motion ?? true) ||
+    tokenMeter !== (user.preferences?.token_meter ?? true) ||
+    promptSuggest !== (user.preferences?.prompt_suggestions ?? false) ||
+    remoteNotice !== (user.preferences?.remote_notice ?? true) ||
+    renderHosts !== (user.preferences?.render_hosts ?? '') ||
+    newPw !== '' || currentPw !== ''
+  );
+
+  function resetAll() {
+    if (!user) return;
+    setName(user.name ?? ''); setAvatarPreview(user.avatar ?? null);
+    const ac = user.accent_color ?? DEFAULT_ACCENT;
+    setAccentColor(ac); setHexInput(ac);
+    setSelectedModel(user.default_model ?? '');
+    setSpellOn(user.preferences?.spellcheck !== false); setSpellLang(user.preferences?.spell_lang ?? 'nl');
+    setBgMotion(user.preferences?.bg_motion ?? true); setTokenMeter(user.preferences?.token_meter ?? true);
+    setPromptSuggest(user.preferences?.prompt_suggestions ?? false); setRemoteNotice(user.preferences?.remote_notice ?? true);
+    setRenderHosts(user.preferences?.render_hosts ?? '');
+    setCurrentPw(''); setNewPw(''); setError('');
+  }
+
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  const [savedFlash, setSavedFlash] = useState(false);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The store may hydrate after the first render: take the loaded user as baseline once
+  const seeded = useRef(false);
+  useEffect(() => {
+    if (user && !seeded.current) { seeded.current = true; resetAll(); }
+  }, [user]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { if (flashTimer.current) clearTimeout(flashTimer.current); }, []);
+  const prevMsg = useRef('');
+  useEffect(() => {
+    if (msg && msg !== prevMsg.current) {
+      setSavedFlash(true);
+      if (flashTimer.current) clearTimeout(flashTimer.current);
+      flashTimer.current = setTimeout(() => { setSavedFlash(false); setMsg(''); }, 1600);
+    }
+    prevMsg.current = msg;
+  }, [msg]);
+
+  const firstName = (user?.name ?? '').split(' ')[0] || 'Jij';
+  const themeIdx = THEME_MODES.findIndex((m) => m.id === themeMode);
+  const showBar = dirty || savedFlash;
+
   return (
-    <div>
-      <h1 className="text-xl font-semibold text-(--text) mb-6">{t('title')}</h1>
+    <div className="pf pb-16">
+      <h1 className="text-xl font-semibold text-(--text) mb-1">{t('title')}</h1>
+      <p className="text-[13px] text-(--muted) mb-5">Persoonlijke gegevens, weergave en gedrag van de chat.</p>
 
-      <form onSubmit={handleSubmit} className="space-y-6 w-full">
-        {msg && <div className="bg-green-500/10 border border-green-500/30 rounded-lg px-4 py-3 text-green-400 text-sm">{msg}</div>}
-        {error && <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-3 text-red-400 text-sm">{error}</div>}
+      <form id="pf-form" onSubmit={handleSubmit} className="w-full">
+        {error && <div className="pf-note bad" role="alert">{error}</div>}
 
-        {/* Two columns on wide screens: personal + look on the left, security + app on the right */}
-        <div className="grid gap-x-12 gap-y-6 lg:grid-cols-2 items-start">
-        <div className="space-y-6 min-w-0">
-        <h2 className="text-xs font-medium uppercase tracking-wide text-(--muted)">Persoonlijk en weergave</h2>
+        <div className="pf-cols">
+        <div className="min-w-0">
 
-        {/* Avatar */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-3">{t('avatar')}</label>
-          <div className="flex items-center gap-4">
-            <UserAvatar size="lg" user={{ avatar: avatarPreview, name: user?.name ?? null, email: user?.email ?? '' }} />
-            <div className="flex gap-3">
-              <button type="button" onClick={() => fileInputRef.current?.click()}
-                className="text-sm text-(--accent) hover:underline">
-                {t('avatarChoose')}
-              </button>
-              {avatarPreview && (
-                <button type="button" onClick={() => setAvatarPreview(null)}
-                  className="text-sm text-red-400 hover:underline">
-                  {t('avatarRemove')}
-                </button>
-              )}
+        <section className="pf-sec"><h2>Profiel</h2><div className="pf-card">
+          <div className="pf-hero">
+            <div className="[&>*]:!w-[72px] [&>*]:!h-[72px] shrink-0">
+              <UserAvatar size="lg" user={{ avatar: avatarPreview, name: user?.name ?? null, email: user?.email ?? '' }} />
             </div>
-            <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleAvatarChange} />
+            <div className="min-w-0">
+              <div className="n">{user?.name || user?.email}</div>
+              <div className="e">{user?.email}</div>
+              <div className="acts">
+                <button type="button" className="pf-btn link" onClick={() => fileInputRef.current?.click()}>{t('avatarChoose')}</button>
+                {avatarPreview && <button type="button" className="pf-btn link bad" onClick={() => setAvatarPreview(null)}>{t('avatarRemove')}</button>}
+              </div>
+              <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleAvatarChange} />
+            </div>
           </div>
+          <div className="pf-row pf-stack"><div>
+            <label className="pf-lbl" htmlFor="pf-name">{t('name')}</label>
+            <input id="pf-name" type="text" value={name} onChange={(e) => setName(e.target.value)} className="pf-field" placeholder={t('namePlaceholder')} />
+          </div></div>
+          <div className="pf-row pf-stack"><LanguagePicker /></div>
+        </div></section>
+
+        <section className="pf-sec"><h2>Weergave</h2><div className="pf-card">
+          <div className="pf-row pf-stack"><div className="pf-t"><b>Thema</b></div>
+            <div className="pf-seg" role="group" aria-label="Thema">
+              <span className="pill" style={{ transform: `translateX(${Math.max(themeIdx, 0) * 100}%)` }} />
+              {THEME_MODES.map((m) => (
+                <button key={m.id} type="button" aria-pressed={themeMode === m.id} onClick={() => chooseThemeMode(m.id)}>
+                  {m.id === 'light' && <svg fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.4 6.4-.7-.7M6.3 6.3l-.7-.7m12.8 0-.7.7M6.3 17.7l-.7.7" /></svg>}
+                  {m.id === 'dark' && <svg fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><path d="M20.4 15.4A9 9 0 0 1 8.6 3.6 9 9 0 1 0 20.4 15.4z" /></svg>}
+                  {m.id === 'system' && <svg fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></svg>}
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="pf-row pf-stack">
+            <div className="pf-t"><b>Accentkleur</b><small>Kies een eigen kleur of ga terug naar de standaard.</small></div>
+            <div className="pf-acc">
+              <button type="button" className="pf-opt" style={{ flex: 1, minWidth: 0 }}
+                aria-pressed={accentColor.toUpperCase() === DEFAULT_ACCENT}
+                onClick={() => { setAccentColor(DEFAULT_ACCENT); setHexInput(DEFAULT_ACCENT); }}>
+                <span className="pf-dot" style={{ backgroundColor: DEFAULT_ACCENT }} />Standaard
+              </button>
+              <span className="pf-wheel" title="Kleurwiel">
+                <input type="color" aria-label="Kleurwiel" value={accentColor}
+                  onChange={(e) => { setAccentColor(e.target.value.toUpperCase()); setHexInput(e.target.value.toUpperCase()); }} />
+              </span>
+              <input type="text" aria-label="Hex-kleur" value={hexInput} onChange={(e) => handleHexChange(e.target.value)} maxLength={7} placeholder="#CC785C" className="pf-field" />
+            </div>
+            <div className="pf-prev">
+              <span className="sw" style={{ backgroundColor: accentColor }} />
+              <p>Voorbeeld<b style={{ color: accentColor }}>Geaccentueerde tekst en knoppen</b></p>
+              <button type="button" disabled className="pf-btn pri" style={{ height: 34, backgroundColor: accentColor }}>Knop</button>
+            </div>
+          </div>
+          <SettingRow label title="Bewegende achtergrond" desc="De gekleurde bollen bewegen rustig.">
+            <Toggle checked={bgMotion} onChange={setBgMotion} label="Bewegende achtergrond" />
+          </SettingRow>
+        </div></section>
+
+        <section className="pf-sec"><h2>Geavanceerd</h2><div className="pf-card">
+          <div className="pf-row pf-stack"><div>
+            <label className="pf-lbl" htmlFor="render-hosts">Hostlijst voor screenshots</label>
+            <textarea id="render-hosts" value={renderHosts} onChange={(e) => setRenderHosts(e.target.value)} rows={4} maxLength={4000} spellCheck={false}
+              placeholder={'# DOEL NAAM [NAAM ...]\nhttp://docker-host:8080 mijnsite.nl www.mijnsite.nl\n192.168.1.20 test.klant.nl'} className="pf-field" />
+            <details className="pf-more"><summary>Uitleg</summary>
+              <p>Zoals een hosts-bestand: Claude opent deze domeinen bij een screenshot op het opgegeven adres, zodat je een site op deze server of in het netwerk test voordat de DNS omgaat. docker-host is de server zelf; voeg :poort toe en eventueel http:// of https://.</p>
+            </details>
+          </div></div>
+          <SettingRow title="App data" desc="Wist de lokale cache en laadt de app opnieuw.">
+            <button type="button" className="pf-btn" onClick={handleClearCache}>Cache wissen</button>
+          </SettingRow>
+        </div></section>
+
         </div>
+        <div className="min-w-0">
 
-        <hr className="border-(--border)" />
-
-        {/* Name */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">{t('name')}</label>
-          <input type="text" value={name} onChange={(e) => setName(e.target.value)}
-            className="w-full bg-(--input) border border-(--border) rounded-lg px-4 py-3 text-(--text) text-sm focus:outline-none focus:border-(--accent)"
-            placeholder={t('namePlaceholder')} />
-        </div>
-
-        <hr className="border-(--border)" />
-
-        {/* Language */}
-        <LanguagePicker />
-
-        {/* Spelling check in the chat composer */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">Spellingcontrole</label>
-          <div className="flex flex-wrap items-center gap-3">
-            <button type="button" role="switch" aria-checked={spellOn} onClick={() => setSpellOn((v) => !v)}
-              className={`relative w-11 h-6 rounded-full transition-colors ${spellOn ? 'bg-(--accent)' : 'bg-(--border)'}`}>
-              <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${spellOn ? 'translate-x-5' : ''}`} />
-            </button>
-            <span className="text-sm text-(--text)">{spellOn ? 'Aan' : 'Uit'}</span>
-            <select value={spellLang} onChange={(e) => setSpellLang(e.target.value as 'nl' | 'en' | 'auto')} disabled={!spellOn} aria-label="Taal van de spellingcontrole"
-              className="w-full max-w-full min-w-0 sm:w-auto sm:flex-1 bg-(--input) border border-(--border) rounded-lg px-4 py-3 text-(--text) text-sm focus:outline-none focus:border-(--accent) disabled:opacity-50">
+        <section className="pf-sec"><h2>Chat</h2><div className="pf-card">
+          <div className="pf-row pf-stack"><div>
+            <label className="pf-lbl" htmlFor="pf-model">Standaard model</label>
+            <select id="pf-model" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} className="pf-field">
+              <option value="">Systeem default ({defaultModelId})</option>
+              {modelOptions.filter(m => m.category === 'alias').map(m => (
+                <option key={m.id} value={m.id}>{m.label} — {m.description}</option>
+              ))}
+              <optgroup label="Specifieke versies">
+                {modelOptions.filter(m => m.category === 'full').map(m => (
+                  <option key={m.id} value={m.id}>{m.label}</option>
+                ))}
+              </optgroup>
+            </select>
+          </div></div>
+          <SettingRow label title="Spellingcontrole" desc="Rode lijntjes onder fouten in het invoerveld van de chat. Op de iPhone volgt de controle ook de taal van je toetsenbord.">
+            <Toggle checked={spellOn} onChange={setSpellOn} label="Spellingcontrole" />
+          </SettingRow>
+          <div className={`pf-subrow ${spellOn ? '' : 'closed'}`} aria-hidden={!spellOn}><div><div className="pf-subin">
+            <label className="pf-lbl" htmlFor="pf-spell" style={{ margin: 0 }}>Taal van de spellingcontrole</label>
+            <select id="pf-spell" value={spellLang} tabIndex={spellOn ? 0 : -1} onChange={(e) => setSpellLang(e.target.value as 'nl' | 'en' | 'auto')} className="pf-field">
               <option value="nl">Nederlands</option>
               <option value="en">Engels</option>
               <option value="auto">Automatisch (taal van browser of toetsenbord)</option>
             </select>
-          </div>
-          <p className="text-xs text-(--muted) mt-1.5">Rode lijntjes onder fouten in het invoerveld van de chat. Op de iPhone volgt de controle ook de taal van je toetsenbord.</p>
-        </div>
+          </div></div></div>
+          <SettingRow label title="Promptsuggesties" desc="Na een antwoord verschijnt een voorstel in het invoerveld. Tab of tik om over te nemen.">
+            <Toggle checked={promptSuggest} onChange={setPromptSuggest} label="Promptsuggesties" />
+          </SettingRow>
+          <SettingRow label title="Tokenteller" desc="Toont boven het invoerveld hoeveel context en tokens dit gesprek gebruikt.">
+            <Toggle checked={tokenMeter} onChange={setTokenMeter} label="Tokenteller" />
+          </SettingRow>
+          <SettingRow label title="Melding bij meekijken" desc={`Op de pc staat "${firstName} kijkt mee".`}>
+            <Toggle checked={remoteNotice} onChange={setRemoteNotice} label="Melding bij meekijken" />
+          </SettingRow>
+        </div></section>
 
-        {/* Theme mode */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-3">Thema</label>
-          <div className="grid grid-cols-3 gap-2">
-            {THEME_MODES.map((m) => (
-              <button key={m.id} type="button" onClick={() => chooseThemeMode(m.id)}
-                className={`flex flex-col items-center gap-2 p-3 rounded-xl border transition-[border-color,background-color,color] ${
-                  themeMode === m.id
-                    ? 'border-(--accent) ring-1 ring-(--accent)'
-                    : 'border-(--border) hover:border-(--muted)'
-                }`}>
-                {m.id === 'light' && (
-                  <svg className="w-5 h-5 text-(--text)" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
-                  </svg>
-                )}
-                {m.id === 'dark' && (
-                  <svg className="w-5 h-5 text-(--text)" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-                  </svg>
-                )}
-                {m.id === 'system' && (
-                  <svg className="w-5 h-5 text-(--text)" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
-                  </svg>
-                )}
-                <span className="text-xs text-(--text)">{m.label}</span>
-              </button>
-            ))}
-          </div>
-        </div>
+        <section className="pf-sec"><h2>Beveiliging</h2>
+          {totpMsg && <div className="pf-note ok">{totpMsg}</div>}
+          {totpErr && <div className="pf-note bad" role="alert">{totpErr}</div>}
+          {pushMsg && <div className={`pf-note ${pushMsg.startsWith('Fout') ? 'bad' : 'ok'}`}>{pushMsg}</div>}
+          <div className="pf-card">
+          {(user as { sso_only?: boolean } | null)?.sso_only ? (
+            <SettingRow title="Inloggen" desc="Je logt in met je Microsoft-account. Wachtwoord en tweestapsverificatie beheer je bij Microsoft." />
+          ) : (<>
+            <SettingRow title="Tweestapsverificatie" desc="Extra code uit een authenticator-app bij het inloggen (TOTP).">
+              {user?.totp_enabled ? <span className="pf-chip">Actief</span>
+                : !totpQr && <button type="button" className="pf-btn pri" onClick={startTotpSetup} disabled={totpBusy}>{totpBusy ? 'Bezig…' : 'Activeren'}</button>}
+            </SettingRow>
+            <div className={`pf-fold bare ${(!user?.totp_enabled && totpQr) || user?.totp_enabled ? 'open' : ''}`}><div><div className="pf-fold-in">
+              {!user?.totp_enabled && totpQr && (<>
+                <p className="text-[13px] text-(--muted)">Scan deze QR met jouw authenticator app:</p>
+                <img src={totpQr} alt="TOTP QR code" className="w-48 h-48 bg-white rounded-xl p-2" />
+                <div>
+                  <p className="text-[13px] text-(--muted) mb-1">Of voer handmatig in:</p>
+                  <code className="block text-xs text-(--text) border border-(--border) rounded-lg px-2 py-1 break-all">{totpSecret}</code>
+                </div>
+                <div>
+                  <label className="pf-lbl" htmlFor="pf-totp">6-cijferige code uit app</label>
+                  <input id="pf-totp" type="text" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} value={totpVerifyCode}
+                    onChange={(e) => setTotpVerifyCode(e.target.value.replace(/\D/g, ''))}
+                    className="pf-field text-center tracking-widest" placeholder="000000" />
+                </div>
+                <div className="flex gap-2">
+                  <button type="button" className="pf-btn pri" onClick={confirmTotp} disabled={totpBusy || totpVerifyCode.length !== 6}>{totpBusy ? 'Bezig…' : 'Bevestigen'}</button>
+                  <button type="button" className="pf-btn" onClick={cancelTotp} disabled={totpBusy}>Annuleren</button>
+                </div>
+              </>)}
+              {user?.totp_enabled && (<>
+                <div>
+                  <label className="pf-lbl" htmlFor="pf-totp-pw">Wachtwoord (om uit te schakelen)</label>
+                  <input id="pf-totp-pw" type="password" value={totpDisablePw} onChange={(e) => setTotpDisablePw(e.target.value)} className="pf-field" />
+                </div>
+                <div><button type="button" className="pf-btn dng" onClick={disableTotp} disabled={totpBusy || !totpDisablePw}>{totpBusy ? 'Bezig…' : 'Uitschakelen'}</button></div>
+              </>)}
+            </div></div></div>
+          </>)}
 
-        {/* Accent color */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-3">Accentkleur</label>
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <button type="button" onClick={() => { setAccentColor(DEFAULT_ACCENT); setHexInput(DEFAULT_ACCENT); }}
-                className={`flex items-center gap-2 px-3 py-2 rounded-lg border transition-[border-color,background-color,color] ${
-                  accentColor.toUpperCase() === DEFAULT_ACCENT
-                    ? 'border-(--accent) ring-1 ring-(--accent)'
-                    : 'border-(--border) hover:border-(--muted)'
-                }`}>
-                <div className="w-4 h-4 rounded-full" style={{ backgroundColor: DEFAULT_ACCENT }} />
-                <span className="text-xs text-(--text)">Standaard (Oranje)</span>
-              </button>
-              <div className="flex items-center gap-2 px-3 py-2 rounded-lg border border-(--border)">
-                <input type="color" value={accentColor}
-                  onChange={(e) => { setAccentColor(e.target.value.toUpperCase()); setHexInput(e.target.value.toUpperCase()); }}
-                  className="w-6 h-6 rounded cursor-pointer bg-transparent border-0 p-0"
-                  style={{ background: 'none' }} />
-                <span className="text-xs text-(--text)">Kleurwiel</span>
-              </div>
-              <input type="text" value={hexInput} onChange={(e) => handleHexChange(e.target.value)}
-                maxLength={7} placeholder="#CC785C"
-                className="bg-(--input) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-xs font-mono w-28 uppercase focus:outline-none focus:border-(--accent)" />
-            </div>
-            <div className="flex items-center gap-3 p-3 rounded-lg bg-(--input) border border-(--border)">
-              <div className="w-8 h-8 rounded-full shrink-0" style={{ backgroundColor: accentColor }} />
-              <div className="flex-1">
-                <p className="text-xs text-(--muted)">Voorbeeld</p>
-                <p className="text-sm" style={{ color: accentColor }}>Geaccentueerde tekst en knoppen</p>
-              </div>
-              <button type="button" disabled
-                className="text-white text-xs px-3 py-1.5 rounded-lg" style={{ backgroundColor: accentColor }}>
-                Knop
-              </button>
-            </div>
-          </div>
-        </div>
+          <SettingRow title="Notificaties" desc={pushSupported ? 'Pushmeldingen op dit apparaat.' : 'Geen Web Push in deze browser. iOS: eerst via Safari toevoegen aan beginscherm.'}>
+            {pushSupported && (pushEnabled === null ? <span className="pf-chip">Controleren…</span> : pushEnabled ? <span className="pf-chip">Actief</span>
+              : <button type="button" className="pf-btn pri" onClick={handleEnablePush} disabled={pushBusy}>{pushBusy ? 'Bezig…' : 'Activeren'}</button>)}
+          </SettingRow>
+          <div className={`pf-fold bare ${pushSupported && pushEnabled === true ? 'open' : ''}`}><div><div className="pf-fold-in" style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+            <button type="button" className="pf-btn" onClick={handleTestPush} disabled={pushBusy}>Test bericht</button>
+            <button type="button" className="pf-btn dng" onClick={handleDisablePush} disabled={pushBusy}>{pushBusy ? 'Bezig…' : 'Uitschakelen'}</button>
+          </div></div></div>
 
-        {/* Moving background */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">Bewegende achtergrond</label>
-          <div className="flex items-center gap-3">
-            <button type="button" role="switch" aria-checked={bgMotion} onClick={() => setBgMotion((v) => !v)}
-              className={`relative w-11 h-6 rounded-full transition-colors ${bgMotion ? 'bg-(--accent)' : 'bg-(--border)'}`}>
-              <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${bgMotion ? 'translate-x-5' : ''}`} />
-            </button>
-            <span className="text-sm text-(--text)">{bgMotion ? 'Aan: de gekleurde bollen bewegen rustig' : 'Uit: stilstaande achtergrond'}</span>
-          </div>
-        </div>
-
-        {/* Prompt suggestions as ghost text in the composer */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">Promptsuggesties</label>
-          <div className="flex items-center gap-3">
-            <button type="button" role="switch" aria-checked={promptSuggest} onClick={() => setPromptSuggest((v) => !v)}
-              className={`relative w-11 h-6 rounded-full transition-colors ${promptSuggest ? 'bg-(--accent)' : 'bg-(--border)'}`}>
-              <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${promptSuggest ? 'translate-x-5' : ''}`} />
-            </button>
-            <span className="text-sm text-(--text)">{promptSuggest ? 'Aan: na een antwoord verschijnt een voorstel in het invoerveld (Tab of tik om over te nemen)' : 'Uit: geen voorstellen'}</span>
-          </div>
-        </div>
-
-        {/* Hosts list for screenshots of sites on this Docker host */}
-        <div>
-          <label htmlFor="render-hosts" className="block text-sm text-(--muted) mb-1.5">Hostlijst voor screenshots</label>
-          <textarea id="render-hosts" value={renderHosts} onChange={(e) => setRenderHosts(e.target.value)} rows={4} maxLength={4000} spellCheck={false}
-            placeholder={'# DOEL NAAM [NAAM ...]\nhttp://docker-host:8080 mijnsite.nl www.mijnsite.nl\n192.168.1.20 test.klant.nl'}
-            className="w-full bg-(--input) border border-(--border) rounded-lg px-4 py-3 text-(--text) text-sm font-mono focus:outline-none focus:border-(--accent) transition-colors" />
-          <p className="mt-1.5 text-xs text-(--muted)">Zoals een hosts-bestand: Claude opent deze domeinen bij een screenshot op het opgegeven adres, zodat je een site op deze server of in het netwerk test voordat de DNS omgaat. docker-host is de server zelf; voeg :poort toe en eventueel http:// of https://.</p>
-        </div>
-
-        {/* Remote desktop: notice on the PC */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">Melding bij meekijken</label>
-          <div className="flex items-center gap-3">
-            <button type="button" role="switch" aria-checked={remoteNotice} onClick={() => setRemoteNotice((v) => !v)}
-              className={`relative w-11 h-6 rounded-full transition-colors ${remoteNotice ? 'bg-(--accent)' : 'bg-(--border)'}`}>
-              <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${remoteNotice ? 'translate-x-5' : ''}`} />
-            </button>
-            <span className="text-sm text-(--text)">{remoteNotice ? `Aan: op de pc staat "${(user?.name ?? '').split(' ')[0] || 'Jij'} kijkt mee"` : 'Uit: geen melding op de pc'}</span>
-          </div>
-        </div>
-
-        <hr className="border-(--border)" />
-
-        {/* Default model */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">Standaard model</label>
-          <select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)}
-            className="w-full bg-(--input) border border-(--border) rounded-lg px-4 py-3 text-(--text) text-sm focus:outline-none focus:border-(--accent)">
-            <option value="">Systeem default ({defaultModelId})</option>
-            {modelOptions.filter(m => m.category === 'alias').map(m => (
-              <option key={m.id} value={m.id}>{m.label} — {m.description}</option>
-            ))}
-            <optgroup label="Specifieke versies">
-              {modelOptions.filter(m => m.category === 'full').map(m => (
-                <option key={m.id} value={m.id}>{m.label}</option>
-              ))}
-            </optgroup>
-          </select>
-        </div>
-
-        </div>
-        <div className="space-y-6 min-w-0">
-        <h2 className="text-xs font-medium uppercase tracking-wide text-(--muted)">Beveiliging en app</h2>
-
-        {/* 2FA */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-3">Tweestapsverificatie (TOTP)</label>
-
-          {totpMsg && <div className="bg-green-500/10 border border-green-500/30 rounded-lg px-3 py-2 text-green-400 text-xs mb-2">{totpMsg}</div>}
-          {totpErr && <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-red-400 text-xs mb-2">{totpErr}</div>}
-
-          {!user?.totp_enabled && !totpQr && (
-            <button type="button" onClick={startTotpSetup} disabled={totpBusy}
-              className="bg-(--accent-strong) hover:opacity-90 disabled:opacity-50 text-white text-sm px-4 py-2 rounded-control transition-opacity">
-              {totpBusy ? 'Bezig…' : 'Activeren'}
-            </button>
-          )}
-
-          {!user?.totp_enabled && totpQr && (
-            <div className="bg-(--input) border border-(--border) rounded-card p-4 space-y-3">
-              <p className="text-xs text-(--muted)">Scan deze QR met jouw authenticator app:</p>
-              <img src={totpQr} alt="TOTP QR code" className="w-48 h-48 bg-white rounded-lg p-2" />
-              <div>
-                <p className="text-xs text-(--muted) mb-1">Of voer handmatig in:</p>
-                <code className="block text-xs text-(--text) bg-(--bg) border border-(--border) rounded px-2 py-1 break-all">{totpSecret}</code>
-              </div>
-              <div>
-                <label className="block text-xs text-(--muted) mb-1.5">6-cijferige code uit app</label>
-                <input type="text" inputMode="numeric" pattern="[0-9]{6}" maxLength={6}
-                  value={totpVerifyCode}
-                  onChange={(e) => setTotpVerifyCode(e.target.value.replace(/\D/g, ''))}
-                  className="w-full bg-(--input) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-sm tracking-widest text-center focus:outline-none focus:border-(--accent)"
-                  placeholder="000000" />
-              </div>
-              <div className="flex gap-2">
-                <button type="button" onClick={confirmTotp} disabled={totpBusy || totpVerifyCode.length !== 6}
-                  className="bg-(--accent-strong) hover:opacity-90 disabled:opacity-50 text-white text-sm px-4 py-2 rounded-control">
-                  {totpBusy ? 'Bezig…' : 'Bevestigen'}
-                </button>
-                <button type="button" onClick={cancelTotp} disabled={totpBusy}
-                  className="bg-(--border) hover:bg-(--input) text-(--text) text-sm px-4 py-2 rounded-lg">
-                  Annuleren
-                </button>
-              </div>
+          {!(user as { sso_only?: boolean } | null)?.sso_only && (
+            <div className="pf-row pf-stack"><div className="pf-t"><b>Wachtwoord wijzigen</b></div>
+              <input type="password" aria-label={t('currentPassword')} value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} className="pf-field" placeholder={t('currentPassword')} autoComplete="current-password" />
+              <input type="password" aria-label={t('newPassword')} value={newPw} onChange={(e) => setNewPw(e.target.value)} minLength={8} className="pf-field" placeholder={`${t('newPassword')} (min. 8 tekens)`} autoComplete="new-password" />
             </div>
           )}
+        </div></section>
 
-          {user?.totp_enabled && (
-            <div className="bg-(--input) border border-(--border) rounded-card p-4 space-y-3">
-              <p className="text-sm text-green-400">Actief</p>
-              <div>
-                <label className="block text-xs text-(--muted) mb-1.5">Wachtwoord (om uit te schakelen)</label>
-                <input type="password" value={totpDisablePw} onChange={(e) => setTotpDisablePw(e.target.value)}
-                  className="w-full bg-(--input) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-sm focus:outline-none focus:border-(--accent)" />
-              </div>
-              <button type="button" onClick={disableTotp} disabled={totpBusy || !totpDisablePw}
-                className="bg-red-500/20 hover:bg-red-500/30 disabled:opacity-50 text-red-400 text-sm px-4 py-2 rounded-lg">
-                {totpBusy ? 'Bezig…' : 'Uitschakelen'}
-              </button>
-            </div>
-          )}
-        </div>
-
-        <hr className="border-(--border)" />
-
-        {/* Push notifications */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-3">Notificaties</label>
-
-          {pushMsg && (
-            <div className={`rounded-lg px-3 py-2 text-xs mb-2 ${
-              pushMsg.startsWith('Fout')
-                ? 'bg-red-500/10 border border-red-500/30 text-red-400'
-                : 'bg-green-500/10 border border-green-500/30 text-green-400'
-            }`}>{pushMsg}</div>
-          )}
-
-          {!pushSupported ? (
-            <p className="text-xs text-(--muted) italic">
-              Geen Web Push in deze browser. iOS: eerst via Safari toevoegen aan beginscherm.
-            </p>
-          ) : pushEnabled ? (
-            <div className="flex gap-2 flex-wrap">
-              <button type="button" onClick={handleTestPush} disabled={pushBusy}
-                className="text-sm px-4 py-2 rounded-lg bg-(--input) hover:bg-(--border) border border-(--border) text-(--text)">
-                Test bericht
-              </button>
-              <button type="button" onClick={handleDisablePush} disabled={pushBusy}
-                className="text-sm px-4 py-2 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-400">
-                {pushBusy ? 'Bezig…' : 'Uitschakelen'}
-              </button>
-            </div>
-          ) : (
-            <button type="button" onClick={handleEnablePush} disabled={pushBusy}
-              className="bg-(--accent-strong) hover:opacity-90 disabled:opacity-50 text-white text-sm px-4 py-2 rounded-control transition-opacity">
-              {pushBusy ? 'Bezig…' : 'Activeren'}
-            </button>
-          )}
-        </div>
-
-        <hr className="border-(--border)" />
-
-        {/* App update against GitHub (admin only) */}
-        {user?.role === 'admin' && <AppUpdate />}
-        {user?.role === 'admin' && <hr className="border-(--border)" />}
-
-        {/* PWA diagnose (admin only) */}
         {user?.role === 'admin' && (
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">PWA diagnose</label>
-          <div className="bg-(--input) border border-(--border) rounded-lg p-3 text-xs font-mono space-y-1">
-            {Object.entries(pwaDiag).map(([k, v]) => (
-              <div key={k} className="flex gap-2">
-                <span className="text-(--muted) shrink-0">{k}:</span>
-                <span className="text-(--text) break-all">{v}</span>
-              </div>
-            ))}
-          </div>
-        </div>)}
+        <section className="pf-sec"><h2>Beheer</h2><div className="pf-card">
+          <div className="pf-row pf-stack"><AppUpdate /></div>
+          <div className="pf-row pf-stack"><details className="pf-more"><summary>PWA-diagnose</summary>
+            <div className="pf-diag">
+              {Object.entries(pwaDiag).map(([k, v]) => (<span key={k} style={{ display: 'contents' }}><span>{k}:</span><span>{v}</span></span>))}
+            </div>
+          </details></div>
+        </div></section>
+        )}
 
-        {/* (separator only when the admin-only block above is shown) */}
-        {user?.role === 'admin' && <hr className="border-(--border)" />}
-
-        {/* App data / cache */}
-        <div>
-          <label className="block text-sm text-(--muted) mb-3">App data</label>
-          <button type="button" onClick={handleClearCache}
-            className="text-sm px-4 py-2 rounded-lg bg-(--input) hover:bg-(--border) border border-(--border) text-(--text)">
-            Cache wissen + herladen
+        {/* Afmelden lives here on every screen size (the rail has no logout button since 2026-11-27) */}
+        <section className="pf-sec pf-acct"><div className="pf-card">
+          <button type="button" className="pf-row pf-outrow"
+            onClick={async () => { try { await authApi.logout(); } finally { setUser(null); window.location.href = '/login'; } }}>
+            <span className="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5M21 12H9" /></svg></span>
+            <span className="pf-t"><b>Afmelden</b><small>{user?.email}</small></span>
           </button>
-        </div>
-
-        <hr className="border-(--border)" />
-
-        {/* Password */}
-        <p className="text-sm text-(--muted)">{t('changePassword')}</p>
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">{t('currentPassword')}</label>
-          <input type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)}
-            className="w-full bg-(--input) border border-(--border) rounded-lg px-4 py-3 text-(--text) text-sm focus:outline-none focus:border-(--accent)"
-            placeholder={t('currentPasswordPlaceholder')} />
-        </div>
-        <div>
-          <label className="block text-sm text-(--muted) mb-1.5">{t('newPassword')}</label>
-          <input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} minLength={8}
-            className="w-full bg-(--input) border border-(--border) rounded-lg px-4 py-3 text-(--text) text-sm focus:outline-none focus:border-(--accent)"
-            placeholder={t('newPasswordPlaceholder')} />
-        </div>
+        </div></section>
 
         </div>
         </div>
 
-        <button type="submit" disabled={loading}
-          className="bg-(--accent-strong) hover:opacity-90 disabled:opacity-50 text-white font-medium px-6 py-2.5 rounded-control text-sm transition-opacity">
-          {loading ? tCommon('saving') : tCommon('save')}
-        </button>
       </form>
-
-      {/* Phones have no rail with the logout button, so Afmelden lives here */}
-      <div className="md:hidden mt-10 pt-6 border-t border-(--border)">
-        <button
-          type="button"
-          onClick={async () => { try { await authApi.logout(); } finally { setUser(null); window.location.href = '/login'; } }}
-          className="w-full flex items-center justify-center gap-2 h-12 rounded-xl border border-red-500/30 bg-red-500/10 text-red-400 text-[15px] font-medium active:bg-red-500/20"
-        >
-          <svg className="w-5 h-5" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" viewBox="0 0 24 24" aria-hidden>
-            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><path d="m16 17 5-5-5-5M21 12H9" />
-          </svg>
-          Afmelden
-        </button>
-      </div>
+      {mounted && createPortal(<>
+        <div className={`pf-save ${showBar ? 'show' : ''}`} aria-hidden={!showBar}>
+  <div role="status">
+    {savedFlash && !dirty ? (<>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--ok)" strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m5 12 5 5 9-10" /></svg>
+      <span className="msg" style={{ color: 'var(--text)' }}>Opgeslagen</span>
+    </>) : (<>
+      <span className="dot" /><span className="msg">Niet opgeslagen</span>
+      <button type="button" className="pf-btn link" onClick={resetAll} tabIndex={showBar ? 0 : -1}>Herstel</button>
+      <button type="submit" form="pf-form" className="pf-btn pri" disabled={loading} tabIndex={showBar ? 0 : -1}>{loading ? tCommon('saving') : tCommon('save')}</button>
+    </>)}
+  </div>
+</div>
+      </>, document.body)}
     </div>
   );
 }

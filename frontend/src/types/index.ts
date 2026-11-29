@@ -8,10 +8,11 @@ export interface User {
   avatar: string | null;
   default_model: string | null;
   totp_enabled: boolean;
+  /** linked to Microsoft (not admin, SSO on): signs in with Microsoft only, no password or TOTP settings */
   theme_mode: 'light' | 'dark' | 'system';
   accent_color: string;
   /** spelling check in the composer (default on), its language, and the moving background (default on) */
-  preferences?: { spellcheck?: boolean; spell_lang?: 'nl' | 'en' | 'auto'; bg_motion?: boolean; remote_notice?: boolean; prompt_suggestions?: boolean; render_hosts?: string } | null;
+  preferences?: { spellcheck?: boolean; spell_lang?: 'nl' | 'en' | 'auto'; bg_motion?: boolean; remote_notice?: boolean; prompt_suggestions?: boolean; token_meter?: boolean; render_hosts?: string } | null;
 }
 
 export interface ModelOption {
@@ -69,7 +70,11 @@ export interface Conversation {
   created_at: string;
   /** Last user/assistant message as a one-line preview (list endpoint only) */
   last_message?: { role: 'user' | 'assistant'; preview: string } | null;
+  /** own avatar instead of the initials: an emoji, or an image served by /conversations/:id/avatar.img (v = version) */
+  avatar?: ConvAvatarSetting | null;
 }
+
+export type ConvAvatarSetting = { type: 'emoji'; value: string } | { type: 'image'; v: string };
 
 export interface Message {
   id: string;
@@ -91,7 +96,7 @@ export interface Message {
 export interface Connector {
   id: string;
   name: string;
-  type: 'git' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'github' | 'focustrack' | 'google-search-console' | 'ninjaone';
+  type: 'git' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'github' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'm365app' | 'm365';
   config: Record<string, unknown>;
   is_active: boolean;
   test_status: 'ok' | 'error' | null;

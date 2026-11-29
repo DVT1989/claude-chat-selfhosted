@@ -211,3 +211,8 @@ export function endActiveTask(conversationId: string): void {
 export function activeTaskCount(): number {
   return activeTasks.size;
 }
+
+/** Claude runs going on right now, with their start time (deploy queue overlay). */
+export function activeTaskList(): Array<{ conversationId: string; startedAt: number }> {
+  return [...activeTasks.entries()].map(([conversationId, t]) => ({ conversationId, startedAt: t.startedAt }));
+}

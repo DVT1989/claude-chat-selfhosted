@@ -4,7 +4,7 @@ import { join } from 'path';
 import { query } from '../db';
 import { requireAuth } from '../middleware/auth';
 import { config } from '../config';
-import { accountsOverview } from '../services/claudeAccounts';
+import { accountsOverview, orderedAccounts } from '../services/claudeAccounts';
 
 export const usageRouter = Router();
 usageRouter.use(requireAuth);
@@ -13,9 +13,9 @@ export type { UsageWindow, AnthropicUsage } from '../services/claudeAccounts';
 export { parseOauthUsage } from '../services/claudeAccounts';
 
 /** Read rate limit tier and email from stored credentials (best-effort). */
-function readAccountInfo(userId: string): { rateLimitTier: string | null; emailAddress: string | null } {
+function readAccountInfo(credDir: string): { rateLimitTier: string | null; emailAddress: string | null } {
   try {
-    const credPath = join(config.claudeHomesRoot, `user-${userId}`, '.claude.json');
+    const credPath = join(credDir, '.claude.json');
     const creds = JSON.parse(readFileSync(credPath, 'utf8')) as {
       oauthAccount?: { rateLimitTier?: string | null; emailAddress?: string | null };
     };
@@ -87,7 +87,7 @@ usageRouter.get('/', async (req: Request, res: Response, next) => {
     const weekCostUsd  = useLogData ? parseFloat(log.week_cost_usd)   || 0  : parseFloat(conv.week_cost_usd)   || 0;
     const todayCostUsd = useLogData ? parseFloat(log.today_cost_usd)  || 0  : 0;
 
-    const account = readAccountInfo(req.user!.userId);
+    const account = readAccountInfo((await orderedAccounts(req.user!.userId)).accounts[0]?.dir ?? join(config.claudeHomesRoot, `user-${req.user!.userId}`));
     // all linked Claude subscriptions; the bar under the composer shows the one the next message uses
     // last known reading at once, refreshed in the background; ?fresh=1 (after an answer) fetches now
     const accounts = await accountsOverview(req.user!.userId, req.query.fresh === '1' ? { fresh: true } : { swr: true });

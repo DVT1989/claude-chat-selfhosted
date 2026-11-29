@@ -105,7 +105,7 @@ export const auth = {
   me: () =>
     request<{ user: import('@/types').User }>('/auth/me', { cache: 'no-store' }),
 
-  updateProfile: (data: { name?: string; password?: string; currentPassword?: string; language?: string; avatar?: string | null; theme?: string; default_model?: string | null; theme_mode?: 'light' | 'dark' | 'system'; accent_color?: string; preferences?: { spellcheck?: boolean; spell_lang?: 'nl' | 'en' | 'auto'; bg_motion?: boolean; remote_notice?: boolean; prompt_suggestions?: boolean; render_hosts?: string } }) =>
+  updateProfile: (data: { name?: string; password?: string; currentPassword?: string; language?: string; avatar?: string | null; theme?: string; default_model?: string | null; theme_mode?: 'light' | 'dark' | 'system'; accent_color?: string; preferences?: { spellcheck?: boolean; spell_lang?: 'nl' | 'en' | 'auto'; bg_motion?: boolean; remote_notice?: boolean; prompt_suggestions?: boolean; token_meter?: boolean; render_hosts?: string } }) =>
     request<{ ok: boolean; user?: import('@/types').User }>('/auth/me', { method: 'PUT', body: JSON.stringify(data) }),
 };
 
@@ -147,6 +147,9 @@ export const projectsApi = {
 
 // ── Conversations ─────────────────────────────────────────────
 export const conversations = {
+  busy: () => request<{ ids: string[] }>('/conversations/busy'),
+  setAvatar: (id: string, body: { type: 'initials' } | { type: 'emoji' | 'image'; value: string }) =>
+    request<{ avatar: import('@/types').ConvAvatarSetting | null }>(`/conversations/${id}/avatar`, { method: 'PUT', body: JSON.stringify(body) }),
   list: (limit = 50, offset = 0) =>
     request<{ conversations: import('@/types').Conversation[] }>(`/conversations?limit=${limit}&offset=${offset}`),
 
@@ -204,8 +207,8 @@ export const conversations = {
 export interface QueuedMessage { id: string; content: string; created_at: string; attachment_ids?: string[] }
 
 // ── Claude Code OAuth ─────────────────────────────────────────
-/** Chat account choice: automatic switching over all (slots null) or chosen accounts, or one fixed account. */
-export interface AccountSwitch { auto: boolean; slots: number[] | null; fixed: number }
+/** Chat account choice: order of the linked slots (position 1 goes first) and automatic switching. */
+export interface AccountSwitch { auto: boolean; order: number[]; /** linked slots that do not take part in switching */ excluded: number[] }
 
 export interface ClaudeAccountInfo {
   slot: number; email: string | null; plan: string | null;
@@ -470,12 +473,12 @@ export interface AgentBotChatter {
 export interface AgentBot {
   id: string; name: string; botUsername: string | null; enabled: boolean; ratePerHour: number;
   status: string; statusMessage: string | null; agentIds: string[]; chatters: AgentBotChatter[];
-  avatar: string | null; optCommands: boolean; optFull: boolean; optMessenger: boolean;
+  avatar: string | null; optCommands: boolean; optFull: boolean; optMessenger: boolean; optPreMessage: boolean; leaderAgentId: string | null;
   invite: { link: string; expiresAt: string } | null;
 }
 export type AgentBotUpdate = {
   name?: string; botToken?: string; enabled?: boolean; agentIds?: string[]; ratePerHour?: number;
-  avatar?: string; optCommands?: boolean; optFull?: boolean; optMessenger?: boolean;
+  avatar?: string; optCommands?: boolean; optFull?: boolean; optMessenger?: boolean; optPreMessage?: boolean; leaderAgentId?: string | null;
 };
 export interface AgentBotOverview {
   agents: Array<{ id: string; name: string; color: string; avatar: string | null; shared_by: string | null; is_active: boolean }>;
@@ -543,6 +546,8 @@ export interface AgentDef {
   id: string; name: string; slug: string; description: string; prompt: string;
   model: string; avatar: string | null; color: string; is_active: boolean; created_at: string;
   knowledge?: string | null; trained_at?: string | null; trained_conversations?: number;
+  /** Personality (free text), tone and emotional style */
+  soul?: string | null; character?: string | null; tone?: string | null; emotion?: string | null;
   /** Claude accounts (slots) for this agent's own runs; null = all accounts */
   account_slots?: number[] | null;
   /** Sharing by an admin; owner_id/shared_by tell whether this agent is shared with you (read-only) */
@@ -589,7 +594,7 @@ export const agentsApi = {
 };
 
 // ── Delegations: an agent working in its own workplace (card in the parent conversation) ──
-export type DelegationStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted';
+export type DelegationStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted' | 'stopped';
 export interface DelegationView {
   id: string; title: string; status: DelegationStatus; summary: string | null; error: string | null;
   conversationId: string; parentConversationId: string | null;
@@ -608,10 +613,20 @@ export interface DelegationCrewMember { id: string | null; name: string }
 export const delegationsApi = {
   get: (id: string) => request<{ delegation: DelegationView }>(`/agents/delegations/${id}`),
   list: (parent: string) => request<{ delegations: DelegationView[] }>(`/agents/delegations?parent=${encodeURIComponent(parent)}`),
+  stop: (id: string) => request<{ ok: true; status: DelegationStatus }>(`/agents/delegations/${id}/stop`, { method: 'POST' }),
+};
+
+// ── Character (soul, tone, emotion) of the main Claude and soul generation ──
+export interface CharacterData { soul: string | null; tone: string | null; emotion: string | null }
+export const character = {
+  me: () => request<CharacterData>('/character/me'),
+  saveMe: (c: CharacterData) => request<CharacterData>('/character/me', { method: 'PUT', body: JSON.stringify(c) }),
+  generate: (b: { name: string; description: string; prompt: string; tone?: string | null; emotion?: string | null; current?: string; instruction?: string }) =>
+    request<{ soul: string }>('/character/generate', { method: 'POST', body: JSON.stringify(b) }),
 };
 
 export interface AssistQuestion { id: string; question: string; why: string; multi: boolean; options: Array<{ label: string; detail: string }> }
-export interface AssistDraft { name: string; color: string; description: string; prompt: string; model: 'haiku' | 'sonnet' | 'opus'; model_reason: string; summary: string }
+export interface AssistDraft { name: string; color: string; description: string; prompt: string; model: 'haiku' | 'sonnet' | 'opus'; model_reason: string; summary: string; character?: string; tone?: string; emotion?: string }
 export const agentAssist = (body: {
   idea: string; current?: { name: string; description: string; prompt: string; model: string } | null;
   answers: Array<{ question: string; answer: string }>; round: number;
@@ -625,11 +640,13 @@ export interface TaskDef {
   enabled: boolean; autonomous: boolean; conversation_id: string | null;
   next_run_at: string | null; last_run_at: string | null; last_status: TaskStatus | null; last_summary: string | null;
   source_pattern: string | null; created_at: string; next_runs: string[];
+  memory_mode: 'stack' | 'fresh'; prompt_prev: string | null; prompt_prev_at: string | null; wish: string | null;
 }
 export interface TaskInput {
   name: string; prompt: string; agent_id?: string | null;
   cron?: string | null; schedule_text?: string; run_at?: string | null; timezone?: string;
   enabled?: boolean; autonomous?: boolean; source_pattern?: string | null;
+  memory_mode?: 'stack' | 'fresh'; wish?: string | null;
   new_agent?: { name: string; description: string; prompt: string; color: string };
 }
 export interface TaskSuggestion { key: string; summary: string; count: number; cron: string; schedule_text: string; reason: string }
@@ -649,9 +666,41 @@ export const tasksApi = {
   remove: (id: string) => request<TaskList>(`/tasks/${id}`, { method: 'DELETE' }),
   run: (id: string) => request<TaskList & { result: TaskRunResult }>(`/tasks/${id}/run`, { method: 'POST' }),
   execute: (id: string) => request<{ result: TaskRunResult }>(`/tasks/${id}/execute`, { method: 'POST' }),
+  refine: (id: string, want: string, signal?: AbortSignal) => request<{ prompt: string }>(`/tasks/${id}/refine`, { method: 'POST', body: JSON.stringify({ want }), signal }),
+  restorePrompt: (id: string) => request<TaskList & { task: TaskDef }>(`/tasks/${id}/restore-prompt`, { method: 'POST' }),
   assist: (text: string) => request<TaskAssist>('/tasks/assist', { method: 'POST', body: JSON.stringify({ text }) }),
   preview: (cron: string) => request<{ schedule_text: string; next_runs: string[] }>('/tasks/preview', { method: 'POST', body: JSON.stringify({ cron }) }),
   dismissSuggestion: (key: string) => request<TaskList>(`/tasks/suggestions/${encodeURIComponent(key)}/dismiss`, { method: 'POST' }),
+};
+
+export interface UserFileData { kind: 'user_md' | 'soul_md'; content: string; version: number; updated_by: string | null; updated_at: string | null }
+export interface UserFileVersion { version: number; updated_by: string | null; created_at: string; length: number }
+export const userFiles = {
+  list: () => request<{ files: UserFileData[]; max: Record<string, number> }>('/profile/files'),
+  save: (kind: 'user' | 'soul', content: string, expectedVersion: number) =>
+    request<UserFileData>(`/profile/files/${kind}`, { method: 'PUT', body: JSON.stringify({ content, expectedVersion }) }),
+  history: (kind: 'user' | 'soul') => request<{ history: UserFileVersion[] }>(`/profile/files/${kind}/history`),
+  revert: (kind: 'user' | 'soul', version: number) =>
+    request<UserFileData>(`/profile/files/${kind}/revert`, { method: 'POST', body: JSON.stringify({ version }) }),
+};
+
+export interface AdminFileUser { id: string; name: string; email: string; role: string; user_version: number; soul_version: number }
+export const adminUserFiles = {
+  users: () => request<{ users: AdminFileUser[] }>('/profile/admin/users'),
+  files: (uid: string) => request<{ files: UserFileData[] }>(`/profile/admin/${uid}/files`),
+  history: (uid: string, kind: 'user' | 'soul') => request<{ history: UserFileVersion[] }>(`/profile/admin/${uid}/files/${kind}/history`),
+  version: (uid: string, kind: 'user' | 'soul', v: number) => request<{ version: number; content: string; updated_by: string | null; created_at: string }>(`/profile/admin/${uid}/files/${kind}/history/${v}`),
+  revert: (uid: string, kind: 'user' | 'soul', version: number) => request<UserFileData>(`/profile/admin/${uid}/files/${kind}/revert`, { method: 'POST', body: JSON.stringify({ version }) }),
+};
+
+export interface AdminRequestData { id: string; user_id: string; user_name?: string; title: string; reason: string; command: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'done' | 'failed' | 'expired'; decided_by_name?: string | null; decided_at: string | null; result: string | null; created_at: string; expires_at: string }
+export const adminRequests = {
+  mine: () => request<{ requests: AdminRequestData[] }>('/requests/mine'),
+  all: () => request<{ requests: AdminRequestData[] }>('/requests?open=1'),
+  approve: (id: string) => request<AdminRequestData>(`/requests/${id}/approve`, { method: 'POST', body: '{}' }),
+  reject: (id: string) => request<AdminRequestData>(`/requests/${id}/reject`, { method: 'POST', body: '{}' }),
+  done: (id: string, ok: boolean, result: string) => request<AdminRequestData>(`/requests/${id}/done`, { method: 'POST', body: JSON.stringify({ ok, result }) }),
 };
 
 // ── Proposals of Coach (Assistent > Taken): apply, reject, revert ──
@@ -664,4 +713,14 @@ type ProposalList = { proposals: AgentProposal[] };
 export const agentProposalsApi = {
   list: () => request<ProposalList>('/assistant/agent-proposals'),
   act: (id: string, action: 'apply' | 'reject' | 'revert') => request<ProposalList>(`/assistant/agent-proposals/${id}/${action}`, { method: 'POST' }),
+};
+
+export interface GoogleMailStatus {
+  clientConfigured: boolean; connected: boolean; invalid: boolean; invalidAt: string | null;
+  watchdogReachable: boolean; transport: string; hasRecipient: boolean; redirectUri: string;
+}
+export const googleMailApi = {
+  status: () => request<GoogleMailStatus>('/admin/google-mail/status'),
+  login: () => request<{ url: string }>('/admin/google-mail/login', { method: 'POST', body: '{}' }),
+  test: () => request<{ sent: boolean; message: string }>('/admin/google-mail/test', { method: 'POST', body: '{}' }),
 };

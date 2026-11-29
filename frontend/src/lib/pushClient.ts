@@ -44,7 +44,9 @@ export async function syncDevicePush(): Promise<boolean> {
   if (!pushSupported() || Notification.permission !== 'granted') return false;
   const reg = await navigator.serviceWorker.ready;
   const sub = await reg.pushManager.getSubscription();
-  if (sub) { await subscribeDevice(); return true; }
+  // The device has a subscription: it receives pushes. Refresh the server row in the background,
+  // a slow or failing upsert must not make the status look 'off'.
+  if (sub) { void subscribeDevice().catch(() => {}); return true; }
   if (pushOptedOut()) return false;
   const { enabled } = await pushApi.status();
   if (!enabled) return false;

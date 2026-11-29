@@ -1,16 +1,18 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { agentsApi, connectors as connApi, claudeAuth, models as modelsApi, type AgentDef, type AgentInput, type AgentTraining, type ClaudeAccountInfo, type ShareTargets } from '@/lib/api';
+import { agentsApi, connectors as connApi, claudeAuth, models as modelsApi, type AgentDef, type AgentInput, type AgentTraining, type ClaudeAccountInfo, type ShareTargets, type AssistDraft } from '@/lib/api';
 import { Bar, time as fmtTime } from '@/components/ClaudeAccounts';
 import clsx from 'clsx';
 import { AgentAvatar, setAgentsCache } from '@/components/chat/AgentBubble';
 import AgentWizard from '@/components/agents/AgentWizard';
+import CharacterFields from '@/components/agents/CharacterFields';
 import ClaudeLogo from '@/components/ClaudeLogo';
 import { M365LevelSeg, type M365Level } from '@/components/M365Level';
 
 const field = 'w-full px-3.5 py-2.5 rounded-control bg-(--input) border border-(--border) text-(--text) text-sm placeholder-(--muted) outline-none focus:border-(--accent) transition-colors';
 const COLORS = ['#6366f1', '#a855f7', '#ec4899', '#ef4444', '#f97316', '#eab308', '#22c55e', '#14b8a6', '#0ea5e9', '#64748b'];
+
 const EMPTY: AgentInput = { name: '', description: '', prompt: '', model: 'inherit', avatar: null, color: COLORS[0], is_active: true };
 
 /** Photo → square 256px JPEG data URL, small enough to store with the agent. */
@@ -117,8 +119,6 @@ function AgentForm({ initial, modelOptions, accounts, onSave, onCancel, onDelete
   readOnly?: boolean;
 }) {
   const [a, setA] = useState<AgentInput>(initial);
-  // new agents start in the wizard; the form is always one click away
-  const [wizard, setWizard] = useState(!!isNew);
   const [byClaude, setByClaude] = useState<Set<string>>(new Set());
   const [modelReason, setModelReason] = useState('');
   const [busy, setBusy] = useState(false);
@@ -130,105 +130,100 @@ function AgentForm({ initial, modelOptions, accounts, onSave, onCancel, onDelete
     setByClaude((b) => { const n = new Set(b); Object.keys(p).forEach((k) => n.delete(k)); return n; });
   };
 
-  if (wizard) {
-    return (
-      <AgentWizard
-        current={isNew ? null : { name: a.name, description: a.description, prompt: a.prompt, model: a.model }}
-        onCancel={() => (isNew && !a.name ? onCancel() : setWizard(false))}
-        onApply={(d) => {
-          setA((x) => ({ ...x, name: d.name, description: d.description, prompt: d.prompt, model: d.model, color: x.avatar ? x.color : d.color }));
-          setByClaude(new Set(['name', 'description', 'prompt', 'model']));
-          setModelReason(d.model_reason);
-          setWizard(false);
-        }}
-      />
-    );
-  }
+  const applyDraft = (d: AssistDraft) => {
+    setA((x) => ({ ...x, name: d.name, description: d.description, prompt: d.prompt, model: d.model, color: x.avatar ? x.color : d.color, soul: d.character?.trim() || x.soul || null, tone: d.tone?.trim() || x.tone || null, emotion: d.emotion?.trim() || x.emotion || null }));
+    setByClaude(new Set(['name', 'description', 'prompt', 'model']));
+    setModelReason(d.model_reason);
+  };
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true); setError('');
+  /** Save from the last step; a missing required field sends the maker back to the step that holds it. */
+  async function submit(): Promise<number | void> {
+    setError('');
+    if (!a.name.trim() || !a.description.trim()) { setError(!a.name.trim() ? 'Vul een naam in.' : 'Vul in wanneer deze agent ingezet wordt.'); return 0; }
+    if (!a.prompt.trim()) { setError('Vul een prompt in.'); return 1; }
+    setBusy(true);
     try { await onSave(a); } catch (err) { setError((err as Error).message); } finally { setBusy(false); }
   }
 
-  return (
-    <form onSubmit={submit} className={embedded ? 'space-y-4 pt-3' : 'rounded-card border border-(--border) bg-(--input) p-4 space-y-4'}>
-      <fieldset disabled={readOnly} className={clsx('space-y-4 min-w-0', readOnly && 'ak-ro')}>
-      {!readOnly && <button type="button" onClick={() => setWizard(true)}
-        className="w-full flex items-center gap-3 rounded-xl px-4 py-3 text-left border border-(--claude)/30 hover:border-(--claude)/70 transition-colors"
-        style={{ background: 'color-mix(in srgb, var(--claude) 8%, transparent)' }}>
-        <ClaudeLogo className="w-6 h-6 shrink-0" />
-        <span className="flex-1 min-w-0">
-          <span className="block text-sm font-medium text-(--text)">{isNew || !a.prompt ? 'Uitwerken met Claude' : 'Verbeteren met Claude'}</span>
-          <span className="block text-xs text-(--muted)">Beschrijf je idee, beantwoord een paar vragen en Claude vult alles in, inclusief het model.</span>
-        </span>
-        <svg className="w-4 h-4 text-(--muted) shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m9 5 7 7-7 7" /></svg>
-      </button>}
+  const lab = 'text-xs text-(--muted)';
+  const identity = (
+    <fieldset disabled={readOnly} className={clsx('space-y-4 min-w-0', readOnly && 'ak-ro')}>
       <div className="flex items-center gap-4">
-        <button type="button" onClick={() => fileRef.current?.click()} className="relative group shrink-0" title="Afbeelding kiezen">
+        <button type="button" onClick={() => fileRef.current?.click()} disabled={readOnly} className="relative group shrink-0" title="Afbeelding kiezen">
           <AgentAvatar name={a.name || '?'} avatar={a.avatar} color={a.color} className="w-16 h-16 text-lg" />
-          <span className="absolute inset-0 rounded-full bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-[11px] text-white">Wijzig</span>
+          {!readOnly && <span className="absolute inset-0 rounded-full bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-[11px] text-white">Wijzig</span>}
         </button>
         <input ref={fileRef} type="file" accept="image/*" className="hidden"
           onChange={async (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) { try { set({ avatar: await toAvatar(f) }); } catch (err) { setError((err as Error).message); } } }} />
         <div className="flex-1 min-w-0 space-y-2">
           {byClaude.has('name') && <ByClaude show />}
-          <input className={field} value={a.name} onChange={(e) => set({ name: e.target.value })} placeholder="Naam, bijv. Netwerkexpert" maxLength={60} required />
-          {!readOnly && <div className="flex flex-wrap items-center gap-1.5">
+          <input className={field} aria-label="Naam" value={a.name} onChange={(e) => set({ name: e.target.value })} placeholder="Naam, bijv. Netwerkexpert" maxLength={60} />
+          {!readOnly && <div className="flex flex-wrap items-center gap-2 pointer-coarse:gap-2.5">
             {COLORS.map((c) => (
               <button key={c} type="button" onClick={() => set({ color: c })} aria-label={c}
-                className={`w-5 h-5 rounded-full ${a.color === c ? 'ring-2 ring-offset-2 ring-offset-(--input) ring-(--text)' : ''}`} style={{ backgroundColor: c }} />
+                className={`am-sw ${a.color === c ? 'is-on' : ''}`} style={{ backgroundColor: c }} />
             ))}
             {a.avatar && <button type="button" onClick={() => set({ avatar: null })} className="ml-2 text-xs text-(--muted) hover:underline">Afbeelding weghalen</button>}
           </div>}
         </div>
       </div>
-
-      <label className="block space-y-1">
-        <span className="text-xs text-(--muted)">Wanneer inzetten (hiermee kiest Claude deze agent)<ByClaude show={byClaude.has('description')} /></span>
-        <textarea className={field} rows={2} value={a.description} onChange={(e) => set({ description: e.target.value })}
-          placeholder="Bijv. vragen over netwerken, firewalls, VPN en Wi-Fi bij klanten" required />
+      <label className="block space-y-1.5">
+        <span className={lab}>Wanneer inzetten (hiermee kiest Claude deze agent)<ByClaude show={byClaude.has('description')} /></span>
+        <textarea className={field} rows={3} value={a.description} onChange={(e) => set({ description: e.target.value })}
+          placeholder="Bijv. vragen over netwerken, firewalls, VPN en Wi-Fi bij klanten" />
       </label>
-      <label className="block space-y-1">
-        <span className="text-xs text-(--muted)">Eigen prompt<ByClaude show={byClaude.has('prompt')} /></span>
+    </fieldset>
+  );
+  const instructions = (
+    <fieldset disabled={readOnly} className={clsx('space-y-4 min-w-0', readOnly && 'ak-ro')}>
+      <label className="block space-y-1.5">
+        <span className={lab}>Eigen prompt<ByClaude show={byClaude.has('prompt')} /></span>
         <textarea className={`${field} font-mono text-[13px]`} rows={8} value={a.prompt} onChange={(e) => set({ prompt: e.target.value })}
-          placeholder={readOnly ? 'Geen prompt beschikbaar' : 'Wie is deze agent, hoe werkt hij, waar let hij op, hoe antwoordt hij?'} required={!readOnly} />
+          placeholder={readOnly ? 'Geen prompt beschikbaar' : 'Wie is deze agent, hoe werkt hij, waar let hij op, hoe antwoordt hij?'} />
       </label>
-      <div className="flex flex-wrap items-center gap-4">
-        <label className="flex items-center gap-2 text-sm text-(--text)">
-          Model
-          <select className="bg-(--input) border border-(--border) rounded-lg px-2 py-1.5 text-sm text-(--text)" value={a.model} onChange={(e) => set({ model: e.target.value })}>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="block space-y-1.5">
+          <span className={lab}>Model<ByClaude show={byClaude.has('model')} /></span>
+          <select className={field} value={a.model} onChange={(e) => set({ model: e.target.value })}>
             <option value="inherit">Zelfde als het gesprek</option>
             {modelOptions.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
-          <ByClaude show={byClaude.has('model')} />
         </label>
-        {!readOnly && <label className="flex items-center gap-2 text-sm text-(--text)">
-          <input type="checkbox" checked={a.is_active} onChange={(e) => set({ is_active: e.target.checked })} />
-          Actief
-        </label>}
+        {!readOnly && <div className="space-y-1.5">
+          <span className={lab}>Status</span>
+          <div className="flex items-center gap-2.5 min-h-11 text-sm text-(--text)">
+            <button type="button" role="switch" aria-checked={a.is_active} aria-label="Actief" className="ll-switch" onClick={() => set({ is_active: !a.is_active })} />
+            Actief
+          </div>
+        </div>}
       </div>
-      </fieldset>
+      {byClaude.has('model') && modelReason && <p className="text-xs text-(--muted)">{modelReason}</p>}
+    </fieldset>
+  );
+  const character = (
+    <fieldset disabled={readOnly} className={clsx('min-w-0', readOnly && 'ak-ro')}>
+      <CharacterFields value={a} onChange={(p) => set(p)} readOnly={readOnly} context={{ name: a.name, description: a.description, prompt: a.prompt }}
+        intro="Karakter: hoe klinkt deze agent? De ziel staat los van de taakprompt. Alles is optioneel." />
+    </fieldset>
+  );
+  const access = (
+    <>
+      <p className="text-xs text-(--muted)">Koppelingen (SSH, Microsoft 365 en andere) zet je aan zodra de agent is opgeslagen, bij Connectoren op de kaart van de agent.</p>
+      {accounts.length >= 1 && <AccountPicker slots={a.account_slots} accounts={accounts} onChange={(s) => set({ account_slots: s })} />}
+    </>
+  );
 
-      {byClaude.has('model') && modelReason && <p className="text-xs text-(--muted) -mt-2">{modelReason}</p>}
-      {isNew && accounts.length >= 1 && <AccountPicker slots={a.account_slots} accounts={accounts} onChange={(s) => set({ account_slots: s })} />}
-      {error && <p className="text-sm text-red-400">{error}</p>}
-      {readOnly ? (
-        <div className="flex items-center gap-2">
-          <p className="text-xs text-(--muted) flex-1">Alleen bekijken: de eigenaar beheert deze agent.</p>
-          <button type="button" onClick={onCancel} className="px-4 py-2 rounded-lg text-sm text-(--muted) hover:text-(--text)">Sluiten</button>
-        </div>
-      ) : <div className="flex items-center gap-2">
-        <button type="submit" disabled={busy} className="px-4 py-2 rounded-control bg-(--accent-strong) text-white text-sm font-medium disabled:opacity-50">{busy ? 'Opslaan…' : 'Opslaan'}</button>
-        <button type="button" onClick={onCancel} className="px-4 py-2 rounded-lg text-sm text-(--muted) hover:text-(--text)">Annuleren</button>
-        {onDelete && (
-          <button type="button" disabled={busy} className="ml-auto text-sm text-red-400 hover:underline"
-            onClick={async () => { if (confirm(`${a.name || 'Deze agent'} verwijderen?`)) { setBusy(true); try { await onDelete(); } finally { setBusy(false); } } }}>
-            Verwijderen
-          </button>
-        )}
-      </div>}
-    </form>
+  return (
+    <AgentWizard
+      current={isNew ? null : { name: a.name, description: a.description, prompt: a.prompt, model: a.model }}
+      startManual={!isNew && !readOnly}
+      readOnly={readOnly} embedded={embedded}
+      onCancel={onCancel} onApply={applyDraft}
+      manual={[{ label: 'Identiteit', node: identity }, { label: 'Instructies', node: instructions }, { label: 'Karakter', node: character },
+        ...(isNew ? [{ label: 'Toegang', node: access }] : [])]}
+      onSubmit={submit} busy={busy} error={error}
+      onDelete={onDelete ? async () => { if (confirm(`${a.name || 'Deze agent'} verwijderen?`)) { setBusy(true); try { await onDelete(); } finally { setBusy(false); } } } : undefined}
+    />
   );
 }
 
@@ -337,7 +332,11 @@ const CONN_TYPES: Record<string, { label: string; icon: React.ReactNode }> = {
   gripp: { label: 'Gripp', icon: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></> },
   ssh: { label: 'SSH', icon: <><path d="m5 8 4 4-4 4" /><path d="M12 17h7" /><rect x="2" y="3" width="20" height="18" rx="2.5" /></> },
   focustrack: { label: 'Focustrack', icon: <><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 1.5M9 2h6" /></> },
+  m365app: { label: 'Microsoft 365 (mailbox)', icon: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></> },
   icloud: { label: 'iCloud', icon: <path d="M7 18a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.4 1.6A3.7 3.7 0 0 1 17.5 18z" /> },
+  gmail: { label: 'Gmail', icon: <><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="m3.5 7 8.5 6.5 8.5-6.5" /></> },
+  imap: { label: 'Eigen mailserver', icon: <><rect x="4" y="4" width="16" height="7" rx="1.8" /><rect x="4" y="13" width="16" height="7" rx="1.8" /></> },
+  outlook: { label: 'Outlook.com', icon: <><rect x="3" y="5" width="18" height="14" rx="2.5" /><circle cx="9" cy="12" r="3" /><path d="M14 9h4M14 12h4M14 15h4" /></> },
 };
 const plug = <><path d="M9 3v5M15 3v5" /><path d="M6 8h12v3a6 6 0 0 1-12 0z" /><path d="M12 17v4" /></>;
 const connType = (t: string) => CONN_TYPES[t] ?? { label: t ? t.charAt(0).toUpperCase() + t.slice(1).replace(/[-_]/g, ' ') : 'Koppeling', icon: plug };
@@ -600,7 +599,7 @@ function AgentCard({ a, i, open, onToggle, accounts, limited, modelOptions, toIn
   const shareText = vis === 'all' ? 'Gedeeld met iedereen' : vis === 'selected' ? `Gedeeld met ${nShare}` : null;
   const full = allFull(a.account_slots, accounts);
   const nConn = Math.max(a.connector_ids?.length ?? 0, limited.length);
-  const chip = 'inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)] text-(--muted)';
+  const chip = 'inline-flex items-center gap-1 text-xs leading-[1.4] px-2 py-0.5 rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)] text-(--muted)';
 
   return (
     <div style={{ '--i': Math.min(i, 10) } as React.CSSProperties} className={clsx('wa-row-in ak-card', open && 'is-open')}>
@@ -611,10 +610,10 @@ function AgentCard({ a, i, open, onToggle, accounts, limited, modelOptions, toIn
             <span className="text-sm font-semibold text-(--text) truncate max-w-[60%]">{a.name}</span>
             <span className="text-xs text-(--muted) whitespace-nowrap truncate min-w-0">{a.model === 'inherit' ? 'model van het gesprek' : a.model}</span>
           </div>
-          <p className="text-xs text-(--muted) truncate mt-0.5">{a.description}</p>
+          <p className="text-xs leading-[1.4] text-(--muted) truncate mt-0.5">{a.description}</p>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {!a.is_active && <span className={chip}>Uit</span>}
-            {shareText && <span className="inline-flex items-center text-[11px] px-2 py-0.5 rounded-full bg-(--accent)/12 text-(--accent-text)">{shareText}</span>}
+            {shareText && <span className="inline-flex items-center text-xs leading-[1.4] px-2 py-0.5 rounded-full bg-(--accent)/12 text-(--accent-text)">{shareText}</span>}
             {accounts.length >= 2 && slotsLabel(a.account_slots) && (
               <span className={chip} title={full ? 'Alle gekozen accounts zitten aan hun limiet' : undefined}>
                 {full && <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />}
@@ -666,7 +665,7 @@ function SharedCard({ a, i, open, onToggle, modelOptions, accounts, toInput, bus
 }) {
   const [seen, setSeen] = useState(open);
   useEffect(() => { if (open) setSeen(true); }, [open]);
-  const chip = 'inline-flex items-center text-[11px] px-2 py-0.5 rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)] text-(--muted)';
+  const chip = 'inline-flex items-center text-xs leading-[1.4] px-2 py-0.5 rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)] text-(--muted)';
   return (
     <div style={{ '--i': Math.min(i, 10) } as React.CSSProperties} className={clsx('wa-row-in ak-card', open && 'is-open')}>
       <div className={clsx('flex items-center gap-3 pl-4 pr-2 py-3 transition-opacity duration-200', !a.is_active && !open && 'opacity-70')}>
@@ -676,9 +675,9 @@ function SharedCard({ a, i, open, onToggle, modelOptions, accounts, toInput, bus
             <span className="text-sm font-semibold text-(--text) truncate max-w-[60%]">{a.name}</span>
             <span className="text-xs text-(--muted) whitespace-nowrap truncate min-w-0">{a.model === 'inherit' ? 'model van het gesprek' : a.model}</span>
           </div>
-          <p className="text-xs text-(--muted) truncate mt-0.5">{a.description}</p>
+          <p className="text-xs leading-[1.4] text-(--muted) truncate mt-0.5">{a.description}</p>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
-            <span className="inline-flex items-center text-[11px] px-2 py-0.5 rounded-full bg-(--accent)/12 text-(--accent-text)">Gedeeld door {a.shared_by}</span>
+            <span className="inline-flex items-center text-xs leading-[1.4] px-2 py-0.5 rounded-full bg-(--accent)/12 text-(--accent-text)">Gedeeld door {a.shared_by}</span>
             {!a.is_active && <span className={chip}>Uit</span>}
             {a.trained_at && <span className={chip}>Getraind</span>}
           </div>
@@ -725,7 +724,7 @@ export default function AgentsPage() {
     modelsApi.list().then((r) => setModelOptions(r.models.filter((m) => m.id !== 'opusplan').map((m) => ({ id: m.id, label: m.label })))).catch(() => {});
   }, []);
 
-  const toInput = (a: AgentDef): AgentInput => ({ name: a.name, description: a.description, prompt: a.prompt, model: a.model, avatar: a.avatar, color: a.color, is_active: a.is_active, account_slots: a.account_slots ?? null });
+  const toInput = (a: AgentDef): AgentInput => ({ name: a.name, description: a.description, prompt: a.prompt, model: a.model, avatar: a.avatar, color: a.color, is_active: a.is_active, account_slots: a.account_slots ?? null, soul: a.soul ?? a.character ?? null, tone: a.tone ?? null, emotion: a.emotion ?? null });
 
   return (
     <div className="space-y-6">

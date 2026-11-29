@@ -5,7 +5,7 @@ COPY agent/go.mod agent/go.sum ./
 RUN go mod download
 COPY agent/*.go ./
 COPY agent/fonts ./fonts
-ARG AGENT_VERSION=1.7.0
+ARG AGENT_VERSION=1.8.1
 RUN mkdir -p /out \
  && for t in windows/amd64 darwin/arm64 darwin/amd64; do \
       os=${t%/*}; arch=${t#*/}; ext=""; [ "$os" = windows ] && ext=".exe"; \
@@ -32,7 +32,7 @@ RUN --mount=type=secret,id=codesign_key --mount=type=secret,id=codesign_crt \
       else cp /in/claude-agent-darwin-$a /out/; fi; \
     done
 # "Claude Agent.app": name + icon in Privacy & Security; TCC client becomes the bundle id (stable across updates).
-ARG AGENT_VERSION=1.7.0
+ARG AGENT_VERSION=1.8.1
 COPY agent/mac/AppIcon.icns /in/AppIcon.icns
 RUN --mount=type=secret,id=codesign_key --mount=type=secret,id=codesign_crt \
     for a in arm64 amd64; do \
@@ -67,7 +67,7 @@ FROM debian:bookworm-slim AS installer
 RUN apt-get update && apt-get install -y --no-install-recommends nsis osslsigncode ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 ARG APP_URL=https://
-ARG AGENT_VERSION=1.7.0
+ARG AGENT_VERSION=1.8.1
 COPY agent/installer.nsi ./
 COPY --from=agent /out/claude-agent.exe ./
 # Sign agent, uninstaller and installer with the self-signed "Claude Chat Agent" certificate.
@@ -113,6 +113,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     wget \
     smbclient \
     lftp \
+    poppler-utils \
+    python3-pypdf \
+    python3-pdfminer \
     bash \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
@@ -147,7 +150,8 @@ RUN useradd -m -u 1001 -s /bin/bash clauderunner
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:27-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY selfupdate.sh /usr/local/bin/selfupdate
-RUN chmod 755 /usr/local/bin/selfupdate
+COPY doctor.sh /usr/local/bin/doctor
+RUN chmod 755 /usr/local/bin/selfupdate /usr/local/bin/doctor
 # Mount point of the project dir. /volume1 is root:root 750: only gid 0 (the admin chat) may enter,
 # normal chats (1001:1001) cannot read the source, .env or backups.
 RUN mkdir -p /volume1/docker/claude-chat && chown root:root /volume1 && chmod 750 /volume1
@@ -178,4 +182,6 @@ EXPOSE 4000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 \
     CMD wget -qO- http://localhost:4000/health || exit 1
 
-CMD ["node", "dist/index.js"]
+COPY docker-sock-relay.js cc-entrypoint.sh /app/
+RUN chmod 755 /app/cc-entrypoint.sh
+CMD ["/app/cc-entrypoint.sh"]

@@ -28,10 +28,13 @@ export interface Task {
   enabled: boolean; autonomous: boolean; conversation_id: string | null;
   next_run_at: string | null; last_run_at: string | null; last_status: TaskStatus | null; last_summary: string | null;
   source_pattern: string | null; created_at: string; updated_at: string;
+  memory_mode: MemoryMode; prompt_prev: string | null; prompt_prev_at: string | null; wish: string | null;
 }
+/** stack: every run continues the Claude session of the previous runs; fresh: every run starts without history (same chat). */
+export type MemoryMode = 'stack' | 'fresh';
 
 const COLS = `id, user_id, name, prompt, agent_id, cron, schedule_text, run_at, timezone, enabled, autonomous, conversation_id,
-  next_run_at, last_run_at, last_status, last_summary, source_pattern, created_at, updated_at`;
+  next_run_at, last_run_at, last_status, last_summary, source_pattern, created_at, updated_at, memory_mode, prompt_prev, prompt_prev_at, wish`;
 const RETRY_MS = 15 * 60_000;
 const STALE_HOURS = 6;
 const EXECUTE_TEXT = 'Voer de voorgestelde acties uit.';
@@ -82,6 +85,11 @@ export async function ensureTasksSchema(): Promise<void> {
   await query('CREATE INDEX IF NOT EXISTS task_runs_open_idx ON task_runs (conversation_id) WHERE status IN (\'bezig\', \'wachtrij\')');
   // suggestions ("Automatiseren?") the user waved away
   await query('ALTER TABLE task_patterns ADD COLUMN IF NOT EXISTS automate_dismissed_at TIMESTAMPTZ').catch(() => {});
+  // memory per run, the previous prompt (one step back) and the user's own words
+  await query(`ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS memory_mode TEXT NOT NULL DEFAULT 'stack'`);
+  await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS prompt_prev TEXT');
+  await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS prompt_prev_at TIMESTAMPTZ');
+  await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS wish TEXT');
 }
 
 // ── Schedule ────────────────────────────────────────────────
@@ -120,6 +128,7 @@ export interface TaskInput {
   name: string; prompt: string; agent_id?: string | null;
   cron?: string | null; schedule_text?: string; run_at?: string | null; timezone?: string;
   enabled?: boolean; autonomous?: boolean; source_pattern?: string | null;
+  memory_mode?: MemoryMode; wish?: string | null;
 }
 
 async function checkAgent(userId: string, agentId: string | null | undefined): Promise<void> {
@@ -139,9 +148,10 @@ export async function createTask(userId: string, b: TaskInput): Promise<Task> {
   const next = enabled ? computeNext({ cron, run_at: runAt, timezone: tz }) : null;
   const text = b.schedule_text?.trim() || (cron ? describeCron(cron) : `Eenmalig op ${fmtLocal(new Date(runAt!), tz)}`);
   const r = await query<Task>(
-    `INSERT INTO scheduled_tasks (user_id, name, prompt, agent_id, cron, schedule_text, run_at, timezone, enabled, autonomous, next_run_at, source_pattern)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING ${COLS}`,
-    [userId, b.name.trim(), b.prompt.trim(), b.agent_id || null, cron, text, runAt, tz, !!enabled, !!b.autonomous, next, b.source_pattern ?? null]);
+    `INSERT INTO scheduled_tasks (user_id, name, prompt, agent_id, cron, schedule_text, run_at, timezone, enabled, autonomous, next_run_at, source_pattern, memory_mode, wish)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${COLS}`,
+    [userId, b.name.trim(), b.prompt.trim(), b.agent_id || null, cron, text, runAt, tz, !!enabled, !!b.autonomous, next, b.source_pattern ?? null,
+      b.memory_mode ?? 'stack', b.wish?.trim() || null]);
   return r.rows[0];
 }
 
@@ -166,17 +176,59 @@ export async function updateTask(userId: string, id: string, p: Partial<TaskInpu
     if (!next) throw new AppError(400, 'Het eenmalige tijdstip ligt in het verleden; kies een nieuw tijdstip');
   }
   const text = p.schedule_text?.trim() || (scheduleChanged ? (cron ? describeCron(cron) : `Eenmalig op ${fmtLocal(new Date(runAt!), tz)}`) : cur.schedule_text);
+  // a changed prompt keeps the old one as "previous version" (one step back)
+  const prompt = p.prompt?.trim() || cur.prompt;
+  const promptChanged = prompt !== cur.prompt;
   const r = await query<Task>(
     `UPDATE scheduled_tasks SET name = $3, prompt = $4, agent_id = $5, cron = $6, schedule_text = $7, run_at = $8, timezone = $9,
-       enabled = $10, autonomous = $11, next_run_at = $12, updated_at = now()
+       enabled = $10, autonomous = $11, next_run_at = $12, memory_mode = $13, wish = $14,
+       prompt_prev = CASE WHEN $15::boolean THEN $16 ELSE prompt_prev END,
+       prompt_prev_at = CASE WHEN $15::boolean THEN now() ELSE prompt_prev_at END, updated_at = now()
      WHERE id = $1 AND user_id = $2 RETURNING ${COLS}`,
-    [id, userId, p.name?.trim() || cur.name, p.prompt?.trim() || cur.prompt, p.agent_id !== undefined ? (p.agent_id || null) : cur.agent_id,
-      cron, text, runAt, tz, !!enabled, p.autonomous !== undefined ? !!p.autonomous : cur.autonomous, next]);
+    [id, userId, p.name?.trim() || cur.name, prompt, p.agent_id !== undefined ? (p.agent_id || null) : cur.agent_id,
+      cron, text, runAt, tz, !!enabled, p.autonomous !== undefined ? !!p.autonomous : cur.autonomous, next,
+      p.memory_mode ?? cur.memory_mode, p.wish !== undefined ? (p.wish?.trim() || null) : cur.wish, promptChanged, cur.prompt]);
   // the conversation follows the name
   if (p.name && p.name.trim() !== cur.name && cur.conversation_id) {
     await query('UPDATE conversations SET title = $1 WHERE id = $2 AND user_id = $3', [`Automatisch: ${p.name.trim()}`, cur.conversation_id, userId]).catch(() => {});
   }
   return r.rows[0];
+}
+
+/** "Vorige versie terugzetten": the previous prompt becomes the prompt again; there is then no previous version. */
+export async function restorePrompt(userId: string, id: string): Promise<Task> {
+  const r = await query<Task>(
+    `UPDATE scheduled_tasks SET prompt = prompt_prev, prompt_prev = NULL, prompt_prev_at = NULL, updated_at = now()
+     WHERE id = $1 AND user_id = $2 AND prompt_prev IS NOT NULL RETURNING ${COLS}`, [id, userId]);
+  if (!r.rows[0]) throw new AppError(409, 'Er is geen vorige versie');
+  return r.rows[0];
+}
+
+const REFINE_SYSTEM = `Je maakt van een losse omschrijving een strakke opdracht voor een automatische taak die Claude op vaste momenten uitvoert, zonder dat de gebruiker meekijkt.
+Schrijf in het Nederlands, in de jij-vorm, kort en zonder vulwoorden. Platte tekst met deze kopjes, elk op een eigen regel gevolgd door korte regels of een opsomming met "- ":
+Doel: één zin.
+Stappen: genummerd, concreet en toetsbaar (wat bekijken, waarop letten).
+Melden: wat in het antwoord komt en in welke vorm; ook wat te doen als er niets te melden is.
+Klaar als: wanneer de taak af is.
+Regels: noem geen tijdstip of frequentie en niet of Claude zelf mag uitvoeren (dat regelt de app). Verzin geen systemen, namen of gegevens die niet in de omschrijving of de huidige opdracht staan. De wens van de gebruiker is leidend: die beschrijft wat de taak moet doen. Neem uit de huidige opdracht alleen over wat bij die wens past en helpt (paden, namen, mailboxen, drempels); laat stappen en regels die er niet bij passen of ermee botsen weg. Gaat de wens over iets heel anders dan de huidige opdracht, schrijf dan alleen vanuit de wens.`;
+
+/** "Maak strak": the user's own words (plus the current prompt) → a tight task prompt. Nothing is saved except the wish. */
+export async function refinePrompt(userId: string, id: string, want: string): Promise<{ prompt: string }> {
+  const task = await getTask(userId, id);
+  if (!task) throw new AppError(404, 'Taak niet gevonden');
+  await query('UPDATE scheduled_tasks SET wish = $3 WHERE id = $1 AND user_id = $2', [id, userId, want.trim()]);
+  const prompt = [
+    `Taak: ${task.name} (${task.schedule_text || 'eenmalig'}).`,
+    `Huidige opdracht:\n${task.prompt}`,
+    `Wat de gebruiker wil (eigen woorden):\n${want.trim()}`,
+  ].join('\n\n');
+  const out = await runStructured<{ prompt: string }>(userId, {
+    system: REFINE_SYSTEM, prompt, model: 'haiku', timeoutMs: 90_000, action: 'task-refine',
+    schema: { type: 'object', additionalProperties: false, required: ['prompt'], properties: { prompt: { type: 'string' } } },
+  });
+  const text = (out.prompt ?? '').trim();
+  if (text.length < 3) throw new AppError(502, 'Het is niet gelukt. Probeer het opnieuw.');
+  return { prompt: text.slice(0, 20_000) };
 }
 
 export async function deleteTask(userId: string, id: string): Promise<boolean> {
@@ -276,6 +328,11 @@ export async function startTask(userId: string, taskId: string, kind: RunKind): 
     if (!u) throw new AppError(404, 'Gebruiker niet gevonden');
 
     const convId = await ensureConversation(task);
+    // "Elke keer nieuw": a planned or manual run starts without the session of the previous runs (same chat,
+    // old messages stay). "Uitvoeren" keeps it: it acts on the proposal of the run before.
+    if (task.memory_mode === 'fresh' && kind !== 'uitvoeren') {
+      await query(`UPDATE conversations SET metadata = (metadata - 'claude_session_id') - 'claude_sessions' WHERE id = $1`, [convId]);
+    }
     const conv = (await query<{ id: string; model: string; metadata: Record<string, unknown> }>(
       'SELECT id, model, metadata FROM conversations WHERE id = $1', [convId])).rows[0];
     const agent = task.agent_id ? ((await listAgents(userId)).find((a) => a.id === task.agent_id && a.is_active) ?? null) : null;
@@ -327,7 +384,7 @@ const SUMMARY_SCHEMA = {
 };
 
 /** Visible text of an answer (plain or structured events), agent answers included. */
-function answerText(content: string): string {
+export function answerText(content: string): string {
   if (!content.startsWith('[')) return content;
   try {
     const ev = JSON.parse(content) as Array<{ type: string; text?: string; content?: string }>;
@@ -399,6 +456,7 @@ export async function onRunFinished(f: FinishedRun): Promise<void> {
       title: `${status === 'mislukt' ? 'Mislukt' : run.kind === 'uitvoeren' ? 'Uitgevoerd' : 'Taak klaar'}: ${run.name}`,
       body: summary,
       url: `/chat/${f.convId}`,
+      conversationId: f.convId,
       tag: `task-${run.task_id}`,
       ...(hasProposal ? { actions: [{ action: 'uitvoeren', title: 'Uitvoeren' }], actionUrl: `/api/tasks/${run.task_id}/execute` } : {}),
     }, { onlyAway: run.kind !== 'gepland' }).catch(() => {});

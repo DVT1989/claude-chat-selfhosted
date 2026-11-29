@@ -14,7 +14,7 @@
  * Stream messages: a frame from the agent as-is (first byte 1), or JSON status (first byte "{").
  */
 import express, { Router, Request, Response, NextFunction } from 'express';
-import { randomBytes, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
 import { requireAuth, auditLog } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
@@ -48,6 +48,8 @@ interface Session {
   agentAt: number; stalled: boolean;
   /** Browser (NAS): the browser runs in this process, no agent. Frames and input go straight to it. */
   nas: NasBrowser | null; unsub: (() => void) | null;
+  /** screen choice (0 = all), clipboard sync on, monitors and secure-desktop flag as last reported by the helper */
+  screen?: number; sync?: boolean; mon?: Array<Record<string, unknown>>; secure?: boolean;
   shotReq: number; shot: { w: number; h: number; jpeg: Buffer; at: number } | null; shotWaiters: Array<() => void>; claudeAt: number;
 }
 const sessions = new Map<string, Session>();
@@ -64,8 +66,46 @@ function status(v: Viewer, body: Record<string, unknown>): void {
   try { v.res.write(head); v.res.write(json); } catch { /* gone */ }
 }
 
+/** Short, non-secret id of a watcher, for the avatar cache on the PC. */
+const watcherId = (userId: string) => createHash('sha1').update(userId).digest('hex').slice(0, 12);
+
+/** Sessions on a PC (several people can watch at once); the oldest one shows the pill for all of them. */
+function deviceSessions(deviceId: string): Session[] {
+  return [...sessions.values()].filter((x) => x.deviceId === deviceId && !x.ended && !x.nas).sort((a, b) => a.started - b.started);
+}
+
+/** Everyone who watches the PC now and wants to be shown (notice on), one per person, oldest first. */
+function watchersOf(deviceId: string): Array<{ id: string; name: string; initials: string; accent: string; avatar: boolean }> {
+  const seen = new Set<string>();
+  const out: Array<{ id: string; name: string; initials: string; accent: string; avatar: boolean }> = [];
+  for (const x of deviceSessions(deviceId)) {
+    if (x.claudeOnly || !x.notice || seen.has(x.userId)) continue;
+    seen.add(x.userId);
+    out.push({ id: watcherId(x.userId), name: x.userName, initials: x.initials, accent: x.accent, avatar: !!x.avatar });
+  }
+  return out;
+}
+
+/** The watcher list changed: every helper on that PC hears it at once. */
+function watchersChanged(deviceId: string): void {
+  for (const x of deviceSessions(deviceId)) { x.ctlDirty = true; flushWaiter(x); }
+}
+
 function ctl(s: Session, extra: Record<string, unknown> = {}) {
-  const out = { stop: s.ended, key: s.wantKey, quality: s.quality, scale: s.scale, shot: s.shotReq, name: s.userName, notice: s.notice, claude: s.claudeOnly, accent: s.accent, initials: s.initials, avatar: !!s.avatar, ...extra };
+  // one pill per PC: only the oldest session's helper shows it, with all watchers (older agents use name/notice)
+  let notice = s.notice, claude = s.claudeOnly, viewers: ReturnType<typeof watchersOf> | undefined;
+  if (!s.nas && !s.ended) {
+    const all = deviceSessions(s.deviceId);
+    if (all.length > 1) {
+      const primary = all[0] === s;
+      viewers = primary ? watchersOf(s.deviceId) : [];
+      notice = primary && (viewers.length > 0 || s.claudeOnly);
+      claude = primary && s.claudeOnly && viewers.length === 0;
+    } else {
+      viewers = s.notice && !s.claudeOnly ? watchersOf(s.deviceId) : [];
+    }
+  }
+  const out = { stop: s.ended, key: s.wantKey, quality: s.quality, scale: s.scale, shot: s.shotReq, name: s.userName, notice, claude, accent: s.accent, initials: s.initials, avatar: !!s.avatar, viewers, screen: s.screen ?? 0, sync: !!s.sync, ...extra };
   s.wantKey = false;
   s.shotReq = 0;
   s.ctlDirty = false;
@@ -97,6 +137,7 @@ async function end(s: Session, reason: string): Promise<void> {
   if (s.unsub) { s.unsub(); s.unsub = null; }
   for (const v of s.viewers) { status(v, { status: 'ended', reason }); try { v.res.end(); } catch { /* gone */ } }
   s.viewers.clear();
+  if (!s.nas) watchersChanged(s.deviceId);
   // keep it a minute so the helper still gets "stop" instead of a bare 404
   setTimeout(() => sessions.delete(s.sid), 60_000);
   await auditLog(s.userId, 'device.remote.end', 'device', s.deviceId, s.ip, {
@@ -198,19 +239,49 @@ remoteRouter.post('/agent/:sid/input', (req: Request, res: Response) => {
   if (s.ended || s.events.length || s.wantKey || s.ctlDirty || s.shotReq) flushWaiter(s);
 });
 
+// Device to viewer, besides pictures: monitor list, secure-desktop flag, clipboard text. The text is passed
+// on and forgotten: not stored, not logged (the audit only gets its size), never offered to Claude.
+const auxBody = z.object({
+  mon: z.array(z.object({ id: z.number().int(), x: z.number().int(), y: z.number().int(), w: z.number().int(), h: z.number().int(), primary: z.boolean().optional() })).max(16).nullable().optional(),
+  secure: z.boolean().optional(),
+  clip: z.string().max(110_000).optional(),
+});
+remoteRouter.post('/agent/:sid/aux', (req: Request, res: Response) => {
+  const s = agentSession(req);
+  if (!s) { res.status(404).json({ stop: true }); return; }
+  if (s.ended) { res.json({ stop: true }); return; }
+  const b = auxBody.safeParse(req.body ?? {});
+  if (!b.success) { res.status(400).json({ error: 'ongeldig' }); return; }
+  if (b.data.mon !== undefined || b.data.secure !== undefined) {
+    s.mon = b.data.mon ?? [];
+    s.secure = !!b.data.secure;
+    for (const v of s.viewers) status(v, { status: 'mon', mon: s.mon, secure: s.secure });
+  }
+  if (typeof b.data.clip === 'string' && b.data.clip && s.sync && !s.secure && Buffer.byteLength(b.data.clip) <= 100 * 1024) {
+    for (const v of s.viewers) status(v, { status: 'clip', s: b.data.clip });
+    void auditLog(s.userId, 'device.remote.clipboard', 'device', s.deviceId, s.ip, { device: s.deviceName, dir: 'from-device', bytes: Buffer.byteLength(b.data.clip) }).catch(() => undefined);
+  }
+  res.json(ctl(s));
+});
+
 // the person at the PC clicked the red button on the island: end the session
 remoteRouter.post('/agent/:sid/hangup', (req: Request, res: Response) => {
   const s = agentSession(req);
   if (!s) { res.status(404).json({ stop: true }); return; }
+  // the pill shows everyone who watches, so the button ends every session on this PC
+  for (const x of deviceSessions(s.deviceId)) void end(x, 'gestopt op de pc');
   void end(s, 'gestopt op de pc');
   res.json({ stop: true });
 });
 
-// the operator's photo for the pill on the PC (asked once by the helper)
+// a watcher's photo for the pill on the PC (asked once per watcher by the helper; ?v=<watcher id>, none = own)
 remoteRouter.post('/agent/:sid/avatar', (req: Request, res: Response) => {
   const s = agentSession(req);
-  if (!s || !s.avatar) { res.status(404).end(); return; }
-  res.type('application/octet-stream').send(s.avatar);
+  if (!s) { res.status(404).end(); return; }
+  const v = typeof req.query.v === 'string' ? req.query.v : '';
+  const src = v ? deviceSessions(s.deviceId).find((x) => watcherId(x.userId) === v) : s;
+  if (!src?.avatar) { res.status(404).end(); return; }
+  res.type('application/octet-stream').send(src.avatar);
 });
 
 remoteRouter.post('/agent/:sid/shot', express.raw({ type: 'application/octet-stream', limit: '20mb' }), (req: Request, res: Response) => {
@@ -321,8 +392,9 @@ async function openSession(d: DeviceInfo, userId: string, ip: string, quality: n
     nas: null, unsub: null,
   };
   sessions.set(sid, s);
+  watchersChanged(d.id);
   const r = await dev.runJob(d.id, { type: 'remote', session: sid, key }, 20_000);
-  if (!r.ok) { sessions.delete(sid); throw new AppError(502, `Meekijken starten mislukt: ${r.error || r.output || 'onbekende fout'}`); }
+  if (!r.ok) { sessions.delete(sid); watchersChanged(d.id); throw new AppError(502, `Meekijken starten mislukt: ${r.error || r.output || 'onbekende fout'}`); }
   s.timers.start = setTimeout(() => void end(s, 'het apparaat stuurt geen beeld'), START_TIMEOUT_MS);
   scheduleIdle(s);
   await auditLog(userId, 'device.remote.start', 'device', d.id, ip, { device: d.name, by });
@@ -336,7 +408,7 @@ remoteRouter.post('/:id/start', requireAuth, async (req: Request, res: Response,
     if (!d) throw new AppError(404, 'Apparaat niet gevonden');
     // one helper per PC: a second window (phone and laptop at once) joins the session that runs
     const running = [...sessions.values()].find((x) => x.deviceId === d.id && !x.ended && x.userId === req.user!.userId);
-    if (running) { running.claudeOnly = false; running.ctlDirty = true; flushWaiter(running); res.json({ sid: running.sid, joined: true }); return; }
+    if (running) { running.claudeOnly = false; watchersChanged(d.id); res.json({ sid: running.sid, joined: true }); return; }
     const s = await openSession(d, req.user!.userId, req.ip ?? '', body.quality ?? 55, body.scale ?? 1, 'viewer');
     res.json({ sid: s.sid });
   } catch (err) { next(err); }
@@ -353,6 +425,7 @@ remoteRouter.get('/:id/s/:sid/stream', requireAuth, (req: Request, res: Response
     s.wantKey = true;
     flushWaiter(s);
     status(v, { status: s.firstFrame ? 'live' : 'starting' });
+    if (s.mon) status(v, { status: 'mon', mon: s.mon, secure: !!s.secure });
     if (s.nas) void s.nas.state().then((st) => status(v, { status: 'tabs', ...st }));
     // keeps proxies from closing a quiet stream (static screen)
     const ping = setInterval(() => { const z0 = Buffer.alloc(4); try { res.write(z0); } catch { /* gone */ } }, 15_000);
@@ -362,10 +435,12 @@ remoteRouter.get('/:id/s/:sid/stream', requireAuth, (req: Request, res: Response
 
 const inputBody = z.object({
   events: z.array(z.object({
-    t: z.enum(['m', 'd', 'u', 'w', 'k', 'text']), x: z.number().int().optional(), y: z.number().int().optional(), b: z.number().int().optional(),
-    dx: z.number().int().optional(), dy: z.number().int().optional(), c: z.string().max(40).optional(), down: z.boolean().optional(), s: z.string().max(5000).optional(),
+    t: z.enum(['m', 'd', 'u', 'w', 'k', 'text', 'clip']), x: z.number().int().optional(), y: z.number().int().optional(), b: z.number().int().optional(),
+    dx: z.number().int().optional(), dy: z.number().int().optional(), c: z.string().max(40).optional(), down: z.boolean().optional(), s: z.string().max(100_000).optional(),
+    d: z.number().int().min(0).max(200).optional(), paste: z.boolean().optional(),
   })).max(500).optional(),
   key: z.boolean().optional(), quality: z.number().int().min(10).max(95).optional(), scale: z.union([z.literal(1), z.literal(2)]).optional(),
+  screen: z.number().int().min(0).max(32).optional(), sync: z.boolean().optional(),
 });
 
 remoteRouter.post('/:id/s/:sid/input', requireAuth, (req: Request, res: Response, next: NextFunction) => {
@@ -377,12 +452,18 @@ remoteRouter.post('/:id/s/:sid/input', requireAuth, (req: Request, res: Response
         s.control = true;
         void auditLog(s.userId, 'device.remote.control', 'device', s.deviceId, s.ip, { device: s.deviceName }).catch(() => undefined);
       }
-      s.events.push(...b.events);
+      for (const e of b.events) {
+        if (e.t === 'clip') void auditLog(s.userId, 'device.remote.clipboard', 'device', s.deviceId, s.ip, { device: s.deviceName, dir: e.paste ? 'paste' : 'to-device', bytes: Buffer.byteLength(e.s ?? '') }).catch(() => undefined);
+      }
+      // the Browser (NAS) has no clipboard bridge: pasted text is typed there
+      s.events.push(...b.events.map((e) => (s.nas && e.t === 'clip' ? { t: 'text', s: e.s } : e)));
       if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
     }
     if (b.key) s.wantKey = true;
     if (b.quality && b.quality !== s.quality) { s.quality = b.quality; s.ctlDirty = true; }
     if (b.scale && b.scale !== s.scale) { s.scale = b.scale; s.ctlDirty = true; }
+    if (b.screen !== undefined && b.screen !== (s.screen ?? 0)) { s.screen = b.screen; s.ctlDirty = true; }
+    if (b.sync !== undefined && b.sync !== !!s.sync) { s.sync = b.sync; s.ctlDirty = true; }
     flushWaiter(s);
     res.json({ ok: true });
   } catch (err) { next(err); }

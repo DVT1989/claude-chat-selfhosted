@@ -19,7 +19,7 @@ export default function UserAvatar({ size = 'sm', user: userProp }: Props) {
   const storeUser = useAuthStore((s) => s.user);
   const user = userProp ?? storeUser;
 
-  const dim = size === 'lg' ? 'w-20 h-20 text-2xl' : size === 'md' ? 'w-9 h-9 text-xs' : 'w-7 h-7 text-[0.6rem]';
+  const dim = size === 'lg' ? 'w-20 h-20 text-2xl' : size === 'md' ? 'w-9 h-9 text-xs' : 'w-7 h-7 text-[12px] leading-none';
   const initial = (user?.name?.[0] ?? user?.email?.[0] ?? 'U').toUpperCase();
   const bg = colorForEmail(user?.email ?? 'default');
 
@@ -34,7 +34,7 @@ export default function UserAvatar({ size = 'sm', user: userProp }: Props) {
 
   return (
     <div
-      className={`${dim} rounded-full flex items-center justify-center shrink-0 font-bold mt-0.5 text-white`}
+      className={`${dim} rounded-full flex items-center justify-center shrink-0 font-bold mt-0.5 text-white ${size === 'sm' ? '!font-semibold' : ''}`}
       style={{ backgroundColor: bg }}
     >
       {initial}

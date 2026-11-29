@@ -5,11 +5,75 @@ import { requireAuth, auditLog } from '../middleware/auth';
 import { encrypt, decrypt } from '../services/crypto';
 import { AppError } from '../middleware/errorHandler';
 import { testConnector } from '../services/connectors';
+import { userForMemoryToken } from '../services/memory';
 
 export const connectorsRouter = Router();
 
-const CONNECTOR_TYPES = ['git', 'github', 'ssh', 'sftp', 'ftp', 'smb', 'python', 'sudo', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud'] as const;
+const CONNECTOR_TYPES = ['git', 'github', 'ssh', 'sftp', 'ftp', 'smb', 'python', 'sudo', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'm365app'] as const;
 type ConnectorType = (typeof CONNECTOR_TYPES)[number];
+
+// ── Own connectors from a normal chat (loopback + memory token). Database work only: no secrets in or out ──
+const claudeConn = Router();
+claudeConn.use(async (req: Request, _res: Response, next) => {
+  try {
+    const addr = req.socket.remoteAddress ?? '';
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(addr)) throw new AppError(403, 'Alleen lokaal bereikbaar');
+    const userId = await userForMemoryToken(String(req.headers['x-memory-token'] ?? ''));
+    if (!userId) throw new AppError(401, 'Token ongeldig of verlopen');
+    (req as Request & { claudeUser?: string }).claudeUser = userId;
+    next();
+  } catch (err) { next(err); }
+});
+const HOST = z.string().trim().regex(/^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/, 'Ongeldige hostnaam of IP-adres');
+const PORT = z.number().int().min(1).max(65535);
+const RDIR = z.string().trim().max(200).regex(/^[A-Za-z0-9_./~-]*$/, 'Ongeldige map');
+/** Per type the only config keys this route may set (host, port, remote folder, share). Everything else gives 400. */
+const MINE_CONFIG: Partial<Record<ConnectorType, z.ZodType<Record<string, unknown>>>> = {
+  ssh: z.object({ host: HOST, port: PORT }).partial().strict(),
+  sftp: z.object({ host: HOST, port: PORT, dir: RDIR }).partial().strict(),
+  ftp: z.object({ host: HOST, port: PORT, dir: RDIR }).partial().strict(),
+  smb: z.object({ host: HOST, share: z.string().trim().min(1).max(80).regex(/^[A-Za-z0-9_.$-]+$/, 'Ongeldige share') }).partial().strict(),
+};
+const MINE_CONN_NAME = z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f\x7f`]+$/, 'Geen regeleinden, stuurtekens of backticks');
+const minePatch = z.object({ name: MINE_CONN_NAME, config: z.record(z.string(), z.unknown()), is_active: z.boolean() }).partial().strict()
+  .refine((b) => Object.keys(b).length > 0, 'Geef minstens een veld mee');
+interface MineConn { id: string; name: string; type: ConnectorType; config: Record<string, unknown>; is_active: boolean; test_status: string | null }
+/** Only the allowlisted config keys leave the API (never credentials, credentials_enc or other config). */
+const mineOut = (r: MineConn) => {
+  const keys = Object.keys((MINE_CONFIG[r.type] as z.ZodObject<z.ZodRawShape> | undefined)?.shape ?? {});
+  return { id: r.id, name: r.name, type: r.type, is_active: r.is_active, test_status: r.test_status, config: Object.fromEntries(keys.filter((k) => k in (r.config ?? {})).map((k) => [k, r.config[k]])) };
+};
+const MINE_SQL = 'SELECT id, name, type, config, is_active, test_status FROM connectors WHERE user_id = $1';
+claudeConn.get('/mine', async (req, res, next) => {
+  try {
+    const r = await query<MineConn>(`${MINE_SQL} ORDER BY created_at`, [(req as Request & { claudeUser?: string }).claudeUser]);
+    res.json({ connectors: r.rows.map(mineOut), editable_config: Object.fromEntries(Object.entries(MINE_CONFIG).map(([t, z2]) => [t, Object.keys((z2 as z.ZodObject<z.ZodRawShape>).shape)])) });
+  } catch (err) { next(err); }
+});
+claudeConn.patch('/mine/:id', async (req, res, next) => {
+  try {
+    const userId = (req as Request & { claudeUser?: string }).claudeUser!, id = String(req.params.id);
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new AppError(404, 'Koppeling niet gevonden');
+    const b = minePatch.parse(req.body);
+    const cur = (await query<MineConn>(`${MINE_SQL} AND id = $2`, [userId, id])).rows[0];
+    if (!cur) throw new AppError(404, 'Koppeling niet gevonden');
+    let cfg: Record<string, unknown> | undefined;
+    if (b.config !== undefined) {
+      const schema = MINE_CONFIG[cur.type];
+      if (!schema) throw new AppError(400, `Config van type ${cur.type} is hier niet aan te passen`);
+      cfg = schema.parse(b.config);
+    }
+    const before = mineOut(cur);
+    await query(
+      `UPDATE connectors SET name = COALESCE($3, name), is_active = COALESCE($4, is_active), config = config || COALESCE($5::jsonb, '{}'::jsonb), updated_at = now()
+       WHERE id = $1 AND user_id = $2`,
+      [id, userId, b.name ?? null, b.is_active ?? null, cfg ? JSON.stringify(cfg) : null]);
+    const after = mineOut((await query<MineConn>(`${MINE_SQL} AND id = $2`, [userId, id])).rows[0]);
+    await auditLog(userId, 'connector.update', 'connector', id, '', { via: 'chat', type: cur.type, before, after });
+    res.json({ connector: after, before });
+  } catch (err) { next(err); }
+});
+connectorsRouter.use('/claude', claudeConn);
 
 // ── All routes below require authentication ──────────────────────────────────
 connectorsRouter.use(requireAuth);
@@ -52,6 +116,7 @@ connectorsRouter.post('/', async (req: Request, res: Response, next) => {
   try {
     const body = connectorSchema.parse(req.body);
     if (body.type === 'google-search-console') throw new AppError(400, 'Deze koppeling maak je met Inloggen met Google');
+    if (body.type === 'outlook') throw new AppError(400, 'Outlook.com koppel je met Inloggen met Microsoft (Instellingen > E-mail)');
 
     body.config = await cleanConfig(req.user!.userId, body.config);
     const credEnc = body.credentials

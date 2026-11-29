@@ -2,9 +2,9 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { useTranslations } from '@/lib/i18n';
-import { claudeAuth, models as modelsApi } from '@/lib/api';
+import { claudeAuth } from '@/lib/api';
 import ClaudeAccounts from '@/components/ClaudeAccounts';
-import { useAuthStore } from '@/lib/store';
+import { PfHead } from '@/components/settings/ui';
 
 type AuthStatus = 'authenticated' | 'not_configured' | 'error' | 'loading';
 
@@ -17,24 +17,6 @@ export default function ClaudeCodeSettings() {
   const [submitting, setSubmitting] = useState(false);
   const [msg, setMsg] = useState('');
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const user = useAuthStore((s) => s.user);
-  const isAdmin = user?.role === 'admin';
-  const [refreshingModels, setRefreshingModels] = useState(false);
-  const [modelsMsg, setModelsMsg] = useState('');
-
-  async function handleRefreshModels() {
-    setRefreshingModels(true);
-    setModelsMsg('');
-    try {
-      const res = await modelsApi.refresh();
-      setModelsMsg(`Lijst bijgewerkt — ${res.count} versies gevonden`);
-    } catch (err) {
-      setModelsMsg(`Fout: ${(err as Error).message}`);
-    } finally {
-      setRefreshingModels(false);
-    }
-  }
 
   async function loadStatus() {
     try {
@@ -107,60 +89,31 @@ export default function ClaudeCodeSettings() {
     }
   }
 
-  async function handleLogout() {
-    if (!confirm(t('disconnectConfirm'))) return;
-    stopPolling();
-    try {
-      await claudeAuth.logout();
-      setStatus('not_configured');
-      setAuthUrl(null);
-      setMsg('✓ Uitgelogd');
-    } catch (err) {
-      setMsg(`✗ ${(err as Error).message}`);
-    }
-  }
-
   return (
     <>
-    <div className="space-y-8">
+    <div className="pf space-y-8">
       <section>
-        <h1 className="text-lg font-semibold text-(--text) mb-6">{t('title')}</h1>
+        <PfHead title={t('title')} />
 
+        {status !== 'authenticated' && (
         <div className="bg-(--input) border border-(--border) rounded-card p-5 space-y-5">
 
           {/* Status */}
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-medium text-(--text)">{t('status')}</h3>
-            {status === 'loading' && <span className="text-xs text-(--muted)">Laden…</span>}
-            {status === 'authenticated' && (
-              <span className="text-xs bg-green-500/15 text-green-400 border border-green-500/30 px-2 py-0.5 rounded-full font-medium">
-                {t('authenticated')}
-              </span>
-            )}
+            {status === 'loading' && <span className="text-[12px] leading-4 text-(--muted)">Laden…</span>}
             {(status === 'not_configured' || status === 'error') && (
-              <span className="text-xs bg-(--border) text-(--muted) border border-(--border) px-2 py-0.5 rounded-full">
+              <span className="pf-pill">
                 {t('notAuthenticated')}
               </span>
             )}
           </div>
 
-          {/* Authenticated */}
-          {status === 'authenticated' && !authUrl && (
-            <div className="space-y-3">
-              <button onClick={handleLogout}
-                className="text-sm text-red-400 hover:text-red-300 px-3 py-1.5 rounded-lg
-                           border border-red-500/30 hover:border-red-500 transition-colors">
-                {t('disconnect')}
-              </button>
-            </div>
-          )}
-
           {/* Not configured — login button */}
           {(status === 'not_configured' || status === 'error') && !authUrl && (
             <div className="space-y-3">
               <button onClick={handleStart} disabled={starting}
-                className="bg-(--accent-strong) hover:brightness-110 disabled:opacity-50 text-white
-                           text-sm font-medium px-5 py-2.5 rounded-lg transition-colors">
+                className="pf-btn pri">
                 {starting ? 'Bezig…' : t('connect')}
               </button>
             </div>
@@ -171,19 +124,19 @@ export default function ClaudeCodeSettings() {
             <div className="space-y-4">
               {/* Step 1 */}
               <div className="flex gap-3">
-                <span className="shrink-0 w-6 h-6 rounded-full bg-(--accent-strong) text-white text-xs flex items-center justify-center font-medium">1</span>
+                <span className="shrink-0 w-6 h-6 rounded-full bg-(--accent-strong) text-white text-[12px] leading-4 flex items-center justify-center font-medium">1</span>
                 <div className="flex-1 min-w-0 space-y-2">
                   <p className="text-sm text-(--text) break-words">
                     Open de link en log in met je claude.ai account.
                   </p>
-                  <p className="text-xs text-(--muted) break-words">
+                  <p className="text-[12px] leading-4 text-(--muted) break-words">
                     Krijg je een mail van Claude? Open de link daarin en vul de verificatiecode in op het claude.ai-tabblad dat je net opende, niet hier. Kies niet 'Log in plaats daarvan hier in'.
                   </p>
                   <a
                     href={authUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs bg-(--accent-strong) hover:brightness-110
+                    className="inline-flex items-center gap-1.5 text-[12px] leading-4 bg-(--accent-strong) hover:brightness-110
                                text-white px-3 py-1.5 min-h-10 sm:min-h-0 rounded-lg transition-colors"
                   >
                     Inloggen bij Claude ↗
@@ -193,7 +146,7 @@ export default function ClaudeCodeSettings() {
 
               {/* Step 2 */}
               <div className="flex gap-3">
-                <span className="shrink-0 w-6 h-6 rounded-full bg-(--border) text-(--muted) text-xs flex items-center justify-center font-medium">2</span>
+                <span className="shrink-0 w-6 h-6 rounded-full bg-(--border) text-(--muted) text-[12px] leading-4 flex items-center justify-center font-medium">2</span>
                 <div className="flex-1 min-w-0 space-y-2">
                   <p className="text-sm text-(--text) break-words">
                     Klik daarna op claude.ai op Authorize. Je krijgt dan een lange code met een # erin: kopieer die en plak hem hieronder.
@@ -212,8 +165,7 @@ export default function ClaudeCodeSettings() {
                     <button
                       onClick={handleSubmitCode}
                       disabled={submitting || !manualCode.trim()}
-                      className="bg-(--accent-strong) hover:brightness-110 disabled:opacity-50 text-white
-                                 text-sm px-4 py-2 rounded-lg transition-colors w-full sm:w-auto sm:shrink-0 min-h-11 sm:min-h-0">
+                      className="pf-btn pri pf-t32 w-full sm:w-auto sm:shrink-0">
                       {submitting ? 'Bezig…' : 'Bevestigen'}
                     </button>
                   </div>
@@ -223,7 +175,7 @@ export default function ClaudeCodeSettings() {
           )}
 
           {msg && (
-            <p className={`text-xs ${msg.startsWith('✓') ? 'text-green-400' : 'text-red-400'}`}>
+            <p className={`text-[12px] leading-4 ${msg.startsWith('✓') ? 'text-(--ok)' : 'text-(--bad)'}`}>
               {msg}
             </p>
           )}
@@ -231,41 +183,19 @@ export default function ClaudeCodeSettings() {
           {/* Retry button when auth is in progress */}
           {authUrl && (
             <button onClick={handleStart} disabled={starting}
-              className="text-xs text-(--muted) hover:text-(--text) transition-colors py-2 sm:py-0">
+              className="pf-btn link pf-t32">
               ↺ Opnieuw beginnen
             </button>
           )}
         </div>
+        )}
       </section>
 
     </div>
 
 
-      {status === 'authenticated' && <ClaudeAccounts />}
+      {status === 'authenticated' && <ClaudeAccounts onEmpty={() => void loadStatus()} />}
 
-      {isAdmin && (
-        <section className="mt-8">
-          <h2 className="text-xl font-semibold text-(--text) mb-4">Beschikbare modellen</h2>
-          <div className="bg-(--input) border border-(--border) rounded-card p-5 flex items-center justify-between gap-4">
-            <div className="space-y-1 min-w-0">
-              <p className="text-sm font-medium text-(--text)">Lijst verversen</p>
-              <p className="text-xs text-(--muted)">Na een Claude Code update</p>
-              {modelsMsg && (
-                <p className={`text-xs mt-1 ${modelsMsg.startsWith('Fout') ? 'text-red-400' : 'text-green-400'}`}>
-                  {modelsMsg}
-                </p>
-              )}
-            </div>
-            <button
-              onClick={handleRefreshModels}
-              disabled={refreshingModels}
-              className="shrink-0 bg-(--accent-strong) hover:opacity-90 disabled:opacity-50 text-white text-sm font-medium px-5 py-2 rounded-control transition-opacity whitespace-nowrap"
-            >
-              {refreshingModels ? 'Scannen…' : 'Nu verversen'}
-            </button>
-          </div>
-        </section>
-      )}
 
     </>
   );

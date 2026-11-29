@@ -246,7 +246,7 @@ export default function TaskWizard({ agents, initial, preset, onSaved, onCancel 
                     <div className="flex items-center gap-3 p-4">
                       <AgentAvatar name={newAgent.name} color={newAgent.color} className="w-11 h-11 text-base" />
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-semibold" style={{ color: newAgent.color }}>{newAgent.name} <span className="text-xs font-normal text-(--muted)">nieuwe agent</span></p>
+                        <p className="text-sm font-semibold ag-ink" style={{ ['--ag' as string]: newAgent.color }}>{newAgent.name} <span className="text-xs font-normal text-(--muted)">nieuwe agent</span></p>
                         <p className="text-xs text-(--muted)">{newAgent.description}</p>
                       </div>
                     </div>

@@ -26,6 +26,7 @@ export default function ViewportSync() {
     let frame = 0;
     let lastKb: boolean | null = null;
     let lastH = '';
+    let focusAt = 0;
 
     const apply = () => {
       cancelAnimationFrame(frame);
@@ -36,7 +37,12 @@ export default function ViewportSync() {
         const active = document.activeElement;
         const editing = !!active && active.matches(EDITABLE);
         const shrunk = tallest[o] - h > 120;
-        const kb = editing || shrunk;
+        // a focused field only counts while the keyboard is still animating in; after that the
+        // viewport must really be smaller (iOS keeps focus when you leave and return to the PWA
+        // with the keyboard gone, which otherwise left kb-open set and the tab bar hidden)
+        // and the keyboard can only be open while a field has focus: without one, a smaller
+        // viewport (toolbar, stale tallest) must never keep kb-open and --app-h set
+        const kb = editing && (shrunk || Date.now() - focusAt < 1000);
         // only write what changed: anything set on <html> makes the browser restyle the whole page
         if (kb !== lastKb) { lastKb = kb; root.classList.toggle('kb-open', kb); }
         const nh = kb ? `${Math.round(h)}px` : '';
@@ -50,21 +56,39 @@ export default function ViewportSync() {
     };
 
     // The keyboard animates in: re-measure a few times after focus changes
-    const settle = () => { apply(); setTimeout(apply, 150); setTimeout(apply, 400); setTimeout(apply, 800); };
+    const settle = () => { apply(); setTimeout(apply, 150); setTimeout(apply, 400); setTimeout(apply, 800); setTimeout(apply, 1100); };
+    const onFocusIn = () => { focusAt = Date.now(); settle(); };
 
     apply();
     vv.addEventListener('resize', apply);
     vv.addEventListener('scroll', apply);
     window.addEventListener('resize', apply);
-    document.addEventListener('focusin', settle);
+    document.addEventListener('focusin', onFocusIn);
     document.addEventListener('focusout', settle);
+    // Returning to the PWA with the keyboard gone: iOS fires no resize, so re-measure (and again once it settles)
+    const resync = () => {
+      if (document.visibilityState === 'hidden') return;
+      focusAt = 0;
+      settle();
+      // iOS keeps the field focused but the keyboard is gone: drop focus so kb-open and --app-h reset
+      setTimeout(() => {
+        const a = document.activeElement as HTMLElement | null;
+        if (a && a.matches(EDITABLE) && tallest[orientation()] - vv.height <= 120) a.blur();
+      }, 500);
+    };
+    document.addEventListener('visibilitychange', resync);
+    window.addEventListener('pageshow', resync);
+    window.addEventListener('focus', resync);
     return () => {
       cancelAnimationFrame(frame);
       vv.removeEventListener('resize', apply);
       vv.removeEventListener('scroll', apply);
       window.removeEventListener('resize', apply);
-      document.removeEventListener('focusin', settle);
+      document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', settle);
+      document.removeEventListener('visibilitychange', resync);
+      window.removeEventListener('pageshow', resync);
+      window.removeEventListener('focus', resync);
       root.classList.remove('kb-open');
       root.style.removeProperty('--app-h');
     };

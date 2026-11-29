@@ -15,6 +15,11 @@ export const DEFAULT_BUDGET = 9000;
 export const MIN_BUDGET = 2000;
 export const MAX_BUDGET = 40000;
 
+/** Flat reserve for the fixed part of the CLAUDE.md (rules, connector blocks); not measured per run. */
+export const FIXED_RESERVE = 3000;
+/** Tokens left for lessons + memory core: the budget minus the fixed reserve, never below MIN_BUDGET. */
+export const variableBudget = (budget: number) => Math.max(MIN_BUDGET, budget - FIXED_RESERVE);
+
 export const estimateTokens = (chars: number) => Math.ceil(chars / CHARS_PER_TOKEN);
 
 export async function ensureContextSchema(): Promise<void> {

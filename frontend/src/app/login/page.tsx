@@ -143,7 +143,7 @@ function LoginForm() {
         <label className="flex items-center justify-between gap-3 py-1 cursor-pointer select-none">
           <span>
             <span className="block text-sm text-(--text)">{t('remember')}</span>
-            <span className="block text-xs text-(--muted)">90 dagen ingelogd blijven op dit apparaat</span>
+            <span className="block text-xs text-(--muted)">{t('rememberHint')}</span>
           </span>
           <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="ios-switch" />
         </label>

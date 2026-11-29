@@ -8,13 +8,24 @@ package main
 // the top as a small circle and unfolds with a spring, morphs when Claude takes over ("Claude",
 // "werkt mee"), folds away at the end. It can be dragged aside and stays there for the session.
 // It is not excluded from screen capture (excluded windows flicker on every capture), so the
-// operator sees exactly what the person at the PC sees.
+// operator sees exactly what the person at the PC sees. When several people watch, their photos stand
+// side by side, overlapping, each with a ring in the island colour ("+N" beyond three); someone who
+// stops shrinks and fades out while the others slide together.
+//
+// Window: a layered window with per-pixel alpha (UpdateLayeredWindowIndirect), so the outline is
+// anti-aliased. It is only re-uploaded when something changes (animations, a new watcher); the
+// breathing dot updates just its own small dirty rectangle, like the old plain window repainted only
+// the dot. A file "pill-plain" next to the agent switches back to the plain window with a region.
 
 import (
+	"bytes"
 	"image"
 	"log"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,18 +61,38 @@ var (
 	pSetCursor       = modUser32.NewProc("SetCursor")
 	pGetWindowRect   = modUser32.NewProc("GetWindowRect")
 	pGetCursorPosB   = modUser32.NewProc("GetCursorPos")
+	pULWIndirect     = modUser32.NewProc("UpdateLayeredWindowIndirect")
+	pGetDpiForWindow = modUser32.NewProc("GetDpiForWindow")
+	pSysParamsInfo   = modUser32.NewProc("SystemParametersInfoW")
 )
 
 // sizes in px at 100 % (scaled by DPI)
 const (
 	islandH    = 64
-	islandHC   = 40 // compact height
+	islandHC   = 44 // compact height
 	islandTop  = 10
 	islandIn   = 10 // inset of the avatar and the button
+	islandInC  = 6  // inset of the avatar when compact
 	islandAv   = 44
 	islandGap  = 12
 	islandMinW = 300
+
+	stackMax = 3    // photos shown; beyond that "+N"
+	crewIn   = 0.28 // s, a photo arriving: fade + scale 0.8..1, ease-out cubic (Designer)
+	crewOut  = 0.20 // s, a photo leaving: fade + scale, ease-in cubic
+	crewMove = 0.28 // s, the others sliding along, ease-out cubic
 )
+
+// member: one person on the island (a watcher), or the operator of this session for older servers.
+type member struct {
+	id, name, initials string
+	accent             [3]byte
+	src                *image.RGBA // photo, square, pre-scaled once
+	img                *image.RGBA // photo or initials at the size last drawn
+	p, want            float64     // presence 0..1 (linear) and where it is going
+	s                  float64     // slide 0..1 (linear): the place it takes in the row
+	asked              bool        // photo requested
+}
 
 type banner struct {
 	mu       sync.Mutex
@@ -70,9 +101,8 @@ type banner struct {
 	name     string
 	claudeAt time.Time
 	done     chan struct{}
-	accent   [3]byte
-	initials string
-	avatar   []byte
+	self     *member   // the operator of this session (name, accent, initials, photo)
+	crew     []*member // everyone watching, from the server (newer servers); empty: self only
 	onHangup func()
 	// UI thread only
 	scale       float64
@@ -82,8 +112,11 @@ type banner struct {
 	curW        int
 	anim        bannerAnim
 	closing     bool
-	avImg       *image.RGBA
 	claudeAv    *image.RGBA
+	layered     bool      // layered window with per-pixel alpha (default)
+	useTarget   bool      // measuring the end layout: photos at their final presence
+	crewAt      time.Time // last crew animation step
+	reduced     bool      // Windows animations off: photos come and go at once
 	pulseT0     time.Time
 	hoverBtn    bool      // mouse over the red button
 	hover       bool      // mouse over the island: it opens
@@ -110,7 +143,7 @@ type bannerAnim struct {
 }
 
 func startBanner() *banner {
-	b := &banner{scale: 1, name: "Beheerder", done: make(chan struct{})}
+	b := &banner{scale: 1, name: "Beheerder", done: make(chan struct{}), self: &member{p: 1, want: 1}}
 	ready := make(chan struct{}, 1)
 	go b.loop(ready)
 	select {
@@ -145,18 +178,165 @@ func (b *banner) set(on bool, name string) {
 
 // look: accent colour and initials of the operator, and the photo when there is one
 func (b *banner) look(accent, initials string, avatar []byte) {
+	var src *image.RGBA
+	if avatar != nil {
+		src = decodePhoto(avatar)
+	}
 	b.mu.Lock()
 	if c, ok := parseHex(accent); ok {
-		b.accent = c
+		b.self.accent = c
 	}
 	if initials != "" {
-		b.initials = initials
+		b.self.initials = initials
 	}
-	if avatar != nil {
-		b.avatar = avatar
-		b.avImg = nil
+	if src != nil {
+		b.self.src, b.self.img = src, nil
 	}
 	b.mu.Unlock()
+	if src != nil {
+		b.post()
+	}
+}
+
+// viewers: everyone who watches now (oldest first), from every control reply of a newer server.
+// Returns the ids whose photo should be fetched (once each).
+func (b *banner) viewers(list []viewer) []string {
+	b.mu.Lock()
+	first := len(b.crew) == 0
+	keep := map[string]bool{}
+	var need []string
+	changed := false
+	for _, v := range list {
+		if v.ID == "" || keep[v.ID] {
+			continue
+		}
+		keep[v.ID] = true
+		var m *member
+		for _, x := range b.crew {
+			if x.id == v.ID {
+				m = x
+			}
+		}
+		if m == nil {
+			m = &member{id: v.ID}
+			if first {
+				m.p, m.s = 1, 1 // the first list arrives with the island itself
+			}
+			b.crew = append(b.crew, m)
+			changed = true
+		}
+		if m.want != 1 || m.name != v.Name || m.initials != v.Initials {
+			changed = true
+		}
+		m.want, m.name, m.initials = 1, v.Name, v.Initials
+		if c, ok := parseHex(v.Accent); ok && c != m.accent {
+			m.accent, m.img, changed = c, nil, true
+		}
+		if v.Avatar && !m.asked {
+			m.asked = true
+			need = append(need, v.ID)
+		}
+	}
+	for _, m := range b.crew {
+		if !keep[m.id] && m.want != 0 {
+			m.want, changed = 0, true
+		}
+	}
+	b.mu.Unlock()
+	if changed {
+		b.post()
+	}
+	return need
+}
+
+// viewerAvatar: a watcher's photo arrived
+func (b *banner) viewerAvatar(id string, data []byte) {
+	src := decodePhoto(data)
+	if src == nil {
+		return
+	}
+	b.mu.Lock()
+	for _, m := range b.crew {
+		if m.id == id {
+			m.src, m.img = src, nil
+		}
+	}
+	b.mu.Unlock()
+	b.post()
+}
+
+// people: who is on the island (caller holds mu)
+func (b *banner) people() []*member {
+	if len(b.crew) > 0 {
+		return b.crew
+	}
+	return []*member{b.self}
+}
+
+// crewLabel: the name line and the small line for the people who stay (caller holds mu)
+func (b *banner) crewLabel() (string, bool) {
+	var names []string
+	for _, m := range b.crew {
+		if m.want == 1 && m.name != "" {
+			names = append(names, m.name)
+		}
+	}
+	switch len(names) {
+	case 0:
+		return b.name, false
+	case 1:
+		return names[0], false
+	case 2:
+		return names[0] + " en " + names[1], true
+	}
+	return names[0] + " en " + strconv.Itoa(len(names)-1) + " anderen", true
+}
+
+// crewTick: photos coming or going, one animation step (UI thread, timer 4)
+func (b *banner) crewTick(hwnd uintptr) {
+	now := time.Now()
+	dt := now.Sub(b.crewAt).Seconds()
+	if b.crewAt.IsZero() || dt > 0.1 {
+		dt = 0.016
+	}
+	b.crewAt = now
+	moving := false
+	b.mu.Lock()
+	keep := b.crew[:0]
+	for _, m := range b.crew {
+		step, slide := dt/crewIn, dt/crewMove
+		if m.want < m.p {
+			step = dt / crewOut
+		}
+		if b.reduced {
+			step, slide = 1, 1
+		}
+		m.p = toward(m.p, m.want, step)
+		m.s = toward(m.s, m.want, slide)
+		if m.p != m.want || m.s != m.want {
+			moving = true
+		}
+		if m.p > 0 || m.s > 0 || m.want > 0 {
+			keep = append(keep, m)
+		}
+	}
+	for i := len(keep); i < len(b.crew); i++ {
+		b.crew[i] = nil
+	}
+	b.crew = keep
+	b.mu.Unlock()
+	if !moving {
+		pKillTimer.Call(hwnd, 4)
+		b.crewAt = time.Time{}
+	}
+	if b.anim.kind != "" || !b.shownOn || b.shownText == "" {
+		return // a running animation draws the photos along
+	}
+	w := b.naturalNow(b.shownText, b.compact)
+	img := b.render(b.shownText, w, b.curH, b.compact, 1, 1)
+	x, y := b.pos(w)
+	b.present(hwnd, img, x, y, true, false)
+	b.curW = w
 }
 
 // hangup: called (once) when the person at the PC clicks the red button
@@ -215,12 +395,24 @@ func (b *banner) target() string {
 	if time.Since(b.claudeAt) < 4*time.Second {
 		return "claude"
 	}
-	return "user:" + b.name
+	label, many := b.crewLabel()
+	if many {
+		return "users:" + label
+	}
+	return "user:" + label
 }
 
 func (b *banner) px(v float64) int { return int(math.Round(v * b.scale)) }
 
+// natural: width of the island once the photos have arrived or left
 func (b *banner) natural(text string, compact bool) int {
+	b.useTarget = true
+	defer func() { b.useTarget = false }()
+	return b.naturalNow(text, compact)
+}
+
+// naturalNow: width of the island with the photos where they are now
+func (b *banner) naturalNow(text string, compact bool) int {
 	img := b.render(text, 0, 0, compact, 1, 1)
 	if img == nil {
 		return b.px(islandMinW)
@@ -361,15 +553,51 @@ func (b *banner) pulse(hwnd uintptr) {
 	b.present(hwnd, img, 0, 0, false, true)
 }
 
-// present shows a new picture. A plain top-most window with a rounded region (no layered window:
-// re-uploading a layered window made it blink on some PCs). move: new position and size (animations);
-// dotOnly: repaint just the dot (the rest of the island is not touched between animations).
+// present shows a new picture. move: new position and size (animations); dotOnly: update just the
+// dot (the rest of the island is not touched between animations).
+// Layered: one UpdateLayeredWindowIndirect call per change, with a dirty rectangle for the dot.
+// Plain (fallback): a top-most window with a rounded region, repainted via WM_PAINT.
 func (b *banner) present(hwnd uintptr, img *pillImg, x, y int, move, dotOnly bool) {
 	if img == nil {
 		return
 	}
 	old := b.img
 	b.img = img
+	if b.layered {
+		pt := struct{ X, Y int32 }{int32(x), int32(y)}
+		size := struct{ CX, CY int32 }{int32(img.w), int32(img.h)}
+		src := struct{ X, Y int32 }{}
+		blend := uint32(0) | uint32(255)<<16 | uint32(1)<<24 // AC_SRC_OVER, opaque, AC_SRC_ALPHA
+		info := struct {
+			Size     uint32
+			HdcDst   uintptr
+			PptDst   uintptr
+			Psize    uintptr
+			HdcSrc   uintptr
+			PptSrc   uintptr
+			CrKey    uint32
+			Pblend   uintptr
+			Flags    uint32
+			PrcDirty uintptr
+		}{HdcSrc: img.dc, PptSrc: uintptr(unsafe.Pointer(&src)), Psize: uintptr(unsafe.Pointer(&size)), Pblend: uintptr(unsafe.Pointer(&blend)), Flags: 2} // ULW_ALPHA
+		info.Size = uint32(unsafe.Sizeof(info))
+		if move {
+			info.PptDst = uintptr(unsafe.Pointer(&pt))
+		}
+		if dotOnly && !move {
+			info.PrcDirty = uintptr(unsafe.Pointer(&b.dotRect))
+		}
+		if r, _, _ := pULWIndirect.Call(hwnd, uintptr(unsafe.Pointer(&info))); r == 0 {
+			// older Windows: the plain call (whole picture)
+			var ppt uintptr
+			if move {
+				ppt = uintptr(unsafe.Pointer(&pt))
+			}
+			pUpdateLayeredWindow.Call(hwnd, 0, ppt, uintptr(unsafe.Pointer(&size)), img.dc, uintptr(unsafe.Pointer(&src)), 0, uintptr(unsafe.Pointer(&blend)), 2)
+		}
+		old.free()
+		return
+	}
 	if move {
 		const noZOrder, noActivate, noRedraw = 0x0004, 0x0010, 0x0008
 		pSetWindowPosB.Call(hwnd, 0, uintptr(int32(x)), uintptr(int32(y)), uintptr(img.w), uintptr(img.h), noZOrder|noActivate|noRedraw)
@@ -417,6 +645,19 @@ func (b *banner) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	switch msg {
 	case wmBanner:
 		b.update(hwnd)
+		pSetTimer.Call(hwnd, 4, 15, 0) // photos come and go (stops itself when settled)
+		return 0
+	case 0x02E0: // WM_DPICHANGED: dragged to a screen with another scale
+		if dpi := float64(wp & 0xFFFF); dpi >= 96 && dpi/96 != b.scale {
+			b.scale = dpi / 96
+			if b.shownOn && b.anim.kind == "" && b.shownText != "" {
+				h := b.px(islandH)
+				if b.compact {
+					h = b.px(islandHC)
+				}
+				b.startAnim(hwnd, bannerAnim{kind: "size", fromW: b.curW, toW: b.natural(b.shownText, b.compact), fromH: b.curH, toH: h, compact: b.compact, text: b.shownText})
+			}
+		}
 		return 0
 	case 0x000F: // WM_PAINT
 		b.paint(hwnd)
@@ -429,6 +670,8 @@ func (b *banner) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 			b.frame(hwnd)
 		case 3:
 			b.pulse(hwnd)
+		case 4:
+			b.crewTick(hwnd)
 		default:
 			b.checkHover(hwnd)
 			b.update(hwnd)
@@ -511,22 +754,20 @@ func (b *banner) wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	return r
 }
 
-type circle struct {
-	cx, cy, r float64
-	img       *image.RGBA // nil: take what GDI drew there
-	x0, y0    int
+// slot: one photo place on the island
+type slot struct {
+	img *image.RGBA
+	e   float64 // eased presence (opacity, scale)
+	sl  float64 // eased place in the row
 }
 
-// render: the island at width w (0 = natural); content fades photo, text and button; dotA = dot opacity
+// render: the island at width w (0 = natural); content fades photos, text and button; dotA = dot opacity
 func (b *banner) render(text string, width, height int, compact bool, content, dotA float64) *pillImg {
-	b.mu.Lock()
-	accent, initials, avatar := b.accent, b.initials, b.avatar
-	b.mu.Unlock()
-	if accent == ([3]byte{}) {
-		accent = [3]byte{0xCC, 0x78, 0x5C}
-	}
 	claude := text == "claude"
 	name, small, dot := strings.TrimPrefix(text, "user:"), "kijkt mee", rgbDotUser
+	if strings.HasPrefix(text, "users:") {
+		name, small = strings.TrimPrefix(text, "users:"), "kijken mee"
+	}
 	if claude {
 		name, small, dot = "Claude", "werkt mee", rgbClaude
 	}
@@ -538,20 +779,84 @@ func (b *banner) render(text string, width, height int, compact bool, content, d
 		}
 	}
 	// inset and photo size follow the height, so a growing island grows its photo along
-	in := h * islandIn / islandH
+	hF, hC := float64(b.px(islandH)), float64(b.px(islandHC))
+	inF, inC := float64(islandIn)*b.scale, float64(islandInC)*b.scale
+	inf := inC + (float64(h)-hC)*(inF-inC)/(hF-hC)
+	inf = math.Max(math.Min(inC, inF), math.Min(math.Max(inC, inF), inf))
+	in := int(math.Round(inf))
 	av, gap := h-2*in, b.px(islandGap)
-	var avImg *image.RGBA
+	if av < 2 {
+		av = 2
+	}
+
+	b.mu.Lock()
+	accent := b.self.accent
+	if accent == ([3]byte{}) {
+		accent = [3]byte{0xCC, 0x78, 0x5C}
+	}
+	base := [3]byte{0x05, 0x04, 0x07}
+	bg := [3]byte{}
+	for i := range bg {
+		bg[i] = byte(float64(base[i])*0.9 + float64(accent[i])*0.1)
+	}
+	var slots []slot
 	if claude {
 		if b.claudeAv == nil || b.claudeAv.Rect.Dx() != av {
 			b.claudeAv = claudeMark(av)
 		}
-		avImg = b.claudeAv
-	} else if avatar != nil {
-		if b.avImg == nil || b.avImg.Rect.Dx() != av {
-			b.avImg = decodeAvatar(avatar, av)
+		slots = []slot{{b.claudeAv, 1, 1}}
+	} else {
+		ppl := b.people()
+		for i, m := range ppl {
+			if i == stackMax && len(ppl) > stackMax {
+				// "+N" for the rest, on a lightly lighter disc
+				n, e, sl := 0, 0.0, 0.0
+				for _, r := range ppl[stackMax:] {
+					if r.want == 1 {
+						n++
+					}
+					e = math.Max(e, b.presence(r))
+					sl = math.Max(sl, b.slide(r))
+				}
+				if n == 0 {
+					n = 1
+				}
+				chip := [3]byte{}
+				for k := range chip {
+					chip[k] = byte(float64(bg[k]) + (255-float64(bg[k]))*0.22)
+				}
+				slots = append(slots, slot{textDisc(chip, "+"+strconv.Itoa(n), av, b.px(1)), e, sl})
+				break
+			}
+			if m.img == nil || m.img.Rect.Dx() != av {
+				if m.src != nil {
+					m.img = scaleSquare(m.src, av)
+				} else {
+					c := m.accent
+					if c == ([3]byte{}) {
+						c = accent
+					}
+					ini := m.initials
+					if ini == "" {
+						ini = "?"
+					}
+					m.img = textDisc(c, ini, av, 0)
+				}
+			}
+			slots = append(slots, slot{m.img, b.presence(m), b.slide(m)})
 		}
-		avImg = b.avImg
 	}
+	b.mu.Unlock()
+	es := make([]float64, len(slots))
+	for i, s := range slots {
+		es[i] = s.sl
+	}
+	xs, stackW := stackGeometry(float64(av), float64(av)*stackStep, es)
+	stackWi := int(math.Ceil(stackW - 0.01))
+	if stackWi < av {
+		stackWi = av
+	}
+
 	bigF, smallF := pillFont(b.px(16)), pillFont(b.px(12))
 	sdc, _, _ := pGetDC.Call(0)
 	dc, _, _ := pCreateCompatibleDC.Call(sdc)
@@ -570,21 +875,16 @@ func (b *banner) render(text string, width, height int, compact bool, content, d
 	if sw+dotD+dotGap > textW {
 		textW = sw + dotD + dotGap
 	}
-	natural := in + av + gap + textW + gap*2 + av + in
+	natural := in + stackWi + gap + textW + gap*2 + av + in
 	if natural < b.px(islandMinW) {
 		natural = b.px(islandMinW)
 	}
-	if compact { // photo left, dot right
-		natural = in + av + b.px(14) + dotD + b.px(16)
+	if compact { // photos left, dot right
+		natural = in + stackWi + b.px(14) + dotD + b.px(16)
 	}
 	w, off := natural, 0
 	if width > 0 {
 		w, off = width, (width-natural)/2
-	}
-	base := [3]byte{0x05, 0x04, 0x07}
-	bg := [3]byte{}
-	for i := range bg {
-		bg[i] = byte(float64(base[i])*0.9 + float64(accent[i])*0.1)
 	}
 	bi := bitmapInfoHeader{Size: 40, Width: int32(w), Height: -int32(h), Planes: 1, BitCount: 32}
 	var bits unsafe.Pointer
@@ -608,20 +908,9 @@ func (b *banner) render(text string, width, height int, compact bool, content, d
 	}
 	fill(bg, 0, 0, w, h)
 	pSetBkMode.Call(dc, 1)
-	// avatar on the left
 	axX, axY := in+off, (h-av)/2
-	if avImg == nil {
-		fill(accent, axX, axY, axX+av, axY+av)
-		ini := initials
-		if ini == "" {
-			ini = "?"
-		}
-		f := pillFont(b.px(17))
-		iw, ih := measure(f, ini)
-		out(f, ini, axX+(av-iw)/2, axY+(av-ih)/2, colorWhite)
-	}
 	// two lines: small grey label with the dot, the name large
-	tx := axX + av + gap
+	tx := axX + stackWi + gap
 	block := sh + b.px(1) + bh
 	ty := (h - block) / 2
 	bx, by := off+natural-in-av, (h-av)/2
@@ -636,96 +925,110 @@ func (b *banner) render(text string, width, height int, compact bool, content, d
 			btnCol = rgbHangHov
 		}
 		fill(btnCol, bx, by, bx+av, by+av)
-	}
-	if !compact {
 		icon := pillIconFont(b.px(20))
-		iw, ih := measure(icon, "")
-		out(icon, "", bx+(av-iw)/2, by+(av-ih)/2, colorWhite)
+		iw, ih := measure(icon, "\uE778")
+		out(icon, "\uE778", bx+(av-iw)/2, by+(av-ih)/2, colorWhite)
 	}
 	pGdiFlush.Call()
 
-	pix := unsafe.Slice((*byte)(bits), w*h*4)
-	r := float64(h) / 2
-	rim := math.Max(1, b.scale)
 	dcx, dcy, dr := float64(tx)+float64(dotD)/2, float64(ty)+float64(sh)/2, float64(dotD)/2
 	if compact {
 		dcx, dcy = float64(off+natural-b.px(16))-float64(dotD)/2, float64(h)/2
 	}
 	b.dotRect = [4]int32{int32(dcx-dr) - 2, int32(dcy-dr) - 2, int32(dcx+dr) + 3, int32(dcy+dr) + 3}
-	circles := []circle{
-		{float64(axX) + float64(av)/2, float64(axY) + float64(av)/2, float64(av) / 2, avImg, axX, axY},
+	ring := 0.0
+	if len(slots) > 1 {
+		ring = float64(stackRing) * b.scale
+	}
+	var discs []disc
+	// back to front: the first person lies on top
+	for i := len(slots) - 1; i >= 0; i-- {
+		e := slots[i].e
+		rr := float64(av) / 2 * (0.8 + 0.2*e)
+		discs = append(discs, disc{cx: float64(axX) + xs[i] + float64(av)/2, cy: float64(axY) + float64(av)/2, r: rr, ring: ring, a: e * content, img: slots[i].img})
 	}
 	if !compact {
-		circles = append(circles, circle{float64(bx) + float64(av)/2, float64(by) + float64(av)/2, float64(av) / 2, nil, bx, by})
+		discs = append(discs, disc{cx: float64(bx) + float64(av)/2, cy: float64(by) + float64(av)/2, r: float64(av) / 2, a: content, gdi: true, sq: [4]int{bx, by, bx + av, by + av}})
 	}
-	const ss = 3
-	n := float64(ss * ss)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			var cov, rimCov, dotCov float64
-			var cc [2]float64
-			for sy := 0; sy < ss; sy++ {
-				for sx := 0; sx < ss; sx++ {
-					fx := float64(x) + (float64(sx)+0.5)/ss
-					fy := float64(y) + (float64(sy)+0.5)/ss
-					cx := math.Max(r, math.Min(float64(w)-r, fx))
-					d := r - math.Hypot(fx-cx, fy-r)
-					if d >= 0 {
-						cov++
-						if d < rim {
-							rimCov++
-						}
-					}
-					if math.Hypot(fx-dcx, fy-dcy) <= dr {
-						dotCov++
-					}
-					for i, c := range circles {
-						if math.Hypot(fx-c.cx, fy-c.cy) <= c.r {
-							cc[i]++
-						}
-					}
-				}
-			}
-			o := (y*w + x) * 4
-			if cov == 0 {
-				pix[o], pix[o+1], pix[o+2], pix[o+3] = 0, 0, 0, 0
-				continue
-			}
-			gb, gg, gr := float64(pix[o]), float64(pix[o+1]), float64(pix[o+2]) // what GDI drew
-			pb, pg, pr := float64(bg[2]), float64(bg[1]), float64(bg[0])
-			inSquare := false
-			for i, c := range circles {
-				if x >= c.x0 && x < c.x0+av && y >= c.y0 && y < c.y0+av {
-					inSquare = true
-					if cc[i] > 0 {
-						var ab, ag, ar float64
-						if c.img != nil {
-							col := c.img.RGBAAt(x-c.x0, y-c.y0)
-							ab, ag, ar = float64(col.B), float64(col.G), float64(col.R)
-						} else {
-							ab, ag, ar = gb, gg, gr
-						}
-						t := cc[i] / n * content
-						pb, pg, pr = pb+(ab-pb)*t, pg+(ag-pg)*t, pr+(ar-pr)*t
-					}
-				}
-			}
-			if !inSquare { // text: what GDI drew, faded with content
-				pb, pg, pr = pb+(gb-pb)*content, pg+(gg-pg)*content, pr+(gr-pr)*content
-			}
-			if rimCov > 0 {
-				t := 0.10 * rimCov / cov
-				pb, pg, pr = pb+(255-pb)*t, pg+(255-pg)*t, pr+(255-pr)*t
-			}
-			if dotCov > 0 {
-				t := dotCov / n * content * dotA
-				pb, pg, pr = pb+(float64(dot[2])-pb)*t, pg+(float64(dot[1])-pg)*t, pr+(float64(dot[0])-pr)*t
-			}
-			a := cov / n
-			pix[o], pix[o+1], pix[o+2], pix[o+3] = byte(pb*a), byte(pg*a), byte(pr*a), byte(255*a)
-		}
-	}
+	pix := unsafe.Slice((*byte)(bits), w*h*4)
+	composePill(pix, w, h, bg, math.Max(1, b.scale), content, discs, pillDot{dcx, dcy, dr, dot, content * dotA}, b.layered)
 	return &pillImg{dc: dc, bmp: bmp, old: old, w: w, h: h}
+}
+
+// presence: eased presence of a person (the end state while measuring the target layout); holds mu
+func (b *banner) presence(m *member) float64 {
+	if b.useTarget {
+		return m.want
+	}
+	return easeOut(m.p) // in: ease-out cubic; out (p falling): 1-easeOut(p) runs as ease-in cubic
+}
+
+// slide: eased place of a person in the row; ease-out cubic both ways (Designer)
+func (b *banner) slide(m *member) float64 {
+	if b.useTarget {
+		return m.want
+	}
+	if m.want >= m.s {
+		return easeOut(m.s)
+	}
+	u := 1 - m.s // leaving: the row closes up fast, then settles
+	return 1 - easeOut(u)
+}
+
+func toward(v, to, step float64) float64 {
+	if v < to {
+		return math.Min(to, v+step)
+	}
+	return math.Max(to, v-step)
+}
+
+// textDisc: white text centred on a colour (initials, "+N"), size d, drawn by GDI into its own picture.
+// The round mask comes later, with the island.
+func textDisc(c [3]byte, s string, d, nudge int) *image.RGBA {
+	out := image.NewRGBA(image.Rect(0, 0, d, d))
+	sdc, _, _ := pGetDC.Call(0)
+	dc, _, _ := pCreateCompatibleDC.Call(sdc)
+	pReleaseDC.Call(0, sdc)
+	defer pDeleteDC.Call(dc)
+	bi := bitmapInfoHeader{Size: 40, Width: int32(d), Height: -int32(d), Planes: 1, BitCount: 32}
+	var bits unsafe.Pointer
+	bmp, _, _ := pCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if bmp == 0 {
+		return out
+	}
+	defer pDeleteObject.Call(bmp)
+	old, _, _ := pSelectObject.Call(dc, bmp)
+	defer pSelectObject.Call(dc, old)
+	br, _, _ := pCreateSolidBrush.Call(uintptr(c[0]) | uintptr(c[1])<<8 | uintptr(c[2])<<16)
+	rc := [4]int32{0, 0, int32(d), int32(d)}
+	pFillRect.Call(dc, uintptr(unsafe.Pointer(&rc)), br)
+	pDeleteObject.Call(br)
+	pSetBkMode.Call(dc, 1)
+	f := pillFont(int(math.Round(float64(d) * 0.39)))
+	if len(s) > 2 {
+		f = pillFont(int(math.Round(float64(d) * 0.34)))
+	}
+	pSelectObject.Call(dc, f)
+	pSetTextColor.Call(dc, colorWhite)
+	u, _ := windows.UTF16FromString(s)
+	var sz struct{ CX, CY int32 }
+	pGetTextExtentPoint32W.Call(dc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)-1), uintptr(unsafe.Pointer(&sz)))
+	pTextOutW.Call(dc, uintptr((int32(d)-sz.CX)/2-int32(nudge)/2), uintptr((int32(d)-sz.CY)/2), uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)-1))
+	pGdiFlush.Call()
+	pix := unsafe.Slice((*byte)(bits), d*d*4)
+	for i := 0; i < d*d; i++ {
+		out.Pix[i*4], out.Pix[i*4+1], out.Pix[i*4+2], out.Pix[i*4+3] = pix[i*4+2], pix[i*4+1], pix[i*4], 255
+	}
+	return out
+}
+
+// decodePhoto: a photo (JPEG/PNG) as a square, pre-scaled to 256 px
+func decodePhoto(data []byte) *image.RGBA {
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	return squareCrop(src, 256)
 }
 
 var iconFontCache = map[int]uintptr{}
@@ -753,7 +1056,28 @@ func (b *banner) loop(ready chan struct{}) {
 	if r, _, _ := pGetDpiForSystem.Call(); r >= 96 {
 		b.scale = float64(r) / 96
 	}
-	hwnd := plainWindow("ClaudeAgentBanner", b.wndProc)
+	b.layered = true
+	if exe, err := os.Executable(); err == nil {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(exe), "pill-plain")); err == nil {
+			b.layered = false
+		}
+	}
+	var hwnd uintptr
+	if b.layered {
+		hwnd = layeredWindow("ClaudeAgentBanner", b.wndProc, true, false)
+	} else {
+		hwnd = plainWindow("ClaudeAgentBanner", b.wndProc)
+	}
+	if hwnd != 0 && pGetDpiForWindow.Find() == nil {
+		// per-monitor DPI: the scale of the screen the island is on (the helper is per-monitor aware)
+		if r, _, _ := pGetDpiForWindow.Call(hwnd); r >= 96 {
+			b.scale = float64(r) / 96
+		}
+	}
+	var anim int32 = 1
+	if pSysParamsInfo.Call(0x1042, 0, uintptr(unsafe.Pointer(&anim)), 0); anim == 0 { // SPI_GETCLIENTAREAANIMATION
+		b.reduced = true
+	}
 	if hwnd == 0 {
 		ready <- struct{}{}
 		return

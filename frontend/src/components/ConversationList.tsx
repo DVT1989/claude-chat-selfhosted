@@ -12,6 +12,8 @@ import clsx from 'clsx';
 import { useChatStore } from '@/lib/store';
 import { conversations as convApi, projectsApi } from '@/lib/api';
 import ConvAvatar from '@/components/ConvAvatar';
+import AvatarDialog from '@/components/AvatarDialog';
+import { useBusyConversations } from '@/lib/useBusyConversations';
 import { NavIcons } from '@/components/navItems';
 import AvatarStack from '@/components/AvatarStack';
 import ShareDialog from '@/components/ShareDialog';
@@ -52,6 +54,8 @@ export default function ConversationList({ variant }: { variant: 'pane' | 'page'
 
   // the open project stays rendered while the pane slides back, so it does not blank out mid-animation
   const [shareOpen, setShareOpen] = useState(false);
+  const [avatarFor, setAvatarFor] = useState<string | null>(null);
+  const busyIds = useBusyConversations();
   const [unread, setUnread] = useState<{ conversations: Record<string, number>; projects: Record<string, number> }>({ conversations: {}, projects: {} });
   const openProject = projects.find((p) => p.id === openProjectId) ?? null;
   const lastOpen = useRef<Project | null>(null);
@@ -81,7 +85,7 @@ export default function ConversationList({ variant }: { variant: 'pane' | 'page'
   async function newConversation(projectId?: string) {
     setPlusOpen(false);
     try {
-      const res = await convApi.create({ title: 'Nieuw gesprek', ...(projectId ? { projectId } : {}) });
+      const res = await convApi.create({ title: t('new'), ...(projectId ? { projectId } : {}) });
       addConversation(res.conversation);
       if (projectId) void refreshProjects();
       router.push(`/chat/${res.conversation.id}`);
@@ -170,7 +174,7 @@ export default function ConversationList({ variant }: { variant: 'pane' | 'page'
           onContextMenu={(e) => { e.preventDefault(); cancelPress(); setMenu({ id: conv.id, x: e.clientX, y: e.clientY, view: 'main' }); }}
           onClick={(e) => { if (press.current.fired) { e.preventDefault(); press.current.fired = false; } }}
         >
-          <ConvAvatar id={conv.id} title={conv.title} />
+          <ConvAvatar id={conv.id} title={conv.title} avatar={conv.avatar} busy={busyIds.has(conv.id)} />
           {/* Fixed time column, so every title and preview ends at the same x */}
           <span className="wa-row-text flex-1 min-w-0 self-stretch grid grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto] content-center gap-x-2 gap-y-0.5 pr-4">
             <span className="truncate text-[15px] leading-5 text-(--text)">{conv.title}{unread.conversations[conv.id] > 0 && activeId !== conv.id && <span className="unread-badge ml-2" aria-label={t('unreadCount', { n: unread.conversations[conv.id] })}>{unread.conversations[conv.id]}</span>}</span>
@@ -178,7 +182,9 @@ export default function ConversationList({ variant }: { variant: 'pane' | 'page'
             <span className="col-span-2 flex items-center gap-1.5 min-w-0 text-[13.5px] leading-5 text-(--muted) [@media(hover:hover)]:group-hover:pr-8">
               {proj && <span className="proj-chip shrink-0" title={proj.name} style={{ '--pc': projectColor(proj.color) } as React.CSSProperties}>{NavIcons.folder('w-3 h-3')}</span>}
               <span className="truncate">
-                {last
+                {busyIds.has(conv.id) && activeId !== conv.id
+                  ? <span className="conv-busy-text">{t('busy')}</span>
+                  : last
                   ? <>{last.role === 'user' && <span>{t('you')}</span>}{last.preview || t('usedTools')}</>
                   : t('noMessages')}
               </span>
@@ -335,6 +341,9 @@ export default function ConversationList({ variant }: { variant: 'pane' | 'page'
       </div>
 
       {/* chat menu: popover on desktop, bottom sheet on phones */}
+      {avatarFor && (() => { const c = conversations.find((x) => x.id === avatarFor); return c ? (
+        <AvatarDialog conv={c} onClose={() => setAvatarFor(null)} onSaved={(avatar) => updateConversation(c.id, { avatar })} />
+      ) : null; })()}
       {menu && menuConv && createPortal(
         <div className="cm-root">
           <div className="cm-backdrop" onMouseDown={() => setMenu(null)} />
@@ -346,6 +355,9 @@ export default function ConversationList({ variant }: { variant: 'pane' | 'page'
                 <button role="menuitem" className="pm-item" onClick={() => setMenu({ ...menu, view: 'move' })}>
                   {NavIcons.folder('w-[18px] h-[18px]')}<span className="flex-1 text-left">{t('moveToProject')}</span>
                   <span className="rotate-180 text-(--muted)">{NavIcons.back('w-4 h-4')}</span>
+                </button>
+                <button role="menuitem" className="pm-item" onClick={() => { setMenu(null); setAvatarFor(menuConv.id); }}>
+                  {NavIcons.chat('w-[18px] h-[18px]')}<span>{t('changeAvatar')}</span>
                 </button>
                 <button role="menuitem" className="pm-item pm-item-danger" onClick={(e) => { setMenu(null); void deleteConversation(e, menuConv.id, menuConv.title); }}>
                   {NavIcons.trash('w-[18px] h-[18px]')}<span>{t('delete')}</span>

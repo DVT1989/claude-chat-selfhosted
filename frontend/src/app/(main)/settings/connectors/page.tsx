@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, FormEvent, Suspense } from 'react';
+import { useState, useEffect, useRef, FormEvent, Suspense } from 'react';
 import EmptyState from '@/components/ui/EmptyState';
 import { NavIcons } from '@/components/navItems';
 import { useTranslations } from '@/lib/i18n';
@@ -9,6 +9,7 @@ import { AgentAvatar } from '@/components/chat/AgentBubble';
 import type { Connector } from '@/types';
 import BrowserConnectorCard from '@/components/devices/BrowserConnectorCard';
 import GoogleSearchConsoleCard, { GoogleLogo } from '@/components/GoogleSearchConsoleCard';
+import { ConfirmInline, IconBtn, Ico, PfHead } from '@/components/settings/ui';
 import { api as devApi, ago, type Device } from '@/components/devices/shared';
 
 const CONNECTOR_TYPES = [
@@ -23,7 +24,7 @@ const CONNECTOR_TYPES = [
       { key: 'region', label: 'Regio / instance', type: 'select', options: [['eu', 'EU (eu.ninjarmm.com)'], ['app', 'Global (app.ninjarmm.com)'], ['ca', 'Canada (ca.ninjarmm.com)'], ['oc', 'Oceanië (oc.ninjarmm.com)'], ['us2', 'US2 (us2.ninjarmm.com)'], ['custom', 'Eigen URL']] },
       { key: 'url', label: 'Eigen URL, bijv. https://tenant.rmmservice.eu', type: 'text', onlyRegion: 'custom' }],
     credFields: [{ key: 'client_id', label: 'Client ID (NinjaOne › Beheer › Apps › API › Client app-ID)', type: 'text' }, { key: 'client_secret', label: 'Client Secret', type: 'password' }] },
-  { value: 'icloud', label: 'iCloud Mail', agents: true, fields: [{ key: 'user', label: 'Apple-ID, bijv. naam@icloud.com', type: 'text' }], credFields: [{ key: 'password', label: 'App-specifiek wachtwoord (appleid.apple.com)', type: 'password' }] },
+  { value: 'm365app', label: 'Microsoft 365 (app: mailbox of OneDrive/SharePoint)', agents: true, fields: [{ key: 'target', label: 'Doel', type: 'select', options: [['mailbox', 'Mailbox'], ['drive', 'OneDrive/SharePoint (map)']] }, { key: 'tenantId', label: 'Tenant-ID (GUID)', type: 'text' }, { key: 'clientId', label: 'Client-ID van de Entra-app (GUID)', type: 'text' }, { key: 'mailbox', label: 'Mailbox, bijv. administratie@example.com', type: 'text', onlyTarget: 'mailbox' }, { key: 'siteId', label: 'Site-ID (bijv. host,guid,guid; of leeg met Drive-ID)', type: 'text', onlyTarget: 'drive' }, { key: 'driveId', label: 'Drive-ID (alternatief voor Site-ID)', type: 'text', onlyTarget: 'drive' }, { key: 'pathPrefix', label: 'Alleen deze map, bijv. Pocket/Conversations', type: 'text', onlyTarget: 'drive' }, { key: 'allowWrite', label: 'Schrijven toestaan (verwijderen kan nooit)', type: 'select', options: [['nee', 'Nee, alleen lezen'], ['ja', 'Ja, ook schrijven']], onlyTarget: 'drive' }], credFields: [{ key: 'client_secret', label: 'Client secret van de Entra-app', type: 'password' }] },
   { value: 'gripp', label: 'GRIPP', agents: true, fields: [], credFields: [{ key: 'token', label: 'API-token (GRIPP › Instellingen › API)', type: 'password' }] },
   { value: 'python', label: 'Python',    fields: [],                                                                                                                       credFields: [] },
   // eigen flow (inloggen of koppelcode), geen formulier
@@ -44,9 +45,32 @@ const AioIcon = ({ className = 'w-4 h-4' }: { className?: string }) => (
     <rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /><path d="M13 9h4M13 13h4" />
   </svg>
 );
-const EditIcon = () => (
-  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
-);
+/** "..." menu with Verwijderen (inline "Zeker?" inside the popover). Closes on outside click and Esc. */
+function RowMenu({ name, onDelete }: { name: string; onDelete: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  const close = () => { setClosing(true); setTimeout(() => { setOpen(false); setClosing(false); }, 150); };
+  useEffect(() => {
+    if (!open) return;
+    ref.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const down = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) close(); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { close(); ref.current?.querySelector<HTMLElement>('.pf-ico')?.focus(); } };
+    document.addEventListener('mousedown', down); document.addEventListener('keydown', key);
+    return () => { document.removeEventListener('mousedown', down); document.removeEventListener('keydown', key); };
+  }, [open]);
+  return (
+    <span ref={ref} className="cn-menu">
+      <IconBtn label={`${name}: meer acties`} onClick={() => (open ? close() : setOpen(true))}>{Ico.more}</IconBtn>
+      {open && (
+        <span className={`cn-pop pf-pop${closing ? ' closing' : ''}`} role="menu">
+          <ConfirmInline prompt="Zeker?" onConfirm={() => { close(); onDelete(); }}
+            trigger={(o) => <button type="button" role="menuitem" className="cn-item bad" onClick={o}>{Ico.trash}Verwijderen</button>} />
+        </span>
+      )}
+    </span>
+  );
+}
 
 type ConnectorTypeValue = (typeof CONNECTOR_TYPES)[number]['value'];
 
@@ -73,7 +97,7 @@ function ConnectorsPage() {
   async function load() {
     try {
       const res = await connApi.list();
-      setList(res.connectors.filter((c) => (c.type as string) !== 'm365')); // tenants live under Microsoft 365
+      setList(res.connectors.filter((c) => !['m365', 'icloud', 'gmail', 'imap', 'outlook'].includes(c.type as string))); // mailboxes live under E-mail
     } catch { /* ignore */ } finally { setLoaded(true); }
   }
 
@@ -122,8 +146,9 @@ function ConnectorsPage() {
       const cfg: Record<string, unknown> = {};
       const credentials: Record<string, unknown> = {};
       selectedType?.fields.forEach((f) => { if (configVals[f.key]) cfg[f.key] = configVals[f.key]; });
+      if (type === 'm365app') { cfg.target = configVals.target || 'mailbox'; if (cfg.target === 'mailbox') { delete cfg.siteId; delete cfg.driveId; delete cfg.pathPrefix; delete cfg.allowWrite; } else { delete cfg.mailbox; cfg.allowWrite = configVals.allowWrite || 'nee'; } cfg.agent_ids = agentIds; }
       if (type === 'ninjaone') { cfg.region = configVals.region || 'eu'; if (cfg.region !== 'custom') delete cfg.url; cfg.agent_ids = agentIds; }
-      if (type === 'gripp' || type === 'icloud') cfg.agent_ids = agentIds;
+      if (type === 'gripp' || type === 'm365app') cfg.agent_ids = agentIds;
       selectedType?.credFields.forEach((f) => { if (credVals[f.key]) credentials[f.key] = credVals[f.key]; });
 
       if (editingId) {
@@ -166,7 +191,6 @@ function ConnectorsPage() {
   }
 
   async function handleDelete(id: string) {
-    if (!confirm(t('deleteConfirm'))) return;
     try {
       await connApi.delete(id);
       setList((l) => l.filter((c) => c.id !== id));
@@ -174,47 +198,43 @@ function ConnectorsPage() {
   }
 
   return (
-    <div>
-      <div className="flex items-center justify-between mb-6">
-        <h1 className="text-xl font-semibold text-(--text)">{t('title')}</h1>
-        <button
-          onClick={() => { if (showForm) { resetForm(); setShowForm(false); } else { resetForm(); setShowForm(true); } }}
-          className="bg-(--accent-strong) hover:brightness-110 text-white text-sm font-medium px-4 py-2 rounded-control transition-colors"
-        >
+    <div className="pf">
+      <PfHead title={t('title')} desc="Koppelingen waar Claude en agents mee werken.">
+        <button onClick={() => { resetForm(); setShowForm(!showForm); }} className={`pf-btn${showForm ? '' : ' pri'}`}>
           {showForm ? tCommon('cancel') : t('add')}
         </button>
-      </div>
+      </PfHead>
 
       {notice && (
-        <div className="mb-4 bg-green-500/10 border border-green-500/30 rounded-lg px-4 py-3 text-green-400 text-sm">
+        <div className="pf-note ok" role="status">
           {notice}
         </div>
       )}
       {error && (
-        <div className="mb-4 bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-3 text-red-400 text-sm">
+        <div className="pf-note bad" role="alert">
           {error}
         </div>
       )}
 
 
       {showForm && (
-        <form onSubmit={handleSubmit} className="mb-6 bg-(--input) border border-(--border) rounded-card p-4 space-y-3">
-          <p className="text-xs text-(--muted) -mb-1">
+        <form onSubmit={handleSubmit} className="pf-in mb-6 bg-(--input) border border-(--border) rounded-card p-4 space-y-3">
+          <p className="text-xs text-(--muted) mb-3 ml-0.5">
             {editingId ? 'Connector bewerken' : 'Nieuwe connector'}
           </p>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className={special ? 'hidden' : ''}>
-              <label className="block text-xs text-(--muted) mb-1">{t('name')}</label>
+              <label className="pf-lbl">{t('name')}</label>
               <input type="text" value={name} onChange={(e) => setName(e.target.value)} required={!special}
-                className="w-full bg-(--bg) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-sm focus:outline-none focus:border-(--accent)"
+                className="pf-field"
                 placeholder={t('namePlaceholder')} />
             </div>
             <div>
-              <label className="block text-xs text-(--muted) mb-1">{t('type')}</label>
+              <label className="pf-lbl">{t('type')}</label>
               <select value={type} disabled={!!editingId}
                 onChange={(e) => { setType(e.target.value as ConnectorTypeValue); setConfigVals({}); setCredVals({}); }}
-                className="w-full bg-(--bg) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-sm focus:outline-none focus:border-(--accent) disabled:opacity-60">
+                className="pf-field disabled:opacity-60">
                 {CONNECTOR_TYPES.map((ct) => (
                   <option key={ct.value} value={ct.value}>{ct.label}</option>
                 ))}
@@ -228,17 +248,17 @@ function ConnectorsPage() {
           {type === 'browser' && <BrowserConnectorCard mode="add" onChanged={() => { loadBrowsers(); setShowForm(false); resetForm(); }} />}
           {type === 'aio' && <BrowserConnectorCard mode="add" kind="aio" onChanged={() => { loadBrowsers(); setShowForm(false); resetForm(); }} />}
 
-          {selectedType?.fields.filter((f) => !('onlyRegion' in f) || (configVals.region || 'eu') === f.onlyRegion).map((f) => (
-            <div key={f.key} className="wa-row-in">
-              <label className="block text-xs text-(--muted) mb-1">{f.label}</label>
+          {selectedType?.fields.filter((f) => (!('onlyRegion' in f) || (configVals.region || 'eu') === f.onlyRegion) && (!('onlyTarget' in f) || (configVals.target || 'mailbox') === f.onlyTarget)).map((f) => (
+            <div key={f.key} className="pf-in">
+              <label className="pf-lbl">{f.label}</label>
               {'options' in f ? (
-                <select value={configVals[f.key] || (f.key === 'region' ? 'eu' : '')} onChange={(e) => setConfigVals((v) => ({ ...v, [f.key]: e.target.value }))}
-                  className="w-full bg-(--bg) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-sm focus:outline-none focus:border-(--accent)">
+                <select value={configVals[f.key] || (f.key === 'region' ? 'eu' : f.key === 'target' ? 'mailbox' : f.key === 'allowWrite' ? 'nee' : '')} onChange={(e) => setConfigVals((v) => ({ ...v, [f.key]: e.target.value }))}
+                  className="pf-field">
                   {f.options.map(([val, lab]) => <option key={val} value={val}>{lab}</option>)}
                 </select>
               ) : (
               <input type={f.type} value={configVals[f.key] ?? ''} onChange={(e) => setConfigVals((v) => ({ ...v, [f.key]: e.target.value }))}
-                className="w-full bg-(--bg) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-sm focus:outline-none focus:border-(--accent)" />
+                className="pf-field" />
               )}
             </div>
           ))}
@@ -251,20 +271,20 @@ function ConnectorsPage() {
               </p>
               {selectedType?.credFields.map((f) => (
                 <div key={f.key}>
-                  <label className="block text-xs text-(--muted) mb-1">{f.label}</label>
+                  <label className="pf-lbl">{f.label}</label>
                   {f.type === 'textarea' ? (
                     <textarea rows={4}
                       value={credVals[f.key] ?? ''}
                       onChange={(e) => setCredVals((v) => ({ ...v, [f.key]: e.target.value }))}
                       placeholder={editingId ? '••••••• (ongewijzigd)' : '-----BEGIN OPENSSH PRIVATE KEY-----'}
                       spellCheck={false}
-                      className="w-full bg-(--bg) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-xs font-mono focus:outline-none focus:border-(--accent)" />
+                      className="pf-field" style={{ height: 'auto', padding: '10px 14px', fontSize: 12, fontFamily: 'ui-monospace, monospace' }} />
                   ) : (
                   <input type={f.type}
                     value={credVals[f.key] ?? ''}
                     onChange={(e) => setCredVals((v) => ({ ...v, [f.key]: e.target.value }))}
                     placeholder={editingId ? '••••••• (ongewijzigd)' : ''}
-                    className="w-full bg-(--bg) border border-(--border) rounded-lg px-3 py-2 text-(--text) text-sm focus:outline-none focus:border-(--accent)" />
+                    className="pf-field" />
                   )}
                 </div>
               ))}
@@ -294,10 +314,10 @@ function ConnectorsPage() {
           )}
 
           {!special && <div className="flex gap-2 pt-1">
-            <button type="submit" className="bg-(--accent-strong) hover:brightness-110 text-white text-sm px-4 py-2 rounded-control transition-colors">
+            <button type="submit" className="pf-btn pri">
               {editingId ? 'Opslaan' : t('save')}
             </button>
-            <button type="button" onClick={() => { resetForm(); setShowForm(false); }} className="text-(--muted) hover:text-(--text) text-sm px-4 py-2 rounded-lg transition-colors">
+            <button type="button" onClick={() => { resetForm(); setShowForm(false); }} className="pf-btn link">
               {tCommon('cancel')}
             </button>
           </div>}
@@ -311,63 +331,53 @@ function ConnectorsPage() {
             action={showForm ? undefined : { label: 'Connector toevoegen', onClick: () => { resetForm(); setShowForm(true); } }} />
         )}
 
-        {list.map((conn, i) => (
-          <div key={conn.id} className="conn-row flex-wrap wa-row-in" style={{ '--i': Math.min(i, 10) } as React.CSSProperties}>
+        {list.map((conn, i) => {
+          const tm = testMsg[conn.id];
+          const testing_ = testing === conn.id;
+          return (
+          <div key={conn.id} className="cn-row pf-in" style={{ '--i': Math.min(i, 10) } as React.CSSProperties}>
             <span className="conn-type" aria-hidden>{conn.type === 'google-search-console' ? <GoogleLogo className="w-4 h-4" /> : conn.type.slice(0, 3).toUpperCase()}</span>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="font-medium text-(--text) text-sm truncate">{conn.name}</span>
-                <span className="hidden sm:inline text-[11px] text-(--muted) uppercase tracking-wide shrink-0">{conn.type}</span>
-              </div>
-              {Array.isArray(conn.config?.agent_ids) && (conn.config.agent_ids as string[]).length > 0 && (
-                <div className="flex items-center gap-1 mt-1" title="Agents met toegang">
-                  {(conn.config.agent_ids as string[]).map((id) => myAgents.find((a) => a.id === id)).filter((a): a is AgentDef => !!a).map((a) => (
-                    <AgentAvatar key={a.id} name={a.name} avatar={a.avatar} color={a.color} className="w-5 h-5 text-[9px]" />
-                  ))}
-                </div>
-              )}
-              {testMsg[conn.id] && (
-                <p className={`text-xs mt-0.5 truncate ${testMsg[conn.id].ok ? 'text-green-400' : 'text-red-400'}`} title={testMsg[conn.id].msg}>
-                  {testMsg[conn.id].msg}
-                </p>
-              )}
-            </div>
-            <button
-              onClick={async () => {
-                try {
-                  await connApi.update(conn.id, { isActive: !conn.is_active } as never);
-                  setList(prev => prev.map(c => c.id === conn.id ? { ...c, is_active: !c.is_active } : c));
-                } catch (e) { setError((e as Error).message); }
-              }}
-              title={conn.is_active ? 'Connector uitschakelen' : 'Connector inschakelen'}
-              className={`conn-state ${conn.is_active ? 'is-on' : ''}`}
-            >
-              <span className="conn-dot" aria-hidden />
-              {conn.is_active ? 'Actief' : 'Uit'}
-            </button>
-            <div className="flex items-center gap-1 shrink-0">
-              {/* the last test result is shown on the test button itself */}
-              <button onClick={() => handleTest(conn.id)} disabled={testing === conn.id}
-                aria-label={`${conn.name} testen`} title={conn.test_status === 'ok' ? 'Laatste test: OK. Opnieuw testen' : conn.test_status === 'error' ? 'Laatste test mislukt. Opnieuw testen' : 'Testen'}
-                className={`icon-btn ${conn.test_status === 'ok' ? 'is-ok' : conn.test_status === 'error' ? 'is-err' : ''}`}>
-                {testing === conn.id ? (
-                  <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden><circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".25" strokeWidth="2.5" /><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" /></svg>
-                ) : conn.test_status === 'ok' ? (
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M20 6 9 17l-5-5" /></svg>
-                ) : conn.test_status === 'error' ? (
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden><path d="M18 6 6 18M6 6l12 12" /></svg>
-                ) : (
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" /></svg>
+            <div className="cn-main">
+              <div className="cn-name">
+                <b>{conn.name}</b>
+                <span className="cn-type">{conn.type}</span>
+                {Array.isArray(conn.config?.agent_ids) && (conn.config.agent_ids as string[]).length > 0 && (
+                  <span className="inline-flex items-center gap-1" title="Agents met toegang">
+                    {(conn.config.agent_ids as string[]).map((id) => myAgents.find((a) => a.id === id)).filter((a): a is AgentDef => !!a).map((a) => (
+                      <AgentAvatar key={a.id} name={a.name} avatar={a.avatar} color={a.color} className="w-5 h-5 text-[9px]" />
+                    ))}
+                  </span>
                 )}
+              </div>
+              <div className="cn-chips">
+                <button type="button"
+                  onClick={async () => {
+                    try {
+                      await connApi.update(conn.id, { isActive: !conn.is_active } as never);
+                      setList(prev => prev.map(c => c.id === conn.id ? { ...c, is_active: !c.is_active } : c));
+                    } catch (e) { setError((e as Error).message); }
+                  }}
+                  aria-pressed={conn.is_active} title={conn.is_active ? 'Connector uitschakelen' : 'Connector inschakelen'}
+                  className={`pf-pill cn-state ${conn.is_active ? 'ok' : 'off'}`}>
+                  <span className={`cn-dot${conn.is_active ? ' on' : ''}`} aria-hidden />
+                  {conn.is_active ? 'Actief' : 'Uit'}
+                </button>
+                {conn.is_active && conn.test_status === 'ok' && <span key="ok" className="pf-pill ok pf-pop" title={tm?.msg}><span className="w-3 h-3 inline-flex">{Ico.check}</span>Getest OK</span>}
+                {conn.is_active && conn.test_status === 'error' && <span key="err" className="pf-pill bad pf-pop" title={tm?.msg ?? 'Laatste test mislukt'}><span className="w-3 h-3 inline-flex">{Ico.x}</span>Test mislukt</span>}
+              </div>
+              {tm && !tm.ok && <p className="cn-msg" title={tm.msg}>{tm.msg}</p>}
+            </div>
+            <div className="cn-acts">
+              <button type="button" onClick={() => handleTest(conn.id)} disabled={testing_ || !conn.is_active}
+                aria-label={`${conn.name} testen`} title={conn.is_active ? 'Testen' : 'Staat uit'}
+                className="pf-btn pf-t32 cn-test">
+                {testing_
+                  ? <svg className="animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden><circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity=".25" strokeWidth="2.5" /><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" /></svg>
+                  : <span className="inline-flex w-3.5 h-3.5">{Ico.bolt}</span>}
+                <span className="cn-test-l">Testen</span>
               </button>
-              <button onClick={() => conn.type === 'google-search-console' ? setExpanded((x) => x === conn.id ? null : conn.id) : startEdit(conn)}
-                aria-label={`${conn.name} bewerken`} aria-expanded={conn.type === 'google-search-console' ? expanded === conn.id : undefined} title="Bewerken"
-                className="icon-btn">
-                <EditIcon />
-              </button>
-              <button onClick={() => handleDelete(conn.id)} aria-label={`${conn.name} verwijderen`} title={tCommon('delete')} className="icon-btn is-danger">
-                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6" /></svg>
-              </button>
+              <IconBtn label={`${conn.name} bewerken`} onClick={() => conn.type === 'google-search-console' ? setExpanded((x) => x === conn.id ? null : conn.id) : startEdit(conn)}>{Ico.edit}</IconBtn>
+              <RowMenu name={conn.name} onDelete={() => void handleDelete(conn.id)} />
             </div>
             {expanded === conn.id && (
               <div className="w-full user-edit">
@@ -375,26 +385,23 @@ function ConnectorsPage() {
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
 
         {browsers.map((b, i) => (
-          <div key={b.id} className="conn-row flex-wrap wa-row-in" style={{ '--i': Math.min(list.length + i, 10) } as React.CSSProperties}>
+          <div key={b.id} className="cn-row pf-in" style={{ '--i': Math.min(list.length + i, 10) } as React.CSSProperties}>
             <span className="conn-type" aria-hidden>{isAio(b) ? <AioIcon /> : <ChromeIcon />}</span>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="font-medium text-(--text) text-sm truncate">{b.name}</span>
-                <span className="hidden sm:inline text-[11px] text-(--muted) uppercase tracking-wide shrink-0">{isAio(b) ? 'AIO Dashboard' : 'browser'}</span>
+            <div className="cn-main">
+              <div className="cn-name">
+                <b>{b.name}</b>
+                <span className="cn-type">{isAio(b) ? 'AIO Dashboard' : 'browser'}</span>
+              </div>
+              <div className="cn-chips">
+                <span className={`pf-pill ${b.online ? 'ok' : 'off'}`} title={b.online ? 'Online' : `Offline, ${ago(b.last_seen_at)}`}>{b.online ? 'Online' : 'Offline'}</span>
               </div>
             </div>
-            <span className={`conn-state ${b.online ? 'is-on' : ''}`} title={b.online ? 'Online' : `Offline, ${ago(b.last_seen_at)}`}>
-              <span className="conn-dot" aria-hidden />
-              {b.online ? 'Online' : 'Offline'}
-            </span>
-            <div className="flex items-center gap-1 shrink-0">
-              <button onClick={() => setExpanded((x) => x === b.id ? null : b.id)} aria-label={`${b.name} bewerken`} aria-expanded={expanded === b.id} title="Bewerken"
-                className="icon-btn">
-                <EditIcon />
-              </button>
+            <div className="cn-acts">
+              <IconBtn label={`${b.name} bewerken`} onClick={() => setExpanded((x) => x === b.id ? null : b.id)}>{Ico.edit}</IconBtn>
             </div>
             {expanded === b.id && (
               <div className="w-full user-edit">

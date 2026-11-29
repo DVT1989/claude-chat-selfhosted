@@ -5,10 +5,11 @@
  */
 import { toTelegramChunks } from './format';
 import { finalReplyText } from '../messengerStyle';
+import { characterBlock } from '../agentCharacter';
 
 export interface AgentInfo { id: string; name: string; slug: string; description: string }
 export interface ChatterInfo { id: string; status: 'pending' | 'approved' | 'denied' | 'revoked'; name: string }
-export type Coordination = { agents: string[]; reason: string };
+export type Coordination = { agents: string[]; reason: string; mode?: 'one' | 'all'; handoff?: string; answers?: Array<{ slug: string; text: string }> };
 
 export interface AgentBotUpdate {
   update_id: number;
@@ -70,17 +71,38 @@ export function parseMention(text: string, agents: AgentInfo[]): { agent: AgentI
   return { agent: null, unknown: null, rest: text };
 }
 
-/** System prompt of one agent in a Telegram conversation: its own prompt, then the chat rules. */
-export function agentChatPrompt(agent: { name: string; prompt: string; knowledge: string | null }, chatter: string, bot: string): string {
+/**
+ * Who the agent is in this chat. Without it the agent inherits the identity of the main assistant
+ * (CLAUDE.md) and answers about itself in the third person or as "Naam: ...".
+ */
+export function agentIdentity(name: string, chatter: string, bot: string, solo: boolean): string {
   return [
-    `Je bent ${agent.name}.`,
+    `Jij bent ${name}. ${chatter} praat via de Telegram-bot "${bot}" rechtstreeks met jou${solo ? '' : ' (en soms ook met je collega-agents)'}.`,
+    `Antwoord als ${name} zelf, in de ik-vorm, en spreek ${chatter} direct aan met je. Praat niet over ${name} in de derde persoon, geef de vraag niet door aan "${name}"${solo ? ' of een andere agent' : ''}, en doe je niet voor als Claude of als hoofdassistent.`,
+    `Begin je antwoord nooit met je naam, met "${name}:" of met een kopje: schrijf meteen je bericht.${solo ? '' : ' De bot zet je naam er zelf boven.'}`,
+  ].join(' ');
+}
+
+/** Drops a leading "**Naam**", "Naam:" or "Naam -" the model put above its answer anyway. */
+export function stripOwnName(text: string, name: string): string {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // "**Designer**", "**Designer:**", "**Designer**:", "Designer:", "Designer -"; not "Designer heeft ..."
+  const re = new RegExp(`^\\s*(?:\\*\\*${n}\\s*:?\\*\\*\\s*:?|${n}\\s*[:\\u2013\\u2014-])\\s*`, 'i');
+  return text.replace(re, '').trim() || text;
+}
+
+/** System prompt of one agent in a Telegram conversation: identity, its own prompt, then the chat rules. */
+export function agentChatPrompt(agent: { name: string; prompt: string; knowledge: string | null; soul?: string | null; character?: string | null; tone?: string | null; emotion?: string | null }, chatter: string, bot: string, solo = true): string {
+  return [
+    agentIdentity(agent.name, chatter, bot, solo),
     agent.prompt.trim(),
+    characterBlock(agent).trim(),
     agent.knowledge?.trim() ? `Wat je geleerd hebt:\n${agent.knowledge.trim()}` : '',
-    `Dit bericht komt via de Telegram-bot "${bot}" van ${chatter}. ${chatter} is geen techneut en ziet alleen je eindantwoord.`,
+    `${chatter} is geen techneut en ziet alleen je eindantwoord.`,
     'Je mag je tools en koppelingen gebruiken om het antwoord te vinden, maar het antwoord zelf is een gewoon gesprek, zoals een collega dat in een chat schrijft.',
     'Streng verboden in je antwoord: commando\'s, codeblokken, code, bestandspaden, logregels, tooluitvoer, wachtwoorden, tokens of andere geheimen. Vertel in gewone woorden wat je gevonden of gedaan hebt.',
     'Voer alleen uit wat bij jouw taak als agent hoort. Wijzig, verwijder of verstuur niets namens de eigenaar zonder dat dit duidelijk de bedoeling van de vraag is, en deel nooit gegevens van de eigenaar die niet nodig zijn voor het antwoord.',
-    'Schrijf kort, vriendelijk en zonder kopjes of tabellen. Zet je eigen naam niet in het antwoord; dat doet de bot.',
+    'Schrijf kort, vriendelijk en zonder kopjes of tabellen.',
   ].filter(Boolean).join('\n\n');
 }
 
@@ -94,10 +116,13 @@ export function createAgentBot(deps: AgentBotDeps, stopped?: AbortSignal) {
   const running = new Set<string>(); // chatter ids with a question in progress
   const background = new Set<Promise<void>>();
   const send = async (chatId: number, text: string) => { if (live()) await deps.send(chatId, text); };
-  const answer = (chatId: number, who: string, text: string) => send(chatId, `**${who}**\n\n${text}`);
+  // one agent: the chatter talks to it directly, so no name above the answer
+  let solo = false;
+  const answer = (chatId: number, who: string, text: string) => send(chatId, solo ? text : `**${who}**\n\n${text}`);
 
   async function handle(chatter: ChatterInfo, chatId: number, text: string): Promise<void> {
     const agents = await deps.agents();
+    solo = agents.length <= 1;
     let chosen: AgentInfo[] = [];
     let question = text;
     if (!agents.length) {
@@ -133,7 +158,7 @@ export function createAgentBot(deps: AgentBotDeps, stopped?: AbortSignal) {
       await deps.typing?.(chatId).catch(() => undefined);
       try {
         const reply = await deps.runAgent(chatter, agent, question);
-        await answer(chatId, agent.name, cleanAgentAnswer(reply));
+        await answer(chatId, agent.name, stripOwnName(cleanAgentAnswer(reply), agent.name));
       } catch (err) {
         console.error('[telegram-agent] run failed:', (err as Error).message);
         await answer(chatId, agent.name, AGENT_TEXT.failed);

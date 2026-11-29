@@ -1,8 +1,10 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { useTranslations } from '@/lib/i18n';
 import clsx from 'clsx';
 import { usage as usageApi, type AnthropicUsage, type UsageWindow } from '@/lib/api';
+import { MeterRing, usePop } from '@/components/ui/MeterRing';
 
 const POLL_MS = 45_000;
 
@@ -15,10 +17,10 @@ function resetLabel(iso: string | null): string {
   return `reset ${d.toLocaleDateString('nl-NL', { weekday: 'long' })} ${time}`;
 }
 
-function dot(pct: number): string {
-  if (pct >= 95) return 'bg-(--bad)';
-  if (pct >= 80) return 'bg-(--warn)';
-  return 'bg-(--ok)';
+function lv(pct: number): string {
+  if (pct >= 95) return 'var(--bad)';
+  if (pct >= 80) return 'var(--warn)';
+  return 'var(--ok)';
 }
 
 /** Compact reset for the meter line: "18:00" within a day, otherwise the short weekday ("vr 09:00") */
@@ -57,19 +59,33 @@ function useCountUp(target: number): number {
 /** text dimming for old data: only label and numbers, the dots keep full colour (contrast, review Designer) */
 const DIM = 'opacity-80 dark:opacity-75';
 
-/** always: show the reset on phones too (only the session; the week reset would not fit) */
-function Inline({ label, w, always = false, stale = '' }: { label: string; w: UsageWindow; always?: boolean; stale?: string }) {
+/** One ring item in the row (Designer 2026-11-27): ring 14px, label muted, % weight 500; reset inline from 768px. */
+function Inline({ label, w, stale = '' }: { label: string; w: UsageWindow; stale?: string }) {
   const pct = Math.round(w.pct);
   const shownPct = Math.round(useCountUp(pct));
   const short = resetShort(w.resetAt);
   return (
-    <span className="inline-flex items-center gap-1.5 whitespace-nowrap" title={`${label}: ${pct}% gebruikt, ${resetLabel(w.resetAt)}${stale ? ` (laatst bijgewerkt ${stale})` : ''}`}>
-      <span className={clsx('w-1.5 h-1.5 rounded-full transition-colors duration-300 motion-reduce:transition-none', dot(w.pct))} aria-hidden />
-      <span className={clsx('transition-opacity duration-300 motion-reduce:transition-none', stale && DIM)}>{label}</span>
-      <span className={clsx('tabular-nums transition-opacity duration-300 motion-reduce:transition-none', pct >= 80 && 'text-(--text)', stale && DIM)}>{shownPct}%</span>
-      {/* the reset is visible, not only in the tooltip (UI #16); not dimmed further when stale */}
-      {short && <span className={clsx('tabular-nums', stale ? DIM : 'opacity-80', !always && 'hidden sm:inline')}>· <span className="hidden sm:inline">reset </span>{short}</span>}
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap" style={{ ['--lv' as string]: lv(w.pct) }}>
+      <MeterRing pct={pct} />
+      <span className={clsx('text-(--muted) transition-opacity duration-300 motion-reduce:transition-none', stale && DIM)}>{label}</span>
+      <span className={clsx('tabular-nums font-medium transition-[opacity,color] duration-300 motion-reduce:transition-none', pct >= 80 ? 'text-(--lv)' : 'text-(--text)', stale && DIM)}>{shownPct}%</span>
+      {short && <span className={clsx('hidden md:inline tabular-nums text-(--muted)', stale ? DIM : 'opacity-80')}>· {short}</span>}
     </span>
+  );
+}
+
+/** Detail row in the popover: ring 22px, name, reset, % right. */
+function Detail({ label, w }: { label: string; w: UsageWindow }) {
+  const pct = Math.round(w.pct);
+  return (
+    <div className="flex items-center gap-2.5 py-1.5" style={{ ['--lv' as string]: lv(w.pct) }}>
+      <MeterRing pct={pct} size={22} />
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] text-(--text)">{label}</div>
+        {w.resetAt && <div className="text-xs text-(--muted)">{resetLabel(w.resetAt)}</div>}
+      </div>
+      <div className={clsx('text-base font-semibold tabular-nums', pct >= 80 ? 'text-(--lv)' : 'text-(--text)')}>{pct}%</div>
+    </div>
   );
 }
 
@@ -106,6 +122,9 @@ function timeLabel(iso: string | undefined): string {
  * right after every finished answer.
  */
 export default function UsageMeter() {
+  const t = useTranslations('ui');
+  const popRef = useRef<HTMLDivElement>(null);
+  const pop = usePop(popRef);
   const [shown, setShown] = useState<Shown | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
@@ -152,9 +171,9 @@ export default function UsageMeter() {
 
   const empty = (
     <div className={clsx('flex items-center gap-3 min-w-0 overflow-hidden text-xs text-(--muted) transition-opacity duration-200 motion-reduce:transition-none [grid-area:1/1]', shown && 'opacity-0')}
-      role="status" aria-label="Claude-gebruik wordt geladen">
-      <span className="usage-pulse inline-flex items-center gap-1.5 whitespace-nowrap"><span className="w-1.5 h-1.5 rounded-full bg-(--border)" aria-hidden />Sessie <span className="tabular-nums" aria-hidden>--</span></span>
-      <span className="usage-pulse inline-flex items-center gap-1.5 whitespace-nowrap"><span className="w-1.5 h-1.5 rounded-full bg-(--border)" aria-hidden />Week <span className="tabular-nums" aria-hidden>--</span></span>
+      role="status" aria-label={t('usageLoading')}>
+      <span className="usage-pulse inline-flex items-center gap-1.5 whitespace-nowrap"><span className="w-1.5 h-1.5 rounded-full bg-(--border)" aria-hidden />{t('session')} <span className="tabular-nums" aria-hidden>--</span></span>
+      <span className="usage-pulse inline-flex items-center gap-1.5 whitespace-nowrap"><span className="w-1.5 h-1.5 rounded-full bg-(--border)" aria-hidden />{t('week')} <span className="tabular-nums" aria-hidden>--</span></span>
     </div>
   );
 
@@ -169,26 +188,40 @@ export default function UsageMeter() {
   return (
     <div className="grid min-w-0">
       {skel && empty}
-      <div className={clsx('flex items-center gap-3 min-w-0 overflow-hidden text-xs text-(--muted) [grid-area:1/1]', skel && 'animate-[dgFadeIn_200ms_ease_both] motion-reduce:animate-none')}
-        role="status"
-        aria-label={staleLabel ? `Claude-gebruik, laatst bijgewerkt ${staleLabel}` : 'Claude-gebruik'}
-        title={staleLabel ? `Laatst bijgewerkt ${staleLabel}` : undefined}>
-        {acct && (
-          <span className="px-1.5 py-0.5 rounded-md border border-(--border) text-(--text) tabular-nums whitespace-nowrap"
-            title={`Claude-account ${acct.n} van ${acct.total}${acct.email ? ` (${acct.email})` : ''}`}>
-            Acc {acct.n}
-          </span>
-        )}
-        {data.session && <Inline label="Sessie" w={data.session} always stale={staleLabel} />}
-        {data.weekly && <Inline label="Week" w={data.weekly} stale={staleLabel} />}
-        {/* old data is visible without hover too (phones): a small clock with the time of the last reading */}
-        {staleLabel && (
-          <span className={clsx('inline-flex items-center gap-1 whitespace-nowrap tabular-nums', DIM)}>
-            <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-              <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" />
-            </svg>
-            {staleLabel}
-          </span>
+      <div ref={popRef} className={clsx('relative min-w-0 [grid-area:1/1] flex', skel && 'animate-[dgFadeIn_200ms_ease_both] motion-reduce:animate-none')}>
+        <button type="button" onClick={() => pop.setOpen((o) => !o)} aria-expanded={pop.open} aria-haspopup="dialog"
+          className={clsx('flex items-center gap-2.5 h-8 -my-1.5 -ml-1.5 px-1.5 rounded-lg min-w-0 overflow-hidden text-xs transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--text)_7%,transparent)]',
+            pop.open && 'bg-[color-mix(in_srgb,var(--text)_7%,transparent)]')}
+          aria-label={staleLabel ? `Claude-gebruik, laatst bijgewerkt ${staleLabel}` : 'Claude-gebruik, details'}
+          title={staleLabel ? `Laatst bijgewerkt ${staleLabel}` : undefined}>
+          {acct && (
+            <span key={acct.n} className="inline-flex items-center gap-1 h-[22px] pl-1.5 pr-2 rounded-full bg-[color-mix(in_srgb,var(--text)_5%,transparent)] border border-[color-mix(in_srgb,var(--text)_9%,transparent)] text-(--text) tabular-nums whitespace-nowrap animate-[dgFadeIn_200ms_ease_both] motion-reduce:animate-none">
+              <svg className="w-3 h-3 text-(--accent)" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden><circle cx="12" cy="8" r="3.5" /><path d="M5 20a7 7 0 0 1 14 0" /></svg>
+              <span>{acct.n}<span className="text-(--muted)">/{acct.total}</span></span>
+            </span>
+          )}
+          {data.session && <Inline label={t('session')} w={data.session} stale={staleLabel} />}
+          {data.weekly && <Inline label={t('week')} w={data.weekly} stale={staleLabel} />}
+          {staleLabel && (
+            <span className={clsx('inline-flex items-center gap-1 whitespace-nowrap tabular-nums text-(--muted)', DIM)}>
+              <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" />
+              </svg>
+              <span className="hidden md:inline">{staleLabel}</span>
+            </span>
+          )}
+        </button>
+        {pop.mounted && (
+          <div role="dialog" aria-label="Claude-gebruik" data-up="true" data-state={pop.open ? 'open' : 'closed'}
+            className="glass-menu glass-menu-anim meter-pop origin-bottom-left absolute left-[-6px] bottom-full mb-3 w-72 max-w-[calc(100vw-24px)] rounded-card p-3 z-50">
+            <div className="flex items-baseline justify-between mb-1">
+              <span className="text-xs font-medium text-(--muted)">Claude-gebruik</span>
+              {acct && <span className="text-xs text-(--muted)" title={acct.email ?? undefined}>account {acct.n} van {acct.total}</span>}
+            </div>
+            {data.session && <Detail label={t('session')} w={data.session} />}
+            {data.weekly && <Detail label={t('week')} w={data.weekly} />}
+            {staleLabel && <div className="mt-1 text-xs text-(--muted)">Laatst bijgewerkt {staleLabel}</div>}
+          </div>
         )}
       </div>
     </div>

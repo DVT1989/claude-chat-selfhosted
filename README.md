@@ -5,7 +5,7 @@ installation, logs in with their own Claude account, and chats with it from the 
 Telegram or WhatsApp. The app is a shell: it starts the official `claude` CLI and shows the stream.
 Nothing is shared or resold; each user uses their own subscription or API key.
 
-Runs on any Linux host with Docker (built and used daily on a Synology NAS; Ubuntu, Debian and WSL2 are supported too). The interface is in Dutch and English.
+Runs on any Linux host with Docker (built and used daily on a Synology NAS; Ubuntu, Debian, Fedora/RHEL, Proxmox LXC, macOS with Docker Desktop and WSL2 are supported too). The interface is in Dutch and English.
 
 ## Features
 
@@ -29,11 +29,17 @@ Runs on any Linux host with Docker (built and used daily on a Synology NAS; Ubun
 
 ## Install
 
-`setup.sh` detects the platform (Synology DSM, Ubuntu/Debian, other Linux, WSL, VM), checks Docker, Compose v2,
+`setup.sh` detects the platform (Synology DSM, QNAP, Unraid, TrueNAS SCALE, Ubuntu/Debian, Fedora/RHEL, macOS, WSL, VM, LXC), checks Docker, Compose v2,
 permissions and free ports, shows a summary, and asks only what it needs. Then it writes `.env` with random secrets
 (including `PROJECT_DIR`, the path the backend mounts at the same location for the admin chat, `selfupdate` and
 backups) and creates a self-signed code signing certificate in `signing/` for the Windows/macOS device agent.
 Both stay out of git.
+
+It also generates the watchdog key and PIN and the web push (VAPID) keys, and asks three optional things
+(Enter skips each): the admin e-mail (push contact and alert address), Gmail "Sign in with Google" (Google Cloud
+OAuth client, redirect URI `<APP_URL>/api/gmail/oauth/callback`) and watchdog alert mail via Microsoft 365 (Entra app
+with Mail.Send). At the end it lists what is still off. After an update, run `./setup.sh` again: on an existing
+install it only adds missing settings (with a `.env.bak-*` backup) and never changes values that are already set.
 
 ```sh
 git clone https://github.com/DVT1989/claude-chat-selfhosted.git
@@ -79,11 +85,54 @@ setup offers to install it with Docker's official script (https://get.docker.com
 docker-ce and the Compose plugin, adds you to the `docker` group). Log out and in afterwards, or keep using sudo.
 Or install it yourself: https://docs.docker.com/engine/install/ubuntu/
 
+### Fedora / RHEL / Rocky / Alma
+
+If Docker is missing, setup offers Docker's official script (https://get.docker.com, dnf repository). With SELinux
+enforcing or permissive, setup detects it and writes `BIND_RO=ro,z`, `BIND_RW=z` to `.env` (bind mounts get the shared
+`:z` label) and the containers that use the docker socket run with `label=disable`. If a container still cannot read
+its mounts: `sudo ausearch -m avc -ts recent`. firewalld: `sudo firewall-cmd --permanent --add-port=15980/tcp && sudo firewall-cmd --reload`.
+
+### Proxmox LXC container
+
+Docker inside an LXC needs nesting and keyctl, set on the Proxmox host (not inside the container):
+`pct set <CTID> --features nesting=1,keyctl=1` and `pct reboot <CTID>`. Without them Docker fails with
+"permission denied" or "OCI runtime create failed". Give the container 4 GB RAM and 10 GB disk. A full VM is simpler.
+
+### QNAP, Unraid, TrueNAS SCALE
+
+Setup recognises them and suggests a folder: QNAP `/share/Container/claude-chat` (install Container Station first;
+docker is under `/share/CACHEDEV1_DATA/.qpkg/container-station/bin`), Unraid `/mnt/user/appdata/claude-chat` (needs the
+Compose plugin; not on the USB flash), TrueNAS SCALE `/mnt/<pool>/claude-chat` (24.10 or newer, Docker based). These
+three are untested by the author; please report problems.
+
+### macOS (Docker Desktop)
+
+Install Docker Desktop and give it 4 GB RAM or more. Default folder `~/claude-chat` (inside Docker Desktop's file
+sharing). Setup avoids GNU-only tools; the project folder is not re-owned on macOS. Open `http://localhost:15980`.
+
+### Rootless Docker and Podman (experimental)
+
+Setup finds the socket (`$XDG_RUNTIME_DIR/docker.sock`, `/run/podman/podman.sock`, the active docker context) and writes
+it as `DOCKER_SOCK` in `.env`; compose, `selfupdate` and `doctor` use that path. Podman needs `podman compose` and
+`systemctl --user enable --now podman.socket`.
+
 ### Other Linux
 
-Install Docker Engine and the Compose v2 plugin for your distribution, then run `./setup.sh`. On Fedora/RHEL with
-SELinux enforcing, bind mounts need the label: `sudo chcon -Rt container_file_t /opt/claude-chat`. Rootless Docker is
-not supported (the admin chat needs `/var/run/docker.sock`).
+Install Docker Engine and the Compose v2 plugin for your distribution, then run `./setup.sh`.
+
+### Admin chat, docker socket and permissions
+
+The admin chat (uid 1001, gid 0) needs the docker socket and the project folder; normal chats must not. Setup handles
+both outside Synology: if the socket is not owned by group 0 (Ubuntu: `root:docker 660`), `DOCKER_GID`,
+`DOCKER_SOCK_TARGET` and `DOCKER_SOCK_RELAY` are written to `.env` and the backend relays the socket for gid 0. The
+project folder becomes group root, mode 2770 (needs sudo), so normal chats cannot read the source or `.env`.
+
+### Time zone, ports, push
+
+`TZ` is taken from the host (default `Europe/Amsterdam`) and used by all containers. If port 15981 (watchdog) is taken,
+setup picks the next free one (`WATCHDOG_PORT`). Web push and PWA install need https (or localhost); setup warns when
+`APP_URL` is plain http. ufw/firewalld: open the web port yourself (setup prints the command; Docker-published ports
+bypass ufw rules).
 
 ### Windows with WSL2
 

@@ -54,3 +54,7 @@ signing/
 
 # schema for a fresh install
 !database/migrations/*.sql
+
+# Runtime-status van selfupdate/doctor
+last-good.json
+last-good.prev.json

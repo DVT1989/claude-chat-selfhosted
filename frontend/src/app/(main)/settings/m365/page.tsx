@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { agentsApi, type AgentDef } from '@/lib/api';
 import { AgentAvatar } from '@/components/chat/AgentBubble';
+import MailItem, { Svg, M365_ICON } from '@/components/settings/MailItem';
+import { MailRow, MailForm, usePersonalMail, KINDS, KIND_LIST, type Kind } from '@/components/settings/PersonalMail';
 import { M365LevelSeg, M365_LEVELS, type M365Level } from '@/components/M365Level';
 
 interface Tenant {
@@ -66,9 +68,9 @@ function AgentAccess({ tenant, agents, onSaved }: { tenant: Tenant; agents: Agen
   }
   if (!agents.length) return null;
   return (
-    <div className="m3-lvl px-4 pb-2">
+    <div className="m3-lvl em-sec">
       <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
-        className="w-full min-h-11 flex items-center gap-3 border-t border-(--border) text-left">
+        className="w-full min-h-11 flex items-center gap-3 text-left">
         <span className="text-sm font-semibold text-(--text)">Rechten per agent</span>
         <span className="flex-1 min-w-0 text-right text-xs text-(--muted) truncate">{summary}</span>
         <svg className={clsx('m3-chev w-4 h-4 text-(--muted) shrink-0', open && 'is-open')} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m6 9 6 6 6-6" /></svg>
@@ -89,7 +91,7 @@ function AgentAccess({ tenant, agents, onSaved }: { tenant: Tenant; agents: Agen
   );
 }
 
-const btn = 'text-sm font-medium px-4 py-2 rounded-lg transition-[filter,transform,background-color] duration-150 active:scale-[0.97] disabled:opacity-50';
+type Adding = Kind | 'm365';
 
 export default function M365Page() {
   const [tenants, setTenants] = useState<Tenant[] | null>(null);
@@ -99,13 +101,30 @@ export default function M365Page() {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
   const [agents, setAgents] = useState<AgentDef[]>([]);
+  const mail = usePersonalMail();
+  const [pickOpen, setPickOpen] = useState(false);
+  const [adding, setAdding] = useState<Adding | null>(null);
+  const [shown, setShown] = useState<Adding | null>(null); // keeps the flow rendered while it folds away
+  const seen = useRef<Set<string> | null>(null);
 
   const load = () => api<{ tenants: Tenant[] }>('/tenants').then((r) => setTenants(r.tenants)).catch((e) => { setState('error'); setMessage(e.message); });
   useEffect(() => { agentsApi.list().then((r) => setAgents(r.agents.filter((a) => !a.shared_by))).catch(() => undefined); }, []);
   useEffect(() => { void load(); return () => { if (timer.current) clearInterval(timer.current); }; }, []);
+  useEffect(() => {
+    if (adding) { setShown(adding); return; }
+    const t = setTimeout(() => setShown(null), 350);
+    return () => clearTimeout(t);
+  }, [adding]);
+
+  // Items present at first load do not pop in; later arrivals do.
+  const ids = tenants && mail.list ? [...tenants.map((t) => t.id), ...mail.list.map((c) => c.id)] : null;
+  if (ids && !seen.current) seen.current = new Set(ids);
+  const fresh = (id: string) => !!seen.current && !seen.current.has(id);
+
+  function stopLogin() { if (timer.current) clearInterval(timer.current); setLogin(null); }
 
   async function start() {
-    setMessage(''); setState('waiting');
+    setMessage(''); setState('waiting'); setAdding('m365'); setPickOpen(false);
     try {
       const l = await api<Login>('/login', { method: 'POST' });
       setLogin(l);
@@ -114,12 +133,20 @@ export default function M365Page() {
         const s = await api<{ status: string; message: string | null; tenantName: string | null }>('/login').catch(() => null);
         if (!s || s.status === 'pending') return;
         if (timer.current) clearInterval(timer.current);
-        if (s.status === 'done') { setState('done'); setMessage(`${s.tenantName} is gekoppeld.`); setLogin(null); void load(); }
-        else { setState('error'); setMessage(s.message ?? 'Inloggen mislukt.'); setLogin(null); }
+        if (s.status === 'done') { setState('done'); setMessage(`${s.tenantName} is gekoppeld.`); setLogin(null); setAdding(null); void load(); }
+        else { setState('error'); setMessage(s.message ?? 'Inloggen mislukt.'); setLogin(null); setAdding(null); }
       }, 2500);
     } catch (e) {
-      setState('error'); setMessage((e as Error).message);
+      setState('error'); setMessage((e as Error).message); setAdding(null);
     }
+  }
+
+  function cancelAdd() { stopLogin(); setState('idle'); setAdding(null); }
+
+  function choose(k: Adding) {
+    setMessage(''); mail.setBack(null); stopLogin(); setState('idle');
+    if (k === 'm365') { void start(); return; }
+    setPickOpen(false); setAdding(k);
   }
 
   async function remove(t: Tenant) {
@@ -128,73 +155,112 @@ export default function M365Page() {
     void load();
   }
 
+  const options: { k: Adding; tint: string; icon: React.ReactNode; label: string; hint: string }[] = [
+    { k: 'm365', tint: 'bg-sky-600', icon: M365_ICON, label: 'Microsoft 365', hint: 'Werk of school, via apparaatcode' },
+    ...KIND_LIST.map((k) => ({ k: k as Adding, tint: KINDS[k].tint, icon: KINDS[k].icon, label: k === 'icloud' ? 'iCloud' : KINDS[k].label,
+      hint: { icloud: 'Met app-specifiek wachtwoord', gmail: 'Inloggen met Google', outlook: 'Hotmail of Live, alleen lezen', imap: 'IMAP en optioneel SMTP' }[k] })),
+  ];
+  const order: Adding[] = ['m365', 'icloud', 'gmail', 'outlook', 'imap'];
+  options.sort((a, b) => order.indexOf(a.k) - order.indexOf(b.k));
+  const empty = tenants?.length === 0 && mail.list?.length === 0;
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-(--text)">Microsoft 365</h1>
-        <p className="text-sm text-(--muted) mt-1">
-          Volledig beheer met het gekoppelde account: mail en gedeelde mailboxen, OneDrive, SharePoint en agenda. Versturen en verwijderen pas na jouw akkoord. Agents hebben standaard geen toegang; per agent kies je lezen of lezen en schrijven. Na nieuwe rechten de tenant opnieuw koppelen.
-        </p>
+    <div className="space-y-4">
+      <div className="flex items-start gap-3 flex-wrap">
+        <div className="flex-1 min-w-0">
+          <h1 className="text-xl font-semibold text-(--text)">E-mail</h1>
+          <p className="text-sm text-(--muted) mt-1">Al je mailkoppelingen op één plek. Claude leest, zoekt en maakt concepten; versturen zet je per mailbox aan. Agents hebben standaard geen toegang. Verwijderen doet Claude nooit.</p>
+        </div>
+        <button type="button" className="em-btn em-add is-prim max-sm:w-full" aria-expanded={pickOpen} onClick={() => { setPickOpen(!pickOpen); if (!pickOpen && adding) cancelAdd(); }}>
+          <Svg><path d="M12 5v14M5 12h14" /></Svg>Toevoegen
+        </button>
       </div>
 
-      {message && (
-        <div className={clsx('rounded-lg px-4 py-3 text-sm border',
-          state === 'error' ? 'bg-red-500/10 border-red-500/30 text-red-400' : 'bg-green-500/10 border-green-500/30 text-green-500')}>
-          {message}
-        </div>
-      )}
-
-      <section className="rounded-xl border border-(--border) bg-(--input) divide-y divide-(--border)">
-        {tenants?.length === 0 && <p className="px-4 py-4 text-sm text-(--muted)">Nog geen tenants gekoppeld.</p>}
-        {tenants?.map((t) => (
-          <div key={t.id}>
-          <div className="flex items-center gap-3 px-4 py-3">
-            <span className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
-              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z" /></svg>
-            </span>
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium text-(--text) truncate">{t.config.tenantName}</p>
-              <p className="text-xs text-(--muted) truncate">{t.config.account} · {t.config.tenantId}</p>
-              {t.test_status === 'error' && <p className="text-xs text-red-400 mt-0.5">{t.test_message ?? 'Opnieuw inloggen nodig'}</p>}
-              {t.test_status !== 'error' && t.test_message && <p className="text-xs text-amber-500 mt-0.5">{t.test_message}</p>}
+      <div className={clsx('ll-fold', !pickOpen && 'is-shut')}>
+        <div>
+          <div className="em-pick" inert={!pickOpen}>
+            <h2 className="text-[13px] font-semibold text-(--text) mb-2 ml-1">Wat wil je koppelen?</h2>
+            <div className="em-grid">
+              {options.map((o, i) => (
+                <button key={o.k} type="button" className="em-opt" style={{ '--i': i } as React.CSSProperties} onClick={() => choose(o.k)}>
+                  <span className={clsx('em-tile', o.tint)}><Svg className="w-[18px] h-[18px]">{o.icon}</Svg></span>
+                  <span className="min-w-0"><b className="block text-sm font-semibold text-(--text)">{o.label}</b><span className="text-xs text-(--muted)">{o.hint}</span></span>
+                </button>
+              ))}
             </div>
-            <span className={clsx('text-[0.7rem] px-2 py-0.5 rounded-full shrink-0',
-              t.test_status === 'error' ? 'bg-red-500/15 text-red-400' : 'bg-green-500/15 text-green-500')}>
-              {t.test_status === 'error' ? 'Verlopen' : 'Actief'}
-            </span>
-            <button onClick={() => void remove(t)} className="text-xs text-(--muted) hover:text-red-400 transition-colors px-2 py-1">Verwijderen</button>
           </div>
-          <AgentAccess tenant={t} agents={agents} onSaved={() => void load()} />
-          </div>
-        ))}
-      </section>
+        </div>
+      </div>
 
-      <section className="rounded-card border border-(--border) bg-(--input) p-4 space-y-4">
-        {!login ? (
-          <div className="flex items-center justify-between gap-4">
-            <p className="text-sm text-(--text)">Tenant koppelen of een verlopen login vernieuwen</p>
-            <button onClick={() => void start()} disabled={state === 'waiting'} className={clsx(btn, 'shrink-0 whitespace-nowrap bg-(--accent-strong) text-white hover:brightness-95')}>
-              {state === 'waiting' ? 'Even geduld…' : 'Tenant koppelen'}
-            </button>
+      <div className={clsx('ll-fold', !adding && 'is-shut')}>
+        <div>
+          {shown === 'm365' && (
+            <section className="em-pick space-y-3" inert={!adding}>
+              <div className="flex items-center gap-3">
+                <span className="em-tile bg-sky-600"><Svg className="w-[18px] h-[18px]">{M365_ICON}</Svg></span>
+                <h2 className="flex-1 min-w-0 text-sm font-semibold text-(--text)">Microsoft 365 koppelen</h2>
+                <button type="button" onClick={cancelAdd} className="em-btn">Annuleren</button>
+              </div>
+              {!login ? (
+                <p className="text-sm text-(--muted) flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-(--accent) animate-pulse" />Even geduld…</p>
+              ) : (
+                <div className="space-y-3 pop-in">
+                  <p className="text-sm text-(--text)">1. Open <a className="text-(--accent) underline" href={login.verificationUri} target="_blank" rel="noreferrer">{login.verificationUri.replace('https://', '')}</a> en vul deze code in:</p>
+                  <button
+                    onClick={() => { void navigator.clipboard.writeText(login.userCode); setCopied(true); setTimeout(() => setCopied(false), 1500); }}
+                    className="w-full rounded-xl border border-dashed border-(--border) py-4 font-mono text-2xl tracking-[0.3em] text-(--text) hover:bg-(--bg)/50 transition-colors active:scale-[0.99]"
+                    title="Kopiëren"
+                  >
+                    {login.userCode}
+                    <span className="block text-xs font-sans tracking-normal text-(--muted) mt-1">{copied ? 'Gekopieerd' : 'Klik om te kopiëren'}</span>
+                  </button>
+                  <p className="text-sm text-(--text)">2. Log in met een beheerder van de tenant en geef toestemming (ook namens de organisatie). Na nieuwe rechten de tenant opnieuw koppelen.</p>
+                  <p className="text-xs text-(--muted) flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-(--accent) animate-pulse" />
+                    Wacht op je login · code geldig tot {new Date(login.expiresAt).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' })}
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+          {shown && shown !== 'm365' && (
+            <div inert={!adding}>
+              <MailForm key={shown} kind={shown} onCancel={cancelAdd}
+                onAdded={(text) => { setState('done'); setMessage(text); setAdding(null); void mail.load(); }} />
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className={clsx('ll-fold', !message && !mail.back && 'is-shut')}>
+        <div>
+          <div className={clsx('rounded-lg px-4 py-3 text-sm border', (mail.back ? mail.back.ok : state !== 'error') ? 'bg-green-500/10 border-green-500/30 text-green-600 dark:text-green-500' : 'bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-400')}>
+            {mail.back ? mail.back.text : message}
           </div>
-        ) : (
-          <div className="space-y-3">
-            <p className="text-sm text-(--text)">1. Open <a className="text-(--accent) underline" href={login.verificationUri} target="_blank" rel="noreferrer">{login.verificationUri.replace('https://', '')}</a> en vul deze code in:</p>
-            <button
-              onClick={() => { void navigator.clipboard.writeText(login.userCode); setCopied(true); setTimeout(() => setCopied(false), 1500); }}
-              className="w-full rounded-xl border border-dashed border-(--border) py-4 font-mono text-2xl tracking-[0.3em] text-(--text) hover:bg-(--bg)/50 transition-colors active:scale-[0.99]"
-              title="Kopiëren"
-            >
-              {login.userCode}
-              <span className="block text-xs font-sans tracking-normal text-(--muted) mt-1">{copied ? 'Gekopieerd' : 'Klik om te kopiëren'}</span>
-            </button>
-            <p className="text-sm text-(--text)">2. Log in met een beheerder van de tenant en geef toestemming (ook namens de organisatie).</p>
-            <p className="text-xs text-(--muted) flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-(--accent) animate-pulse" />
-              Wacht op je login · code geldig tot {new Date(login.expiresAt).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' })}
-            </p>
-          </div>
-        )}
+        </div>
+      </div>
+
+      <section className="em-list">
+        {tenants === null || mail.list === null ? <p className="px-4 py-4 text-sm text-(--muted)">Laden…</p> : null}
+        {empty && <p className="px-4 py-4 text-sm text-(--muted)">Nog geen mailkoppelingen. Kies Toevoegen om te beginnen.</p>}
+        {tenants?.map((t) => {
+          const err = t.test_status === 'error';
+          const n = agents.filter((a) => t.config.agent_access?.[a.id]).length;
+          return (
+            <MailItem key={t.id} tint="bg-sky-600" icon={M365_ICON} name={t.config.tenantName} label="Microsoft 365" fresh={fresh(t.id)}
+              tone={err ? 'err' : 'ok'} status={err ? (t.test_message ?? 'Opnieuw inloggen nodig') : `${t.config.account} · ${n} ${n === 1 ? 'agent' : 'agents'}`}>
+              <p className="text-xs text-(--muted) pb-2 break-all">{t.config.account} · {t.config.tenantId}</p>
+              {!err && t.test_message && <p className="text-xs text-amber-700 dark:text-amber-500 pb-2">{t.test_message}</p>}
+              <AgentAccess tenant={t} agents={agents} onSaved={() => void load()} />
+              <div className="em-acts flex flex-wrap gap-2 pt-3 border-t border-(--border)">
+                <button type="button" onClick={() => void start()} disabled={state === 'waiting'} className="em-btn"><Svg><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5" /></Svg>Opnieuw inloggen</button>
+                <span className="em-sp flex-1" />
+                <button type="button" onClick={() => void remove(t)} className="em-btn text-red-700 dark:text-red-400"><Svg><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" /></Svg>Verwijderen</button>
+              </div>
+            </MailItem>
+          );
+        })}
+        {mail.list?.map((c) => <MailRow key={c.id} conn={c} agents={agents} onChange={() => void mail.load()} fresh={fresh(c.id)} />)}
       </section>
     </div>
   );

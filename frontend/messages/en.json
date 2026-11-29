@@ -276,7 +276,7 @@
     "dialogNewTitle": "New project",
     "dialogEditTitle": "Project settings",
     "name": "Name",
-    "namePlaceholder": "For example Website Sportclub",
+    "namePlaceholder": "For example New website",
     "color": "Colour",
     "instructions": "Instructions",
     "instructionsHint": "Saved as CLAUDE.md in the shared project folder. Every chat in the project uses them.",

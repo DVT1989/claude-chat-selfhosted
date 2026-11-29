@@ -276,7 +276,7 @@
     "dialogNewTitle": "Nieuw project",
     "dialogEditTitle": "Projectinstellingen",
     "name": "Naam",
-    "namePlaceholder": "Bijvoorbeeld Website Sportclub",
+    "namePlaceholder": "Bijvoorbeeld Nieuwe website",
     "color": "Kleur",
     "instructions": "Instructies",
     "instructionsHint": "Komen als CLAUDE.md in de gedeelde projectmap. Alle chats van het project gebruiken ze.",

@@ -107,8 +107,8 @@ test('/open@BotName works like /open', async () => {
   const f = fakes();
   const bot = createBot(f.deps);
   const link = paired();
-  await bot.handleUpdate(link, upd(OWNER, '/gesprekken@DaveClaudeBot'));
-  await bot.handleUpdate(link, upd(OWNER, '/open@DaveClaudeBot 1'));
+  await bot.handleUpdate(link, upd(OWNER, '/gesprekken@SamClaudeBot'));
+  await bot.handleUpdate(link, upd(OWNER, '/open@SamClaudeBot 1'));
   assert.equal(f.state.active, 'c1');
 });
 

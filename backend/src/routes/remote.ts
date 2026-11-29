@@ -329,7 +329,7 @@ async function looks(userId: string): Promise<{ accent: string; initials: string
   } catch { return { accent: '#CC785C', initials: '?', avatar: null }; }
 }
 
-/** "Sam kijkt mee" on the PC: on unless the operator switched it off in Profiel. */
+/** "<naam> kijkt mee" on the PC: on unless the operator switched it off in Profiel. */
 async function noticeOn(userId: string): Promise<boolean> {
   try {
     const r = await query<{ on: boolean | null }>("SELECT (preferences->>'remote_notice')::boolean AS on FROM users WHERE id = $1", [userId]);

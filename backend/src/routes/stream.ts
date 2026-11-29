@@ -333,7 +333,7 @@ async function startOrJoinStream(
   // ── Join an in-flight task if one exists for this conversation ──
   const existing = broker.getActiveTask(conv.id);
   if (existing) {
-    // shared chat: a question of another member waits in the queue instead of being lost ("na Sam")
+    // shared chat: a question of another member waits in the queue instead of being lost ("na <naam>")
     const running = askerOf.get(conv.id);
     if (userMessage.trim() && running && running !== req.user!.userId && (await convAccess(conv.id, req.user!.userId))?.shared) {
       await queue.enqueue(conv.id, req.user!.userId, userMessage, attachmentIds);
@@ -442,7 +442,7 @@ export interface StartRunOptions {
  * Telegram bot). Persists the user message and an assistant placeholder, then runs in the background.
  * Returns busy when a run is already active for this conversation.
  */
-const askerOf = new Map<string, string>(); // conversation -> user whose run is active (shared projects: queue "na Sam")
+const askerOf = new Map<string, string>(); // conversation -> user whose run is active (shared projects: queue "na <naam>")
 
 export async function startConversationRun(o: StartRunOptions): Promise<{ busy: true } | { busy: false; assistantMsgId: string }> {
   // Take the conversation's task slot synchronously, before any await: otherwise a web and a

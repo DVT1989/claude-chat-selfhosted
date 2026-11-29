@@ -2,8 +2,8 @@
 
 package main
 
-// macOS: "Sam kijkt mee" as a Dynamic Island at the top of the screen and a coloured halo with a name
-// pill at the pointer ("Sam" blue, "Claude" orange), like on Windows. The agent is built without cgo,
+// macOS: "<naam> kijkt mee" as a Dynamic Island at the top of the screen and a coloured halo with a name
+// pill at the pointer ("<naam>" blue, "Claude" orange), like on Windows. The agent is built without cgo,
 // so the windows live in one long-running osascript (JXA/AppKit) process started by the desktop helper
 // in the user's GUI session. Go writes the state as JSON to a file; the script polls it, follows the
 // real pointer itself at 60 fps and prints "hangup" when the red button on the island is clicked.

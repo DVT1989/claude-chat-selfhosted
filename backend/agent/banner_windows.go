@@ -2,7 +2,7 @@
 
 package main
 
-// "Sam kijkt mee" as a Dynamic Island at the top of the main screen for the whole remote session:
+// "<naam> kijkt mee" as a Dynamic Island at the top of the main screen for the whole remote session:
 // the operator's photo (or initials) on the left, "kijkt mee" small with a breathing green dot and the
 // name large, a red hang-up button on the right that ends the session from the PC. It drops in from
 // the top as a small circle and unfolds with a spring, morphs when Claude takes over ("Claude",

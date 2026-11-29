@@ -12,7 +12,7 @@ test('resumePlan: a run killed during a tool call (still streaming at boot, mark
 });
 
 test('resumePlan: replay of today: answer finished with "Typ verder" before the helper restarted the backend', () => {
-  // 07:37 selfupdate backend frontend, answer done (metadata {}), restart minutes later, Sam typed at 07:55
+  // 07:37 selfupdate backend frontend, answer done (metadata {}), restart minutes later, the user typed at 07:55
   const finished = asst({}, 3);
   assert.equal(resumePlan(finished, { deploy: false, recentResumes: 0, now: NOW }), null); // old behaviour: waits for "verder"
   assert.equal(resumePlan(finished, { deploy: true, recentResumes: 0, now: NOW }), 'deploy-check'); // now: continues by itself

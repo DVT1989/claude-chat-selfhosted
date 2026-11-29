@@ -2431,7 +2431,7 @@ html[data-theme="light"] .ag-ink, html[data-theme="light-blue"] .ag-ink { color:
 @media (min-width: 768px) { .tkm2-desk { display: inline; } }
 @media (prefers-reduced-motion: reduce) { .tkm2 > .tkm2-btn, .tkm2.is-in > .tkm2-btn { transition: opacity 120ms; } .mring-f { transition: none; } .mring.is-pulse { animation: none; } }
 
-/* Meter-popovers: dichter glas (Sam 2026-11-27) */
+/* Meter-popovers: dichter glas */
 .glass-menu.tkm2-pop::before, .glass-menu.meter-pop::before {
   background: var(--lg-sheen), linear-gradient(var(--lg-tint), var(--lg-tint)), color-mix(in srgb, var(--g-bg-base) 97%, transparent);
   /* inside the composer card (backdrop root) the blur has nothing to blur: the near-solid base does the work */

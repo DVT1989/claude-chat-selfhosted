@@ -117,7 +117,7 @@ const asks = new Map();     // tabId -> { nonce, resolve }
 const uiEval = (tabId, expr) => send(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: false, timeout: 3000 }).then((r) => r.result?.value).catch(() => undefined);
 const uiCall = (tabId, call) => uiEval(tabId, `(${OVERLAY_JS}).${call}`);
 async function uiEnd(tabId) { if (attached.has(tabId)) await uiCall(tabId, 'end()'); }
-const NEE = () => fail('De gebruiker wil nu niet dat je in dit tabblad werkt (die is daar zelf bezig of heeft Claude gestopt). Doe het later of vraag het in de chat.');
+const NEE = () => fail('De gebruiker wil nu niet dat je in dit tabblad werkt (die is daar zelf bezig of heeft Claude gestopt). Doe het later of vraag het hem in de chat.');
 // Stop (overlay of zijpaneel): meteen alles laten vallen. Antwoord op de toestemmingsvraag: ja of nee.
 function stopTab(id) {
   const q = asks.get(id);

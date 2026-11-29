@@ -3,7 +3,7 @@
 package main
 
 // On-screen name label: while someone works remotely, the real Windows pointer is coloured
-// (cursor_windows.go) and a small pill with the name sits beside it ("Sam" blue, "Claude" orange).
+// (cursor_windows.go) and a small pill with the name sits beside it ("<naam>" blue, "Claude" orange).
 // Pills are drawn with per-pixel alpha (UpdateLayeredWindow): soft rounded edges, a faint rim and
 // anti-aliased text, in the style of the app. Click-through, top-most, excluded from screen capture.
 

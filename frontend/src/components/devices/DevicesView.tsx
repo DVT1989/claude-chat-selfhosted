@@ -4,7 +4,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import clsx from 'clsx';
-import { CopyButton, Disclosure, PfHead, Step } from '../settings/ui';
+import { CopyButton, Disclosure, EmptyState, PfHead, Step } from '../settings/ui';
+import { Toggle } from '../settings/SettingRow';
+import { NavIcons } from '../navItems';
 import { api, ago, getAllUsers, setAllUsers, alertsOf, Badge, btn, Device, DeviceIcon, diskUsedPct, ghost, osLabel, primary, UsageBar } from './shared';
 
 interface Enroll { code: string; expiresAt: string; windowsUrl: string; macCommand: string }
@@ -109,7 +111,7 @@ function MonitorTable({ devices, latest, showOwner }: { devices: Device[]; lates
       <div className="flex flex-wrap items-center gap-2">
         {([['all', 'Alle'], ['online', 'Online'], ['offline', 'Offline'], ['attention', 'Aandacht']] as Array<[Filter, string]>).map(([f, label]) => (
           <button key={f} onClick={() => setFilter(f)}
-            className={clsx('text-xs px-3 py-1.5 rounded-full border transition-colors', filter === f ? 'bg-(--accent-strong) border-(--accent-strong) text-white' : 'border-(--border) text-(--muted) hover:text-(--text)')}>
+            className={clsx('text-xs px-3 py-1.5 rounded-full border transition-colors', filter === f ? 'sel-on border-transparent' : 'border-(--border) text-(--muted) hover:text-(--text)')}>
             {label} <span className="tabular-nums opacity-70">{count(f)}</span>
           </button>
         ))}
@@ -119,7 +121,7 @@ function MonitorTable({ devices, latest, showOwner }: { devices: Device[]; lates
       </div>
 
       <div className="rounded-xl border border-(--border) bg-(--input) overflow-hidden">
-        <div className="hidden lg:grid grid-cols-[minmax(12rem,2fr)_minmax(8rem,1.2fr)_minmax(7rem,1fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_minmax(10rem,1.6fr)] gap-3 px-4 py-2 text-[11px] uppercase tracking-wide text-(--muted) border-b border-(--border)">
+        <div className="hidden lg:grid grid-cols-[minmax(9rem,2fr)_minmax(7rem,1.2fr)_minmax(6rem,1fr)_minmax(6rem,1fr)_minmax(6rem,1fr)_minmax(8rem,1.6fr)] gap-3 px-4 py-2 text-[11px] uppercase tracking-wide text-(--muted) border-b border-(--border)">
           <span>Apparaat</span><span>Besturingssysteem</span><span>Gebruiker</span><span>Schijf</span><span>Laatst gezien</span><span>Aandacht</span>
         </div>
         {rows.length === 0 && <p className="px-4 py-4 text-sm text-(--muted)">Geen apparaten in deze selectie.</p>}
@@ -129,11 +131,11 @@ function MonitorTable({ devices, latest, showOwner }: { devices: Device[]; lates
           return (
             <button key={d.id} onClick={() => router.push(`/settings/apparaten/${d.id}`)}
               className={clsx('w-full text-left grid gap-x-3 gap-y-1 px-4 py-3 border-b border-(--border) last:border-0 hover:bg-(--border)/40 transition-colors',
-                'grid-cols-[1fr_auto] lg:grid-cols-[minmax(12rem,2fr)_minmax(8rem,1.2fr)_minmax(7rem,1fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_minmax(10rem,1.6fr)] items-center',
+                'grid-cols-[1fr_auto] lg:grid-cols-[minmax(9rem,2fr)_minmax(7rem,1.2fr)_minmax(6rem,1fr)_minmax(6rem,1fr)_minmax(6rem,1fr)_minmax(8rem,1.6fr)] items-center',
                 !d.enabled && 'opacity-60')}>
               <span className="flex items-center gap-2.5 min-w-0">
                 <span className="relative shrink-0">
-                  <span className={clsx('w-8 h-8 rounded-lg text-white flex items-center justify-center', d.os === 'nasbrowser' ? 'bg-sky-600' : 'bg-indigo-500')}><DeviceIcon os={d.os} className="w-4 h-4" /></span>
+                  <span className={clsx('dv-ico w-8 h-8 rounded-lg flex items-center justify-center', d.os === 'nasbrowser' && 'br')}><DeviceIcon os={d.os} className="w-4 h-4" /></span>
                   <span className={clsx('absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-(--input)', d.online ? 'bg-green-500' : 'bg-zinc-400')} />
                 </span>
                 <span className="min-w-0">
@@ -284,24 +286,17 @@ export default function DevicesView({ mode }: { mode: 'monitor' | 'manage' }) {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center gap-3">
-        <div className="flex-1">
-          <h1 className="text-xl font-semibold text-(--text)">Apparaten</h1>
-          {devices && devices.length > 0 && <p className="text-sm text-(--muted)">{online} van {devices.length} online</p>}
-        </div>
+      <PfHead title="Apparaten" desc={devices && devices.length > 0 ? `${online} van ${devices.length} online` : undefined}>
         {data?.isAdmin && (
-          <label className="flex items-center gap-2 text-sm text-(--muted) cursor-pointer select-none">
+          <label className="flex items-center gap-2 text-[13px] text-(--muted) cursor-pointer select-none">
             <span>Alle gebruikers</span>
-            <button type="button" role="switch" aria-checked={all} aria-label="Alle gebruikers" onClick={() => toggleAll(!all)}
-              className={clsx('relative w-11 h-6 rounded-full transition-colors shrink-0', all ? 'bg-(--accent)' : 'bg-(--border)')}>
-              <span className={clsx('absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform', all ? 'translate-x-5.5' : 'translate-x-0.5')} />
-            </button>
+            <Toggle checked={all} onChange={toggleAll} label="Alle gebruikers" />
           </label>
         )}
         {manage
-          ? !adding && <button className={primary} onClick={startAdd}>Toevoegen</button>
-          : <Link href="/settings/agent" className={ghost}>Beheren</Link>}
-      </div>
+          ? !adding && <button className="pf-btn pri" onClick={startAdd}>Toevoegen</button>
+          : !!devices?.length && <Link href="/settings/agent" className="pf-btn">Agent installeren</Link>}
+      </PfHead>
 
       {msg && (
         <div className={clsx('rounded-lg px-4 py-3 text-sm border', msg.ok ? 'bg-green-500/10 border-green-500/30 text-(--ok)' : 'bg-red-500/10 border-red-500/30 text-(--bad)')}>
@@ -348,7 +343,10 @@ export default function DevicesView({ mode }: { mode: 'monitor' | 'manage' }) {
       )}
 
       {devices?.length === 0 && !adding && (
-        <p className="text-sm text-(--muted)">Nog geen apparaten.{!manage && <> <Link href="/settings/agent" className="text-(--accent) hover:underline">Toevoegen</Link></>}</p>
+        <EmptyState icon={NavIcons.devices('w-10 h-10')} title="Nog geen apparaten"
+          desc="Installeer de Claude Agent op een pc of koppel een browser, dan kan Claude meekijken en werken.">
+          <Link href="/settings/agent" className="pf-btn pri tm-soon-act">Agent installeren</Link>
+        </EmptyState>
       )}
 
       {manage ? (

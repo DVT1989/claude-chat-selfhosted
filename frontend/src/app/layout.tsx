@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from 'next/font/google';
 import { I18nProvider } from '@/lib/i18n';
 import { cookies } from 'next/headers';
 import SwRegister from '@/components/SwRegister';
+import ErrorReporter from '@/components/ErrorReporter';
 import ThemeProvider from '@/components/ThemeProvider';
 import AppSplash, { SPLASH_HEAD_SCRIPT, SPLASH_HIDE_SCRIPT } from '@/components/AppSplash';
 import splashImages from '@/components/splashImages.json';
@@ -84,6 +85,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
             {/* soft coloured orbs that drift and breathe slowly (html.bg-motion), behind everything */}
             <div className="bg-orbs" aria-hidden><i /><i /><i /><i /></div>
             <SwRegister />
+            <ErrorReporter />
             {children}
           </ThemeProvider>
         </I18nProvider>

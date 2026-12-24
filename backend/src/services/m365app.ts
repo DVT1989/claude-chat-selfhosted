@@ -11,7 +11,7 @@ import { redis } from '../redis';
 import { decrypt } from './crypto';
 
 export const M365APP_TYPE = 'm365app';
-const TOKEN_TTL_SEC = 6 * 3600;
+const TOKEN_TTL_SEC = 24 * 3600;
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAIL = /^[^\s@/\\?#%]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
@@ -141,7 +141,7 @@ export async function issueM365appToken(userId: string, connectorId: string): Pr
 }
 export async function m365appForToken(token: string): Promise<{ userId: string; connectorId: string } | null> {
   if (!token || token.length < 20 || token.length > 100) return null;
-  const v = await redis.get(tokenKey(token));
+  const v = await redis.getex(tokenKey(token), "EX", TOKEN_TTL_SEC);
   if (!v) return null;
   try { return JSON.parse(v) as { userId: string; connectorId: string }; } catch { return null; }
 }

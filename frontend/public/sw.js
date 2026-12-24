@@ -8,7 +8,7 @@
  * v4: auto-refresh assets when new SW activates
  */
 
-const CACHE = 'claude-code-v14';
+const CACHE = 'claude-code-v16';
 
 const PRECACHE = [
   '/manifest.json',
@@ -52,7 +52,8 @@ self.addEventListener('fetch', (e) => {
 
 
 // API calls (including SSE streams): always network
-  if (url.pathname.startsWith('/api/')) return;
+  // Passwords (…/secrets/…/reveal) never enter the cache: also excluded by name
+  if (url.pathname.startsWith('/api/') || url.pathname.includes('/secrets/')) return;
 
 
 // Next.js static chunks: cache-first + background revalidate
@@ -107,8 +108,18 @@ self.addEventListener('push', (e) => {
       ...(Array.isArray(data.actions) && data.actions.length ? { actions: data.actions.slice(0, 2) } : {}),
       requireInteraction: false,
     });
+    await syncBadge(data.badge);
   })());
 });
+
+// ── App badge: total of unread conversations, sent by the server in the push payload (Badging API;
+// iOS 16.4+ PWA, Chrome/Edge installed PWA). The app keeps it up to date while it is open (SwRegister).
+async function syncBadge(n) {
+  if (!('setAppBadge' in navigator) || typeof n !== 'number') return;
+  try {
+    if (n > 0) await navigator.setAppBadge(n); else await navigator.clearAppBadge();
+  } catch (_) { /* best effort */ }
+}
 
 // ── Notification click — open the conversation in an existing window or a new one ──
 // The url is made absolute within the scope. An open window gets a postMessage (the app's
@@ -120,9 +131,12 @@ self.addEventListener('message', (e) => {
   if (e.data && e.data.type === 'OPEN_URL_ACK' && pendingAck) pendingAck();
 });
 
+self.addEventListener('notificationclose', (e) => { e.waitUntil(syncBadge()); });
+
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   const d = e.notification.data || {};
+  e.waitUntil(syncBadge());
   let path = d.url || (d.conversationId ? '/chat/' + d.conversationId : '/chat');
   let target;
   try {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { crewOf, freeSlots, hasCutOffAgent, liveStep, MAX_RUNNING } from './delegations';
+import { cleanOpenPoints, crewOf, freeSlots, hasCutOffAgent, liveStep, looksUnfinished, MAX_NUDGES, MAX_RUNNING, nudgeText, parentWakeText } from './delegations';
 
 test('delegations: at most 3 at once per user, and none above the 80% line', () => {
   assert.equal(MAX_RUNNING, 3);
@@ -49,4 +49,25 @@ test('delegations: crew and the agent at work (history and stored events)', () =
   assert.equal(crewOf(back).crew.length, 2);
   const stored = [{ type: 'agent_start', toolUseId: 'x', agentId: 'builder', agentName: 'Builder' }, { type: 'agent_result', toolUseId: 'x' }];
   assert.deepEqual(crewOf(stored), { crew: [{ id: 'builder', name: 'Builder' }], active: null });
+});
+
+test('delegations: a report that says the agent still works counts as not finished', () => {
+  assert.equal(looksUnfinished('Ik heb Builder de schakelaar laten halen. Ze werkt nog, en haar verslag met getallen ontbreekt.'), true);
+  assert.equal(looksUnfinished('Ik heb nog geen inhoudelijk verslag van Sanne ontvangen.'), true);
+  assert.equal(looksUnfinished(''), true);
+  assert.equal(looksUnfinished('Live: nee, uitrol nodig: wachtrij #149. Open punten: geen.'), false);
+  assert.equal(looksUnfinished('De knop werkt nog niet op mobiel; staat bij open punten.'), false);
+});
+
+test('delegations: open points are short, clean and at most 5', () => {
+  assert.deepEqual(cleanOpenPoints(['- Uitrol #149', 'uitrol #149', 'geen', '', 'Akkoord van Sam op de prijs']), ['Uitrol #149', 'Akkoord van Sam op de prijs']);
+  assert.equal(cleanOpenPoints(['a', 'b', 'c', 'd', 'e', 'f']).length, 5);
+  assert.deepEqual(cleanOpenPoints('geen lijst'), []);
+});
+
+test('delegations: wake text for the parent starts with the line the chat parses', () => {
+  const t = parentWakeText({ agent: 'Builder', title: 'Knop bouwen', outcome: 'klaar', summary: 'Gebouwd.', openPoints: ['Uitrol #3'], conversationId: 'c1' });
+  assert.match(t.split('\n')[0], /De werkplek van Builder is klaar: Knop bouwen/);
+  assert.match(t, /- Uitrol #3/);
+  assert.match(nudgeText('Builder', 1, MAX_NUDGES, ''), /terugsturen 1 van 2/);
 });

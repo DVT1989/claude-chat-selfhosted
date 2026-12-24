@@ -47,6 +47,16 @@ before(async () => {
           if (/ReadWrite|Send/.test(f.get('scope') ?? '')) return json({ error: 'unexpected write scope' }, 400);
           return json({ access_token: 'READ-AT' });
         }
+        // linked on the set before Tasks.ReadWrite: only the Tasks scope needs consent
+        if (f.get('refresh_token') === 'PRETASKS') {
+          if (/Tasks\./.test(f.get('scope') ?? '')) return json({ error: 'invalid_grant', error_description: 'AADSTS65001: The user or administrator has not consented' }, 400);
+          return json({ access_token: 'PRETASKS-AT', refresh_token: 'PRETASKS2' });
+        }
+        // linked on the set with Tasks but before the Teams scopes: only the Teams scopes need consent
+        if (f.get('refresh_token') === 'PRETEAMS') {
+          if (/Team\.|Channel/.test(f.get('scope') ?? '')) return json({ error: 'invalid_grant', error_description: 'AADSTS65001: The user or administrator has not consented' }, 400);
+          return json({ access_token: 'PRETEAMS-AT', refresh_token: 'PRETEAMS2' });
+        }
         if (f.get('refresh_token') === 'OLD') {
           if (/Files\.ReadWrite\.All|Sites\.Read\.All/.test(f.get('scope') ?? '')) return json({ error: 'invalid_grant', error_description: 'AADSTS65001: The user or administrator has not consented' }, 400);
           return json({ access_token: 'LEGACY-AT', refresh_token: 'OLD2' });
@@ -98,14 +108,33 @@ test('a tenant linked before the write rights keeps working on its old rights', 
   const { encrypt } = await import('./crypto');
   const before = refreshCalls;
   assert.equal(await graphAccessToken(userId, 'tenant-123', encrypt(JSON.stringify({ refresh_token: 'OLD' }))), 'LEGACY-AT');
-  assert.equal(refreshCalls - before, 3, 'new set first, then the older sets');
+  assert.equal(refreshCalls - before, 5, 'new set first, then the older sets');
+});
+
+test('a tenant linked before Tasks.ReadWrite falls back to its previous write set, not a smaller one', async () => {
+  const { graphAccessToken } = await import('./m365');
+  const { encrypt } = await import('./crypto');
+  const before = refreshCalls;
+  assert.equal(await graphAccessToken(userId, 'tenant-123', encrypt(JSON.stringify({ refresh_token: 'PRETASKS' }))), 'PRETASKS-AT');
+  assert.equal(refreshCalls - before, 3, 'new set, the Tasks set, then the previous write set');
+});
+
+test('a tenant linked before the Teams scopes keeps Tasks and everything else', async () => {
+  const { graphAccessToken } = await import('./m365');
+  const { encrypt } = await import('./crypto');
+  const before = refreshCalls;
+  assert.equal(await graphAccessToken(userId, 'tenant-123', encrypt(JSON.stringify({ refresh_token: 'PRETEAMS' }))), 'PRETEAMS-AT');
+  assert.equal(refreshCalls - before, 2, 'new set, then the set without Teams');
 });
 
 test('scopes manage mail (own + shared), OneDrive, SharePoint, calendar and deploy Intune apps; tenant stays read-only', async () => {
-  const { M365_SCOPES } = await import('./m365');
-  for (const s of ['Mail.ReadWrite', 'Mail.ReadWrite.Shared', 'Mail.Send', 'Mail.Send.Shared', 'Files.ReadWrite.All', 'Sites.ReadWrite.All', 'Calendars.ReadWrite', 'DeviceManagementApps.ReadWrite.All', 'Group.Read.All']) {
+  const { M365_SCOPES, M365_READ_SCOPES } = await import('./m365');
+  for (const s of ['Mail.ReadWrite', 'Mail.ReadWrite.Shared', 'Mail.Send', 'Mail.Send.Shared', 'Files.ReadWrite.All', 'Sites.ReadWrite.All', 'Calendars.ReadWrite', 'Tasks.ReadWrite', 'Team.ReadBasic.All', 'Channel.ReadBasic.All', 'ChannelMessage.Send', 'DeviceManagementApps.ReadWrite.All', 'Group.Read.All']) {
     assert.ok(M365_SCOPES.split(' ').includes(`https://graph.microsoft.com/${s}`), s);
   }
+  assert.ok(!M365_READ_SCOPES.includes('Tasks'), 'read-only tokens get no To Do rights');
+  assert.ok(!M365_SCOPES.includes('ChannelMessage.ReadWrite') && !M365_SCOPES.includes('Chat.'), 'Teams: only post, no edit/delete, no chats');
+  assert.ok(!M365_READ_SCOPES.includes('ChannelMessage'), 'read-only tokens cannot post');
   assert.ok(!M365_SCOPES.includes('Directory.ReadWrite'), 'tenant directory stays read-only');
   assert.ok(!M365_SCOPES.includes('User.ReadWrite.All'), 'users stay read-only');
 });

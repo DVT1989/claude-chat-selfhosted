@@ -44,7 +44,7 @@ function Fold({ open, children }: { open: boolean; children: React.ReactNode }) 
   return <div className={clsx('tk-msub', open && 'open')} aria-hidden={!open} inert={!open}><div>{children}</div></div>;
 }
 
-export default function TaskMemory({ t, onChange }: { t: TaskDef; onChange: Change }) {
+export default function TaskMemory({ t, onChange, children }: { t: TaskDef; onChange: Change; children?: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<Mode>(t.memory_mode ?? 'stack');
   const [draft, setDraft] = useState(t.prompt);
@@ -95,6 +95,8 @@ export default function TaskMemory({ t, onChange }: { t: TaskDef; onChange: Chan
     try {
       const r = await tasksApi.refine(t.id, want.trim(), c.signal);
       setProp(r.prompt); setView('edit'); setPropOpen(true); setPhase('idle');
+      // the server switches 'Run als admin' off for a rewritten prompt: show that
+      if (t.run_as_admin) void onChange(tasksApi.list());
     } catch (e) {
       if (c.signal.aborted || (e as Error).name === 'AbortError') { setPhase('idle'); return; }
       setErrMsg((e as { status?: number }).status === 429 ? (e as Error).message : 'Het is niet gelukt. Probeer het opnieuw.');
@@ -117,16 +119,19 @@ export default function TaskMemory({ t, onChange }: { t: TaskDef; onChange: Chan
 
   return (
     <>
-      <button type="button" className="pf-row tk-more" aria-expanded={open} aria-controls={`tkm-${t.id}`} onClick={() => setOpen((o) => !o)}>
-        <span className="pf-t">
-          <b>Geheugen en opdracht</b>
-          <span className="tk-chips">
-            <span className={clsx('tk-chip', mode === 'fresh' && 'on')}>Geheugen: {mode === 'fresh' ? 'elke keer nieuw' : 'opstapelen'}</span>
-            {t.prompt.trim() && <span className="tk-chip on">Eigen opdracht</span>}
+      <div className="tk-foot">
+        <button type="button" className="tk-more" aria-expanded={open} aria-controls={`tkm-${t.id}`} onClick={() => setOpen((o) => !o)}>
+          <span className="pf-t">
+            <b>Geheugen en opdracht</b>
+            <span className="tk-chips">
+              <span className={clsx('tk-chip', mode === 'fresh' && 'on')}>Geheugen: {mode === 'fresh' ? 'elke keer nieuw' : 'opstapelen'}</span>
+              {t.prompt.trim() && <span className="tk-chip on">Eigen opdracht</span>}
+            </span>
           </span>
-        </span>
-        <span className="tk-chev w-5 h-5 shrink-0">{IcChev}</span>
-      </button>
+          <span className="tk-chev w-5 h-5 shrink-0">{IcChev}</span>
+        </button>
+        {children && <div className="tk-acts">{children}</div>}
+      </div>
 
       <div className={clsx('pf-fold', open && 'open')} id={`tkm-${t.id}`} inert={!open}>
         <div>

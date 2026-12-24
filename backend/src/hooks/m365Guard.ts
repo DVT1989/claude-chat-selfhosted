@@ -10,6 +10,8 @@
 export interface GuardPolicy { tenants: Array<{ alias: string; access: Record<string, 'read' | 'write'> }> }
 export interface HookInput { tool_name?: string; tool_input?: Record<string, unknown>; agent_id?: string; agent_type?: string }
 
+/** Conversation login (Inloggen met 365): token file and proxy are for the main session only, never for subagents. */
+const SESSION = /\.m365login|m365login-|m365session|\.m3\w*\*|\.m\*|\*\.token|\.\*token/i;
 const GENERIC = /\.m365-|m365-[\w.-]*token|graph\.microsoft\.com|login\.microsoftonline\.com|\.m36\*|\.m\*|\.\*token|\*\.token|\.m365\b/i;
 const WRITE = /-X\s*['"]?(POST|PUT|PATCH|DELETE)\b|--request\s*['"]?(POST|PUT|PATCH|DELETE)|\bGW\b|--data|--upload-file|\s-d\s|\s-T\s|sendMail|\/send\b/i;
 
@@ -30,8 +32,9 @@ function targets(tool: string, input: Record<string, unknown>): string {
 export function decide(input: HookInput, policy: GuardPolicy): string | null {
   const caller = input.agent_type || input.agent_id;
   if (!caller) return null; // main thread of the run: keeps its access
-  if (!policy.tenants.length) return null;
   const text = targets(String(input.tool_name ?? ''), input.tool_input ?? {});
+  if (text && SESSION.test(text)) return 'Het Microsoft 365-sessietoken van dit gesprek en de bijbehorende proxy zijn alleen voor de hoofdsessie, niet voor agents. Vraag de hoofdsessie om de actie uit te voeren.';
+  if (!policy.tenants.length) return null;
   if (!text || !GENERIC.test(text)) return null;
   const slug = input.agent_type ?? '';
   const named = policy.tenants.filter((t) => text.includes(`.m365-${t.alias}`) || text.includes(`m365-${t.alias}.token`));

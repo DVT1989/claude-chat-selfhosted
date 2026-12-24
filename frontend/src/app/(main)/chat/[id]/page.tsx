@@ -15,11 +15,13 @@ async function getConversation(id: string, cookieHeader: string): Promise<Conver
     const data = await res.json() as {
       conversation: ConversationDetail;
       messages: Message[];
+      has_more?: boolean;
       connectors: ConversationDetail['connectors'];
     };
     return {
       ...data.conversation,
       messages: data.messages,
+      has_more: data.has_more,
       connectors: data.connectors,
     };
   } catch {
@@ -57,6 +59,9 @@ export default async function ConversationPage({
         key={conversation.id}
         conversationId={conversation.id}
         initialMessages={conversation.messages}
+        initialHasMore={!!conversation.has_more}
+        discardWhenEmpty
+        agentId={typeof meta.agent_id === 'string' ? meta.agent_id : null}
       />
     </div>
   );

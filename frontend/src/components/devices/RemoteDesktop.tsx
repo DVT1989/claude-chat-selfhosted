@@ -83,6 +83,9 @@ const HINT_KEY = 'cc:rd-touch-hint';
 interface PwInfo { host: string | null; accounts: Array<{ id: string; username: string }>; offer: { host: string; username: string; kind: 'new' | 'update' } | null; choose: boolean }
 type PwBanner = { kind: 'offer'; host: string; username: string; update: boolean } | { kind: 'choose'; host: string; accounts: PwInfo['accounts'] };
 
+type Meter = { fps: number; age: number; chunk: number; queue: number; open: number; rtt: number; decAvg: number; decMax: number; gap: number; srv: null | { agentAge: number; queued: number; drops: number } };
+const sec = (ms: number) => (ms < 0 ? '\u2013' : ms < 10000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`);
+
 export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }) {
   const isMac = d.os === 'darwin';
   const isNas = d.os === 'nasbrowser';
@@ -162,6 +165,10 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
   const textKeys = useRef<Set<string>>(new Set());
   const pressed = useRef<Set<string>>(new Set());
   const counters = useRef({ frames: 0, bytes: 0 });
+  // meter (optional): arrival times, open input posts, decode time, numbers from the server
+  const [meterOn, setMeterOn] = useState(false);
+  const [meter, setMeter] = useState<Meter | null>(null);
+  const mt = useRef({ lastFrame: 0, lastChunk: 0, open: 0, rtt: 0, decSum: 0, decN: 0, decMax: 0, gapMax: 0, gapAt: 0, srv: null as null | { agentAge: number; queued: number; drops: number } });
   const scaleRef = useRef(1);
   const dims = useRef({ W: 16, H: 9 });
   const view = useRef({ z: 1, x: 0, y: 0, base: 1, vw: 1, vh: 1 });
@@ -176,8 +183,10 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
 
   const post = useCallback((body: Record<string, unknown>) => {
     if (!sid.current) return Promise.resolve();
+    const t0 = performance.now(); mt.current.open++;
     return fetch(`${base(d.id)}/s/${sid.current}/input`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-      .then(() => undefined).catch(() => undefined);
+      .then(() => undefined).catch(() => undefined)
+      .finally(() => { mt.current.open--; mt.current.rtt = Math.round(performance.now() - t0); });
   }, [d.id]);
 
   // ── View: fit, zoom and pan (refs + direct style writes, no re-render per touch move) ──
@@ -367,11 +376,13 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
           for (;;) {
             const { value, done } = await reader.read();
             if (done || !alive) break;
+            mt.current.lastChunk = Date.now();
             bq.push(value);
             for (let m = bq.next(); m; m = bq.next()) {
               if (!m.length) continue; // keep-alive
               if (m[0] === 123) {
                 const st = JSON.parse(new TextDecoder().decode(m)) as { status: string; reason?: string };
+                if (st.status === 'srv') mt.current.srv = st as unknown as { agentAge: number; queued: number; drops: number };
                 if (st.status === 'ended') endReason = st.reason ?? 'beëindigd';
                 if (st.status === 'stalled') setStalled(true);
                 if (st.status === 'live') setStalled(false);
@@ -417,6 +428,7 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
         rects.push({ x, y, blob: new Blob([m.slice(off + 12, off + 12 + len) as Uint8Array<ArrayBuffer>], { type: 'image/jpeg' }) });
         off += 12 + len;
       }
+      const tDec = performance.now();
       const bitmaps = await Promise.all(rects.map((r) => createImageBitmap(r.blob).catch(() => null)));
       const ctx = cv.getContext('2d');
       bitmaps.forEach((b, i) => { if (b && ctx) { ctx.drawImage(b, rects[i].x, rects[i].y); b.close(); } });
@@ -430,6 +442,9 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
         else showCursor(remoteCur.current.x, remoteCur.current.y);
       }
       counters.current.frames++; counters.current.bytes += m.length;
+      const M = mt.current, nowMs = Date.now(), dec = performance.now() - tDec;
+      if (M.lastFrame && nowMs - M.lastFrame > M.gapMax) { M.gapMax = nowMs - M.lastFrame; M.gapAt = nowMs; }
+      M.lastFrame = nowMs; M.decSum += dec; M.decN++; if (dec > M.decMax) M.decMax = dec;
       setPhase((p) => (p === 'live' ? p : 'live'));
     }
 
@@ -449,6 +464,22 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
     }, 1000);
     return () => clearInterval(t);
   }, []);
+
+  // meter: refreshed 4x per second, only while open
+  useEffect(() => {
+    if (!meterOn) { setMeter(null); return; }
+    let lastSec = Date.now(), fr = 0, fps = 0, avg = 0, max = 0;
+    const t = setInterval(() => {
+      const M = mt.current, n = Date.now();
+      if (n - lastSec >= 1000) { // per second: fps and decode time over that second
+        fps = counters.current.frames - fr; fr = counters.current.frames; lastSec = n;
+        avg = M.decN ? M.decSum / M.decN : 0; max = M.decMax; M.decSum = 0; M.decN = 0; M.decMax = 0;
+      }
+      if (n - M.gapAt > 15000) M.gapMax = 0; // largest gap of the last 15 s
+      setMeter({ fps, age: M.lastFrame ? n - M.lastFrame : -1, chunk: M.lastChunk ? n - M.lastChunk : -1, queue: queue.current.length, open: M.open, rtt: M.rtt, decAvg: avg, decMax: max, gap: M.gapMax, srv: M.srv });
+    }, 250);
+    return () => clearInterval(t);
+  }, [meterOn]);
 
   // clipboard sync and screen choice: remembered, sent to the agent once the session is live
   useEffect(() => {
@@ -1015,9 +1046,9 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
           {pil(false)}
           {secure && live && <span className="rd-pil rd-secure" role="status">Beveiligd scherm</span>}
           <span className="font-semibold text-(--text) truncate min-w-0 max-w-[16rem] mx-2.5">{title}</span>
-          <span className="hidden md:inline text-xs text-(--muted) truncate ml-2.5 tabular-nums">
+          <button type="button" disabled={!live} aria-pressed={meterOn} onClick={() => setMeterOn((m) => !m)} title="Verbindingsmeter" className={clsx('hidden md:inline text-xs truncate ml-2.5 tabular-nums rounded-md px-1.5 py-0.5 enabled:hover:bg-white/10', meterOn ? 'text-(--text)' : 'text-(--muted)')}>
             {live ? `${mons.length > 1 && screen ? `Scherm ${screen} \u00b7 ` : ''}${size ? `${size.w * scaleRef.current}x${size.h * scaleRef.current} \u00b7 ` : ''}${stats.fps} fps \u00b7 ${stats.kbps} kB/s` : msg}
-          </span>
+          </button>
           <div className="flex-1" />
           <div className={clsx('rd-seg', control && 'bed')} role="group" aria-label="Modus">
             <span className="rd-seg-thumb" aria-hidden />
@@ -1060,6 +1091,19 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
           </div>
         </div>
 
+        {meter && (
+          <div className="rd-meter" role="status" aria-label="Verbindingsmeter">
+            <b>Meter</b>
+            <span>beeld</span><span>{meter.fps} fps</span>
+            <span>laatste frame</span><span>{sec(meter.age)}</span>
+            <span>laatste data</span><span>{sec(meter.chunk)}</span>
+            <span>grootste gat</span><span>{sec(meter.gap)}</span>
+            <span>decode</span><span>{meter.decAvg.toFixed(0)} / {meter.decMax.toFixed(0)} ms</span>
+            <span>invoer wacht</span><span>{meter.queue} + {meter.open} open</span>
+            <span>invoer rtt</span><span>{meter.rtt} ms</span>
+            {meter.srv && <><span>pc stil</span><span>{sec(meter.srv.agentAge)}</span><span>server wacht</span><span>{Math.round(meter.srv.queued / 1024)} kB</span><span>overgeslagen</span><span>{meter.srv.drops}</span></>}
+          </div>
+        )}
         <div ref={claudeLayer} className="absolute inset-0 pointer-events-none overflow-hidden" style={{ zIndex: 7 }} />
         {/* your own pointer on the desktop: same style as Claude's, in blue with your name */}
         <div ref={localCur} className="absolute left-0 top-0 pointer-events-none" style={{ zIndex: 9, display: 'none', willChange: 'transform' }} aria-hidden>
@@ -1125,7 +1169,7 @@ export function RemoteDesktop({ d, onClose }: { d: Device; onClose: () => void }
           onPointerDown={(e) => e.preventDefault() /* keep the phone keyboard open */}>
           {(['ctrl', 'alt', 'shift', 'meta'] as Mod[]).map((m) => (
             <button key={m} onClick={() => toggleMod(m)}
-              className={clsx('shrink-0 min-w-11 h-9 px-2.5 rounded-md text-xs border', mods.includes(m) ? 'bg-(--accent-strong) text-white border-transparent' : 'border-(--border) text-(--text)')}>
+              className={clsx('shrink-0 min-w-11 h-9 px-2.5 rounded-md text-xs border', mods.includes(m) ? 'sel-on border-transparent' : 'border-(--border) text-(--text)')}>
               {m === 'ctrl' ? (isMac ? 'Control' : 'Ctrl') : m === 'alt' ? (isMac ? 'Option' : 'Alt') : m === 'shift' ? 'Shift' : isMac ? 'Cmd' : 'Win'}
             </button>
           ))}

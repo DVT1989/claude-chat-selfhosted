@@ -14,6 +14,7 @@ import { query } from '../db';
 import { AppError } from '../middleware/errorHandler';
 import { runStructured, getAuthStatus } from './claudeCode';
 import { tryAcquire, lockReason, roomBelow } from './backgroundJobs';
+import { loginExpired } from './claudeAccounts';
 import { redact, hasSecret } from './learning';
 import { rankConversations } from './history';
 import { redis } from '../redis';
@@ -31,7 +32,12 @@ const MERGE_MAX = 60_000;         // characters of new points per merge call; mo
 export interface TrainStatus {
   state: 'geen' | 'wachten' | 'bezig' | 'klaar' | 'fout';
   done: number; total: number; waiting: string | null; error: string | null;
+  /** "Toch doorgaan": the user lets this training go past 80% of the session, up to FORCE_SHARE */
+  force?: boolean;
 }
+/** Ceiling for a training with "Toch doorgaan": a small buffer stays so chats are not cut off at the limit. */
+const FORCE_SHARE = 0.97;
+const FORCE_WEEK = 0.98;
 const status = new Map<string, TrainStatus>();
 const queue: Array<{ userId: string; agentId: string }> = [];
 let running = false;
@@ -121,7 +127,7 @@ export function renderAssistant(content: string): string {
   return lines.join('\n');
 }
 
-async function conversationText(convId: string, title: string): Promise<string> {
+export async function conversationText(convId: string, title: string): Promise<string> {
   const msgs = (await query<{ role: string; content: string; created_at: Date }>(
     `SELECT role, content, created_at FROM messages WHERE conversation_id = $1 AND content <> '' ORDER BY created_at, id`, [convId])).rows;
   if (!msgs.length) return '';
@@ -141,7 +147,7 @@ const EXTRACT_SCHEMA = {
 };
 const MERGE_SCHEMA = { type: 'object', additionalProperties: false, required: ['knowledge'], properties: { knowledge: { type: 'string' } } };
 
-function extractSystem(a: AgentRow): string {
+export function extractSystem(a: AgentRow): string {
   return `Je haalt kennis uit eerdere gesprekken voor een agent in een chat-app. De agent heet ${a.name} en zijn vakgebied is: ${a.description}
 Zijn eigen instructies (herhaal niets wat hier al staat):
 ${a.prompt.slice(0, 2500)}
@@ -169,6 +175,8 @@ const MERGE_SYSTEM = `Je voegt kennispunten voor een agent samen tot een compact
 async function waitForRoom(userId: string, st: TrainStatus): Promise<void> {
   for (;;) {
     const why = await getAuthStatus(userId) !== 'authenticated' ? 'geen Claude-account gekoppeld'
+      : loginExpired(userId) ? 'Claude-login verlopen: opnieuw koppelen'
+      : st.force ? (!await roomBelow(userId, FORCE_SHARE, FORCE_WEEK) ? 'sessie of week bijna vol (boven 97%)' : null)
       : !await roomBelow(userId) ? 'sessie boven 80% of week bijna op' : null;
     if (!why) { st.state = 'bezig'; st.waiting = null; return; }
     st.state = 'wachten'; st.waiting = why;
@@ -177,10 +185,10 @@ async function waitForRoom(userId: string, st: TrainStatus): Promise<void> {
 }
 
 /** Keep whole lines up to the limit and drop any line that still looks like a secret. */
-function finish(k: string): string {
+export function finish(k: string, max = KNOWLEDGE_MAX): string {
   const lines = k.split('\n').map((l) => l.trimEnd()).filter((l) => !hasSecret(l) && !/\[weg\]/.test(l));
   let out = '';
-  for (const l of lines) { if (out.length + l.length + 1 > KNOWLEDGE_MAX) break; out += (out ? '\n' : '') + l; }
+  for (const l of lines) { if (out.length + l.length + 1 > max) break; out += (out ? '\n' : '') + l; }
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
@@ -299,6 +307,16 @@ async function runQueue(): Promise<void> {
       for (const q of queue) { const s = status.get(q.agentId); if (s) s.waiting = 'een andere training loopt'; }
     }
   } finally { running = false; }
+}
+
+/** "Toch doorgaan": a waiting or running training may go past 80% of the session (up to FORCE_SHARE). */
+export async function forceTraining(userId: string, agentId: string): Promise<void> {
+  const own = await query('SELECT 1 FROM agents WHERE id = $1 AND user_id = $2', [agentId, userId]);
+  if (!own.rowCount) throw new AppError(404, 'Agent niet gevonden');
+  const st = status.get(agentId);
+  if (!st || (st.state !== 'wachten' && st.state !== 'bezig')) throw new AppError(400, 'Er loopt geen training voor deze agent');
+  st.force = true;
+  if (st.waiting?.startsWith('sessie boven 80%')) st.waiting = 'gaat door boven 80%';
 }
 
 /** After a restart: put the trainings that were queued or running back in the queue. */

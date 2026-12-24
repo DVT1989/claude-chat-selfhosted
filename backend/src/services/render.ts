@@ -44,7 +44,7 @@ function scheduleClose(): void {
 
 /** Directories this user may render from: own workspace, and (admin) the admin workspace. */
 export function allowedRoots(userId: string, isAdmin: boolean): string[] {
-  const roots = [getUserWorkspace(userId)];
+  const roots = [getUserWorkspace(userId), path.join(config.workspaceRoot, '_teamruns', userId)];
   if (isAdmin) roots.push(path.join(config.workspaceRoot, `_admin-${userId}`));
   return roots.map((r) => { try { return fs.realpathSync(r); } catch { return r; } });
 }

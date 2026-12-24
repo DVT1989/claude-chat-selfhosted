@@ -13,12 +13,16 @@
  * - After the run: a short Haiku summary (runStructured) in last_summary, and a push with a link.
  */
 import { query } from '../db';
+import { auditLog } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import { runStructured, getAuthStatus } from './claudeCode';
 import { hasRoomNow } from './claudeAccounts';
 import { sendPushToUser } from './pushNotifications';
 import { listAgents, AGENT_COLORS, type Agent } from './agents';
 import { nextRun, describeCron, parseCron, isValidTimezone, localParts } from './taskSchedule';
+import * as broker from './streamBroker';
+import { STALL_MS, activityOf } from './taskWatchdog';
+import { reportError } from './appErrors';
 
 export type TaskStatus = 'bezig' | 'wachtrij' | 'gelukt' | 'mislukt' | 'opgeschoven' | 'overgeslagen';
 
@@ -29,12 +33,25 @@ export interface Task {
   next_run_at: string | null; last_run_at: string | null; last_status: TaskStatus | null; last_summary: string | null;
   source_pattern: string | null; created_at: string; updated_at: string;
   memory_mode: MemoryMode; prompt_prev: string | null; prompt_prev_at: string | null; wish: string | null;
+  /** Failsafe: hard cap in minutes for one run (default 120); null = no cap. Stuck runs (no progress) stop anyway. */
+  max_minutes: number | null;
+  /** Telegram bot for messages of this task; null = default bot */
+  telegram_bot_id: string | null;
+  /** Planned run, manual run and Uitvoeren run privileged (admin rights); only an admin sets it via the app, never via the claude API */
+  run_as_admin: boolean;
+  /** Push notification: the bell of the task conversation (conversations.metadata.push_on) is the only source; push_pending only holds the choice until that conversation exists. */
+  push: boolean;
+  /** the latest run ended with proposed actions that still wait for the user (only on lists) */
+  last_has_proposal?: boolean;
 }
 /** stack: every run continues the Claude session of the previous runs; fresh: every run starts without history (same chat). */
 export type MemoryMode = 'stack' | 'fresh';
 
 const COLS = `id, user_id, name, prompt, agent_id, cron, schedule_text, run_at, timezone, enabled, autonomous, conversation_id,
-  next_run_at, last_run_at, last_status, last_summary, source_pattern, created_at, updated_at, memory_mode, prompt_prev, prompt_prev_at, wish`;
+  next_run_at, last_run_at, last_status, last_summary, source_pattern, created_at, updated_at, memory_mode, prompt_prev, prompt_prev_at, wish, telegram_bot_id, max_minutes, run_as_admin,
+  CASE WHEN EXISTS (SELECT 1 FROM conversations c WHERE c.id = scheduled_tasks.conversation_id AND c.status != 'deleted')
+    THEN COALESCE((SELECT (c.metadata->>'push_on')::boolean FROM conversations c WHERE c.id = scheduled_tasks.conversation_id), false)
+    ELSE push_pending END AS push`;
 const RETRY_MS = 15 * 60_000;
 const STALE_HOURS = 6;
 const EXECUTE_TEXT = 'Voer de voorgestelde acties uit.';
@@ -90,6 +107,10 @@ export async function ensureTasksSchema(): Promise<void> {
   await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS prompt_prev TEXT');
   await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS prompt_prev_at TIMESTAMPTZ');
   await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS wish TEXT');
+  await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS max_minutes INT DEFAULT 120');
+  await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS telegram_bot_id UUID REFERENCES telegram_agent_bots(id) ON DELETE SET NULL').catch(() => {});
+  await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS run_as_admin BOOLEAN NOT NULL DEFAULT FALSE');
+  await query('ALTER TABLE scheduled_tasks ADD COLUMN IF NOT EXISTS push_pending BOOLEAN NOT NULL DEFAULT FALSE');
 }
 
 // ── Schedule ────────────────────────────────────────────────
@@ -117,7 +138,7 @@ export function validateSchedule(s: ScheduleInput): void {
 
 // ── CRUD ────────────────────────────────────────────────────
 export async function listTasks(userId: string): Promise<Task[]> {
-  return (await query<Task>(`SELECT ${COLS} FROM scheduled_tasks WHERE user_id = $1 ORDER BY created_at`, [userId])).rows;
+  return (await query<Task>(`SELECT ${COLS}, (SELECT r.has_proposal AND r.status = 'gelukt' FROM task_runs r WHERE r.task_id = scheduled_tasks.id ORDER BY r.started_at DESC LIMIT 1) AS last_has_proposal FROM scheduled_tasks WHERE user_id = $1 ORDER BY created_at`, [userId])).rows;
 }
 
 export async function getTask(userId: string, id: string): Promise<Task | null> {
@@ -128,7 +149,16 @@ export interface TaskInput {
   name: string; prompt: string; agent_id?: string | null;
   cron?: string | null; schedule_text?: string; run_at?: string | null; timezone?: string;
   enabled?: boolean; autonomous?: boolean; source_pattern?: string | null;
-  memory_mode?: MemoryMode; wish?: string | null;
+  memory_mode?: MemoryMode; wish?: string | null; telegram_bot_id?: string | null; max_minutes?: number | null;
+  run_as_admin?: boolean;
+  push?: boolean;
+}
+
+/** Where a change comes from: only the app with an admin session may set run_as_admin; a prompt or agent change by Claude switches it off. */
+export type TaskSource = 'app' | 'claude';
+
+async function isAdminUser(userId: string): Promise<boolean> {
+  return (await query<{ role: string }>('SELECT role FROM users WHERE id = $1 AND is_active = true', [userId])).rows[0]?.role === 'admin';
 }
 
 async function checkAgent(userId: string, agentId: string | null | undefined): Promise<void> {
@@ -136,7 +166,15 @@ async function checkAgent(userId: string, agentId: string | null | undefined): P
   if (!(await listAgents(userId)).some((a) => a.id === agentId)) throw new AppError(400, 'Agent niet gevonden');
 }
 
-export async function createTask(userId: string, b: TaskInput): Promise<Task> {
+/** A chosen bot must be one of the user's own bots. */
+async function botOf(userId: string, id: string | null | undefined): Promise<string | null> {
+  if (!id) return null;
+  const r = await query('SELECT 1 FROM telegram_agent_bots WHERE id = $1 AND user_id = $2', [id, userId]);
+  if (!r.rows.length) throw new AppError(400, 'Telegram-bot niet gevonden');
+  return id;
+}
+
+export async function createTask(userId: string, b: TaskInput, source: TaskSource = 'claude'): Promise<Task> {
   const n = await query<{ n: string }>('SELECT count(*) AS n FROM scheduled_tasks WHERE user_id = $1', [userId]);
   if (Number(n.rows[0].n) >= 50) throw new AppError(400, 'Maximaal 50 taken');
   const tz = b.timezone || 'Europe/Amsterdam';
@@ -144,18 +182,28 @@ export async function createTask(userId: string, b: TaskInput): Promise<Task> {
   const runAt = cron ? null : (b.run_at || null);
   validateSchedule({ cron, run_at: runAt, timezone: tz });
   await checkAgent(userId, b.agent_id);
+  const runAsAdmin = b.run_as_admin === true;
+  if (runAsAdmin && (source !== 'app' || !await isAdminUser(userId))) throw new AppError(403, 'Run als admin kan alleen een admin in de app aanzetten');
   const enabled = b.enabled ?? true;
   const next = enabled ? computeNext({ cron, run_at: runAt, timezone: tz }) : null;
   const text = b.schedule_text?.trim() || (cron ? describeCron(cron) : `Eenmalig op ${fmtLocal(new Date(runAt!), tz)}`);
   const r = await query<Task>(
-    `INSERT INTO scheduled_tasks (user_id, name, prompt, agent_id, cron, schedule_text, run_at, timezone, enabled, autonomous, next_run_at, source_pattern, memory_mode, wish)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${COLS}`,
+    `INSERT INTO scheduled_tasks (user_id, name, prompt, agent_id, cron, schedule_text, run_at, timezone, enabled, autonomous, next_run_at, source_pattern, memory_mode, wish, telegram_bot_id, run_as_admin, push_pending)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING ${COLS}`,
     [userId, b.name.trim(), b.prompt.trim(), b.agent_id || null, cron, text, runAt, tz, !!enabled, !!b.autonomous, next, b.source_pattern ?? null,
-      b.memory_mode ?? 'stack', b.wish?.trim() || null]);
+      b.memory_mode ?? 'stack', b.wish?.trim() || null, await botOf(userId, b.telegram_bot_id), runAsAdmin, b.push === true]);
+  if (runAsAdmin) await auditLog(userId, 'task.run_as_admin_set', 'task', r.rows[0].id, '', { on: true, via: source }).catch(() => {});
   return r.rows[0];
 }
 
-export async function updateTask(userId: string, id: string, p: Partial<TaskInput>): Promise<Task> {
+/** Hard cap: null/0 = off, otherwise 10..1440 minutes. */
+function maxMinutes(v: unknown): number | null {
+  const n = Number(v);
+  if (v === null || !Number.isFinite(n) || n <= 0) return null;
+  return Math.min(1440, Math.max(10, Math.round(n)));
+}
+
+export async function updateTask(userId: string, id: string, p: Partial<TaskInput>, source: TaskSource = 'claude'): Promise<Task> {
   const cur = await getTask(userId, id);
   if (!cur) throw new AppError(404, 'Taak niet gevonden');
   const scheduleChanged = p.cron !== undefined || p.run_at !== undefined || p.timezone !== undefined;
@@ -179,18 +227,39 @@ export async function updateTask(userId: string, id: string, p: Partial<TaskInpu
   // a changed prompt keeps the old one as "previous version" (one step back)
   const prompt = p.prompt?.trim() || cur.prompt;
   const promptChanged = prompt !== cur.prompt;
+  // run_as_admin: set only by an admin in the app; a prompt or agent change by Claude (claude API) switches it off
+  let runAsAdmin = cur.run_as_admin;
+  if (p.run_as_admin !== undefined && p.run_as_admin !== cur.run_as_admin) {
+    if (p.run_as_admin && (source !== 'app' || !await isAdminUser(userId))) throw new AppError(403, 'Run als admin kan alleen een admin in de app aanzetten');
+    runAsAdmin = p.run_as_admin;
+  }
+  const agentChanged = p.agent_id !== undefined && (p.agent_id || null) !== cur.agent_id;
+  let adminReset = false;
+  if (runAsAdmin && source !== 'app' && (promptChanged || agentChanged)) { runAsAdmin = false; adminReset = true; }
   const r = await query<Task>(
     `UPDATE scheduled_tasks SET name = $3, prompt = $4, agent_id = $5, cron = $6, schedule_text = $7, run_at = $8, timezone = $9,
-       enabled = $10, autonomous = $11, next_run_at = $12, memory_mode = $13, wish = $14,
+       enabled = $10, autonomous = $11, next_run_at = $12, memory_mode = $13, wish = $14, telegram_bot_id = $17, max_minutes = $18, run_as_admin = $19,
        prompt_prev = CASE WHEN $15::boolean THEN $16 ELSE prompt_prev END,
        prompt_prev_at = CASE WHEN $15::boolean THEN now() ELSE prompt_prev_at END, updated_at = now()
      WHERE id = $1 AND user_id = $2 RETURNING ${COLS}`,
     [id, userId, p.name?.trim() || cur.name, prompt, p.agent_id !== undefined ? (p.agent_id || null) : cur.agent_id,
       cron, text, runAt, tz, !!enabled, p.autonomous !== undefined ? !!p.autonomous : cur.autonomous, next,
-      p.memory_mode ?? cur.memory_mode, p.wish !== undefined ? (p.wish?.trim() || null) : cur.wish, promptChanged, cur.prompt]);
+      p.memory_mode ?? cur.memory_mode, p.wish !== undefined ? (p.wish?.trim() || null) : cur.wish, promptChanged, cur.prompt,
+      p.telegram_bot_id !== undefined ? await botOf(userId, p.telegram_bot_id) : cur.telegram_bot_id,
+      p.max_minutes !== undefined ? maxMinutes(p.max_minutes) : cur.max_minutes, runAsAdmin]);
+  if (runAsAdmin !== cur.run_as_admin) await auditLog(userId, 'task.run_as_admin_set', 'task', id, '', { on: runAsAdmin, via: source, ...(adminReset ? { reason: 'prompt_or_agent_changed' } : {}) }).catch(() => {});
   // the conversation follows the name
   if (p.name && p.name.trim() !== cur.name && cur.conversation_id) {
     await query('UPDATE conversations SET title = $1 WHERE id = $2 AND user_id = $3', [`Automatisch: ${p.name.trim()}`, cur.conversation_id, userId]).catch(() => {});
+  }
+  if (p.push !== undefined && p.push !== cur.push) {
+    // one source: the bell of the task conversation; without a conversation the choice waits in push_pending
+    if (cur.conversation_id && (await query("SELECT 1 FROM conversations WHERE id = $1 AND user_id = $2 AND status != 'deleted'", [cur.conversation_id, userId])).rowCount) {
+      await query("UPDATE conversations SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'push_muted') || jsonb_build_object('push_on', $1::boolean) WHERE id = $2 AND user_id = $3", [p.push, cur.conversation_id, userId]);
+    } else {
+      await query('UPDATE scheduled_tasks SET push_pending = $3 WHERE id = $1 AND user_id = $2', [id, userId, p.push]);
+    }
+    return (await getTask(userId, id)) ?? r.rows[0];
   }
   return r.rows[0];
 }
@@ -216,7 +285,9 @@ Regels: noem geen tijdstip of frequentie en niet of Claude zelf mag uitvoeren (d
 export async function refinePrompt(userId: string, id: string, want: string): Promise<{ prompt: string }> {
   const task = await getTask(userId, id);
   if (!task) throw new AppError(404, 'Taak niet gevonden');
-  await query('UPDATE scheduled_tasks SET wish = $3 WHERE id = $1 AND user_id = $2', [id, userId, want.trim()]);
+  // a rewritten prompt is a new prompt: run_as_admin goes off until an admin sets it again
+  const was = await query<{ run_as_admin: boolean }>('UPDATE scheduled_tasks SET wish = $3, run_as_admin = FALSE WHERE id = $1 AND user_id = $2 RETURNING (SELECT run_as_admin FROM scheduled_tasks WHERE id = $1) AS run_as_admin', [id, userId, want.trim()]);
+  if (was.rows[0]?.run_as_admin) await auditLog(userId, 'task.run_as_admin_set', 'task', id, '', { on: false, via: 'refine', reason: 'prompt_refined' }).catch(() => {});
   const prompt = [
     `Taak: ${task.name} (${task.schedule_text || 'eenmalig'}).`,
     `Huidige opdracht:\n${task.prompt}`,
@@ -236,10 +307,12 @@ export async function deleteTask(userId: string, id: string): Promise<boolean> {
   return (r.rowCount ?? 0) > 0;
 }
 
-export async function listRuns(userId: string, taskId: string, limit = 20): Promise<Array<Record<string, unknown>>> {
-  return (await query(
-    `SELECT id, kind, status, summary, has_proposal, error, started_at, finished_at FROM task_runs
-     WHERE task_id = $1 AND user_id = $2 ORDER BY started_at DESC LIMIT $3`, [taskId, userId, limit])).rows;
+export async function listRuns(userId: string, taskId: string, limit = 20, offset = 0): Promise<{ runs: Array<Record<string, unknown>>; total: number }> {
+  const runs = (await query(
+    `SELECT id, kind, status, summary, has_proposal, error, conversation_id, started_at, finished_at FROM task_runs
+     WHERE task_id = $1 AND user_id = $2 ORDER BY started_at DESC LIMIT $3 OFFSET $4`, [taskId, userId, limit, offset])).rows;
+  const total = Number((await query('SELECT count(*)::int AS n FROM task_runs WHERE task_id = $1 AND user_id = $2', [taskId, userId])).rows[0]?.n ?? 0);
+  return { runs, total };
 }
 
 function fmtLocal(d: Date, tz: string): string {
@@ -254,7 +327,7 @@ function rulesFor(autonomous: boolean): string {
   return autonomous
     ? [
       'Je mag het werk van deze taak zelf uitvoeren.',
-      'Ingrijpende acties (iets verwijderen, een apparaat of dienst herstarten, beveiliging of gebruikers wijzigen) voer je niet uit: zet die als voorstel onder "Voorgestelde acties: ..." aan het eind.',
+      'Ingrijpende acties (iets verwijderen, een apparaat of dienst herstarten, beveiliging of gebruikers wijzigen) voer je niet uit: noem die kort onder "Niet uitgevoerd (vraagt akkoord in het gesprek): ..." aan het eind. Gebruik niet de kop "Voorgestelde acties"; deze taak wacht niet op een knop.',
       'Eindig met een korte samenvatting van wat je hebt gedaan.',
     ].join('\n')
     : [
@@ -263,15 +336,20 @@ function rulesFor(autonomous: boolean): string {
     ].join('\n');
 }
 
-function buildPrefix(task: Task, agent: Agent | null): string {
+const ADMIN_HELP = "Kan iets alleen als admin: loop niet vast. Is de gebruiker admin, stel dan onder Voorgestelde acties voor om 'Run als admin' aan te zetten; anders dien je een verzoek in via /requests/claude.";
+
+function buildPrefix(task: Task, agent: Agent | null, asAdmin = false): string {
   const lines = [
     `[Automatische taak "${task.name}" (${task.schedule_text || 'eenmalig'}). De gebruiker kijkt niet live mee; vraag dus niets tussendoor, maar maak de taak zo goed mogelijk af.]`,
     rulesFor(task.autonomous),
+    ADMIN_HELP,
+    asAdmin ? 'Deze run heeft admin-rechten voor deze opdracht (dezelfde als de admin-chat). Gebruik ze alleen voor wat de taak vraagt.' : '',
+    'Failsafe: zet op elk commando naar een andere machine (ssh, sshpass, curl naar een server) een tijdslimiet (timeout 60, of ruimer als het echt nodig is). Hangt een commando: niet opnieuw proberen, melden en verder met de rest. Na 11 minuten zonder enige voortgang wordt de taak automatisch afgebroken.',
   ];
   if (agent) {
     lines.push(`Geef deze taak met de Agent-tool aan ${agent.name} (subagent_type "${agent.slug}"), op de voorgrond: gebruik geen run_in_background, wacht op het antwoord. Geef ${agent.name} deze regels mee. Vat het antwoord daarna niet opnieuw samen.`);
   }
-  return lines.join('\n');
+  return lines.filter(Boolean).join('\n');
 }
 
 async function ensureConversation(task: Task): Promise<string> {
@@ -282,8 +360,8 @@ async function ensureConversation(task: Task): Promise<string> {
   const u = (await query<{ default_model: string | null }>('SELECT default_model FROM users WHERE id = $1', [task.user_id])).rows[0];
   const c = await query<{ id: string }>(
     `INSERT INTO conversations (user_id, title, model, metadata) VALUES ($1, $2, $3, $4::jsonb) RETURNING id`,
-    [task.user_id, `Automatisch: ${task.name}`, u?.default_model ?? 'sonnet', JSON.stringify({ task_id: task.id })]);
-  await query('UPDATE scheduled_tasks SET conversation_id = $1 WHERE id = $2', [c.rows[0].id, task.id]);
+    [task.user_id, `Automatisch: ${task.name}`, u?.default_model ?? 'sonnet', JSON.stringify({ task_id: task.id, ...(task.push ? { push_on: true } : {}) })]);
+  await query('UPDATE scheduled_tasks SET conversation_id = $1, push_pending = FALSE WHERE id = $2', [c.rows[0].id, task.id]);
   return c.rows[0].id;
 }
 
@@ -331,17 +409,21 @@ export async function startTask(userId: string, taskId: string, kind: RunKind): 
     // "Elke keer nieuw": a planned or manual run starts without the session of the previous runs (same chat,
     // old messages stay). "Uitvoeren" keeps it: it acts on the proposal of the run before.
     if (task.memory_mode === 'fresh' && kind !== 'uitvoeren') {
-      await query(`UPDATE conversations SET metadata = (metadata - 'claude_session_id') - 'claude_sessions' WHERE id = $1`, [convId]);
+      await query(`UPDATE conversations SET metadata = ((metadata - 'claude_session_id') - 'claude_session_id_admin') - 'claude_sessions' WHERE id = $1`, [convId]);
     }
     const conv = (await query<{ id: string; model: string; metadata: Record<string, unknown> }>(
       'SELECT id, model, metadata FROM conversations WHERE id = $1', [convId])).rows[0];
     const agent = task.agent_id ? ((await listAgents(userId)).find((a) => a.id === task.agent_id && a.is_active) ?? null) : null;
 
+    // run as admin: the flag on the task AND the owner is (still) an admin; typed messages in the task chat never are
+    const asAdmin = task.run_as_admin && u.role === 'admin';
+    if (task.run_as_admin && !asAdmin) console.warn(`[tasks] ${taskId}: run_as_admin maar eigenaar is geen admin; run als gewone chat`);
     const userMessage = kind === 'uitvoeren' ? EXECUTE_TEXT : task.prompt;
     const prefix = kind === 'uitvoeren'
       ? 'De gebruiker keurt de voorgestelde acties uit je vorige antwoord goed. Voer ze nu uit en meld daarna kort wat je hebt gedaan en wat eventueel niet lukte.'
       + (agent ? ` Laat ${agent.name} (subagent_type "${agent.slug}") het uitvoeren, op de voorgrond (geen run_in_background).` : '')
-      : buildPrefix(task, agent);
+      + (asAdmin ? ' Deze run heeft admin-rechten voor deze opdracht (dezelfde als de admin-chat).' : '')
+      : buildPrefix(task, agent, asAdmin);
 
     const run = await query<{ id: string }>(
       `INSERT INTO task_runs (task_id, user_id, conversation_id, kind, status, message_text) VALUES ($1, $2, $3, $4, 'bezig', $5) RETURNING id`,
@@ -357,8 +439,15 @@ export async function startTask(userId: string, taskId: string, kind: RunKind): 
     const { startConversationRun, enqueueMessage } = await import('../routes/stream');
     const started = await startConversationRun({
       userId, role: u.role, language: u.language ?? 'nl', conv, attachmentIds: [], push: false,
-      userMessage, promptPrefix: prefix, auto: kind === 'uitvoeren' ? undefined : 'task',
+      userMessage, promptPrefix: prefix, auto: kind === 'uitvoeren' ? undefined : 'task', asAdmin,
     });
+    if (asAdmin) await auditLog(userId, 'task.run_as_admin', 'task', taskId, '', { kind, run_id: runId, busy: started.busy }).catch(() => {});
+    if (started.busy && asAdmin) {
+      // a queued message would run as a normal chat later: never silently without the admin rights
+      await query("UPDATE task_runs SET status = 'mislukt', error = $2, finished_at = now() WHERE id = $1", [runId, 'Het taakgesprek was bezig; een run als admin gaat niet in de wachtrij.']);
+      await setLast(taskId, 'overgeslagen', 'Overgeslagen: er liep een antwoord in het taakgesprek.');
+      return { status: 'overgeslagen' as TaskStatus, message: 'Er loopt al een antwoord in het taakgesprek; probeer het straks opnieuw', conversationId: convId };
+    }
     if (started.busy) {
       // an answer is running in this conversation: after it, in the queue (with the instructions in the text)
       const queued = kind === 'uitvoeren' ? userMessage : `${prefix}\n\n${userMessage}`;
@@ -393,6 +482,8 @@ export function answerText(content: string): string {
 }
 
 const PROPOSAL_RE = /voorgestelde acties\s*:/i;
+/** "Voorgestelde acties: geen." (or niets, n.v.t., -): nothing to approve */
+const NO_PROPOSAL_RE = /voorgestelde acties\s*:[\s*_]*(?:(?:geen|niets|n\.?v\.?t\.?|[-—])[\s.!*_"]*(?:$|\n)|(?:geen|niets)\s*[.!]|geen(?: verdere)? acties?\b|niets te doen\b|geen actie nodig\b)/iu;
 
 function shortText(t: string): string {
   const plain = t.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]+/g, '').replace(/\s+/g, ' ').trim();
@@ -406,9 +497,11 @@ export interface FinishedRun {
 
 /** Called by the stream pipeline after every run; only acts on runs of a scheduled task. Never throws. */
 export async function onRunFinished(f: FinishedRun): Promise<void> {
+  const why = stalled.get(f.convId);
+  stalled.delete(f.convId);
   try {
-    const run = (await query<{ id: string; task_id: string; kind: RunKind; name: string }>(
-      `SELECT r.id, r.task_id, r.kind, t.name FROM task_runs r JOIN scheduled_tasks t ON t.id = r.task_id
+    const run = (await query<{ id: string; task_id: string; kind: RunKind; name: string; autonomous: boolean }>(
+      `SELECT r.id, r.task_id, r.kind, t.name, t.autonomous FROM task_runs r JOIN scheduled_tasks t ON t.id = r.task_id
        WHERE r.conversation_id = $1 AND r.status IN ('bezig', 'wachtrij')
          AND (r.assistant_msg_id = $2 OR (r.assistant_msg_id IS NULL AND r.message_text = $3))
        ORDER BY r.started_at LIMIT 1`, [f.convId, f.assistantMsgId, f.userMessage])).rows[0];
@@ -420,14 +513,16 @@ export async function onRunFinished(f: FinishedRun): Promise<void> {
       status = 'opgeschoven';
       summary = 'Gebruikslimiet bereikt; Claude gaat in het gesprek vanzelf verder zodra er weer ruimte is.';
     } else if (f.aborted) {
-      status = 'mislukt'; summary = 'Gestopt voordat de taak klaar was.';
+      status = 'mislukt'; summary = why ?? 'Gestopt voordat de taak klaar was.';
     } else if (f.failed) {
       status = 'mislukt'; summary = `Mislukt: ${shortText(f.error || 'onbekende fout')}`;
     } else {
       status = 'gelukt';
       const msg = (await query<{ content: string }>('SELECT content FROM messages WHERE id = $1', [f.assistantMsgId])).rows[0];
       const text = answerText(msg?.content ?? '').trim();
-      hasProposal = run.kind !== 'uitvoeren' && PROPOSAL_RE.test(text);
+      // a self-executing task never waits for Uitvoeren; neither does "Voorgestelde acties: geen"
+      const canPropose = run.kind !== 'uitvoeren' && !run.autonomous && !NO_PROPOSAL_RE.test(text);
+      hasProposal = canPropose && PROPOSAL_RE.test(text);
       if (!text) summary = 'Klaar, maar zonder antwoord.';
       else {
         try {
@@ -436,7 +531,7 @@ export async function onRunFinished(f: FinishedRun): Promise<void> {
             prompt: `Taak: ${run.name}\n\nAntwoord:\n${text.slice(-12_000)}`,
           });
           summary = shortText(out.summary || text);
-          if (run.kind !== 'uitvoeren') hasProposal = hasProposal || !!out.has_proposal;
+          if (canPropose) hasProposal = hasProposal || !!out.has_proposal;
         } catch (e) {
           console.error('[tasks] summary failed:', (e as Error).message);
           summary = shortText(text);
@@ -452,17 +547,79 @@ export async function onRunFinished(f: FinishedRun): Promise<void> {
         [f.assistantMsgId, JSON.stringify({ task_action: { task_id: run.task_id, run_id: run.id } })]);
     }
     if (status === 'opgeschoven') return; // the resume after the limit has its own notice
-    await sendPushToUser(f.userId, {
+    // one-off task that is done: clean it up (failed or open proposal: stays; the daily cleanup removes it after 7 days)
+    let removed = false;
+    if (status === 'gelukt' && !hasProposal && run.kind !== 'handmatig') {
+      const one = (await query('SELECT 1 FROM scheduled_tasks WHERE id = $1 AND cron IS NULL AND NOT enabled', [run.task_id])).rowCount;
+      if (one) { await removeOneOff(run.task_id, f.userId, run.kind === 'uitvoeren' ? 'uitgevoerd' : 'gelukt'); removed = true; }
+    }
+    // the bell of the task conversation decides (metadata.push_on, off by default)
+    const bell = (await query<{ on: boolean | null }>("SELECT (metadata->>'push_on')::boolean AS on FROM conversations WHERE id = $1", [f.convId])).rows[0]?.on;
+    if (bell) await sendPushToUser(f.userId, {
       title: `${status === 'mislukt' ? 'Mislukt' : run.kind === 'uitvoeren' ? 'Uitgevoerd' : 'Taak klaar'}: ${run.name}`,
       body: summary,
       url: `/chat/${f.convId}`,
       conversationId: f.convId,
       tag: `task-${run.task_id}`,
-      ...(hasProposal ? { actions: [{ action: 'uitvoeren', title: 'Uitvoeren' }], actionUrl: `/api/tasks/${run.task_id}/execute` } : {}),
+      ...(hasProposal && !removed ? { actions: [{ action: 'uitvoeren', title: 'Uitvoeren' }], actionUrl: `/api/tasks/${run.task_id}/execute` } : {}),
     }, { onlyAway: run.kind !== 'gepland' }).catch(() => {});
   } catch (e) {
     console.error('[tasks] finish failed:', e);
   }
+}
+
+
+// ── Self-cleaning one-off tasks ─────────────────────────────
+const KEEP_DAYS = 7;
+
+/** Removes a one-off task. The conversation stays; its "Uitvoeren" buttons are hidden (the task is gone). */
+async function removeOneOff(taskId: string, userId: string, reason: string): Promise<void> {
+  const t = (await query<{ name: string; conversation_id: string | null }>(
+    'SELECT name, conversation_id FROM scheduled_tasks WHERE id = $1 AND cron IS NULL', [taskId])).rows[0];
+  if (!t) return;
+  if (t.conversation_id) {
+    await query(`UPDATE messages SET metadata = jsonb_set(metadata, '{task_action,used}', 'true'::jsonb)
+      WHERE conversation_id = $1 AND metadata ? 'task_action'`, [t.conversation_id]).catch(() => {});
+  }
+  const r = await query('DELETE FROM scheduled_tasks WHERE id = $1 AND cron IS NULL', [taskId]);
+  if (r.rowCount) await auditLog(userId, 'task.auto_removed', 'task', taskId, '', { name: t.name, reason, conversation_id: t.conversation_id });
+}
+
+/** Daily: one-off tasks that are done (disabled) and untouched for KEEP_DAYS days (failed, or proposal never executed). */
+async function cleanupOneOff(): Promise<void> {
+  try {
+    const old = (await query<{ id: string; user_id: string }>(
+      `SELECT t.id, t.user_id FROM scheduled_tasks t
+       WHERE t.cron IS NULL AND NOT t.enabled AND t.last_run_at IS NOT NULL
+         AND t.last_run_at < now() - interval '${KEEP_DAYS} days'
+         AND NOT EXISTS (SELECT 1 FROM task_runs r WHERE r.task_id = t.id AND (r.status IN ('bezig', 'wachtrij') OR r.started_at > now() - interval '${KEEP_DAYS} days'))`)).rows;
+    for (const t of old) await removeOneOff(t.id, t.user_id, `${KEEP_DAYS} dagen na de laatste run`);
+  } catch (e) { console.error('[tasks] cleanup failed:', e); }
+}
+
+// ── Failsafe: stuck runs (no progress for 10 min) and the hard cap ──
+const stalled = new Map<string, string>(); // convId -> summary for onRunFinished
+
+async function watchdog(): Promise<void> {
+  try {
+    const runs = (await query<{ conversation_id: string; name: string; max_minutes: number | null }>(
+      `SELECT DISTINCT r.conversation_id, t.name, t.max_minutes FROM task_runs r JOIN scheduled_tasks t ON t.id = r.task_id
+       WHERE r.status IN ('bezig', 'wachtrij') AND r.conversation_id IS NOT NULL`)).rows;
+    for (const r of runs) {
+      const active = broker.getActiveTask(r.conversation_id);
+      const act = activityOf(r.conversation_id);
+      if (!active || !act || stalled.has(r.conversation_id)) continue;
+      const now = Date.now(), idle = now - act.at, step = act.step ? `; laatste stap: ${act.step}` : '';
+      let reason: string | null = null;
+      if (idle > STALL_MS) reason = `Vastgelopen: ${Math.round(idle / 60_000)} minuten geen voortgang${step}. Automatisch afgebroken.`;
+      else if (r.max_minutes && now - act.start > r.max_minutes * 60_000) reason = `Afgebroken door het vangnet van ${r.max_minutes} minuten${step}.`;
+      if (!reason) continue;
+      stalled.set(r.conversation_id, shortText(reason));
+      console.warn(`[tasks] failsafe ${r.conversation_id} (${r.name}): ${reason}`);
+      void reportError('agent', new Error(reason.replace(/\d+/g, 'N')), { where: 'tasks.failsafe', task: r.name, conversationId: r.conversation_id });
+      active.abort();
+    }
+  } catch (e) { console.error('[tasks] watchdog failed:', e); }
 }
 
 // ── Scheduler ───────────────────────────────────────────────
@@ -512,6 +669,9 @@ export function startTaskScheduler(): void {
     await tick();
   })();
   setInterval(() => { void tick(); }, 30_000);
+  setInterval(() => { void watchdog(); }, 60_000);
+  setTimeout(() => { void cleanupOneOff(); }, 60_000);
+  setInterval(() => { void cleanupOneOff(); }, 24 * 3_600_000);
   console.log('✓ Task scheduler started (30s interval)');
 }
 

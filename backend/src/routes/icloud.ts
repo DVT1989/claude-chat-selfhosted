@@ -3,6 +3,8 @@ import express from 'express';
 import { simpleParser } from 'mailparser';
 import type { ImapFlow } from 'imapflow';
 import { AppError } from '../middleware/errorHandler';
+import { loadMailAttachments, auditFiles } from '../services/sendFiles';
+import MailComposer from 'nodemailer/lib/mail-composer';
 import { icloudForToken, withIcloud, sendMail, SendBlocked } from '../services/icloud';
 import { auditLog } from '../middleware/auth';
 import { sendPushToUser } from '../services/pushNotifications';
@@ -24,7 +26,20 @@ claude.use(async (req: Request, _res: Response, next: NextFunction) => {
   } catch (err) { next(err); }
 });
 
-const run = <T>(req: Request, fn: (c: ImapFlow) => Promise<T>) => { const w = (req as Request & { ic?: Who }).ic!; return withIcloud(w.userId, w.connectorId, fn); };
+// IMAP refusals about a folder or message (unknown folder, bad name) are the caller's mistake: 4xx, not 5xx
+const imapClientError = (e: unknown): AppError | null => {
+  if (e instanceof AppError) return null;
+  const x = e as { mailboxMissing?: boolean; serverResponseCode?: string; responseStatus?: string; responseText?: string; command?: string };
+  if (x.mailboxMissing || x.serverResponseCode === 'NONEXISTENT') return new AppError(404, 'Map bestaat niet (zie /folders voor de exacte namen)');
+  if ((x.responseStatus === 'NO' || x.responseStatus === 'BAD') && /^(SELECT|EXAMINE|SEARCH|FETCH|STORE|COPY|MOVE|UID)/i.test(x.command ?? '')) {
+    return new AppError(400, `Mailserver weigert de opdracht${x.responseText ? `: ${String(x.responseText).slice(0, 200)}` : ''} (controleer mapnaam en parameters)`);
+  }
+  return null;
+};
+const run = async <T>(req: Request, fn: (c: ImapFlow) => Promise<T>): Promise<T> => {
+  const w = (req as Request & { ic?: Who }).ic!;
+  try { return await withIcloud(w.userId, w.connectorId, fn); } catch (e) { throw imapClientError(e) ?? e; }
+};
 const str = (v: unknown, what: string, max = 500): string => {
   if (typeof v !== 'string' || !v.length || v.length > max) throw new AppError(400, `${what} ontbreekt of is ongeldig`);
   return v;
@@ -155,10 +170,14 @@ claude.post('/draft', wrap(async (req, res) => {
   const b = req.body as Record<string, unknown>;
   const to = clean(str(b.to, 'to', 500)), subject = clean(str(b.subject ?? '', 'subject', 300).toString() || ''), text = str(b.text, 'text', 100000);
   const cc = typeof b.cc === 'string' ? clean(b.cc).slice(0, 500) : '';
+  const files = await loadMailAttachments((req as Request & { ic?: Who }).ic!.userId, b.attachments);
   const out = await run(req, async (c) => {
     const user = (c as unknown as { authenticated?: string }).authenticated;
     const from = typeof b.from === 'string' && b.from ? clean(b.from).slice(0, 200) : '';
-    const raw = [
+    const raw = files.length ? await new Promise<Buffer>((resolve, reject) => {
+      new MailComposer({ from: from || user || undefined, to, cc: cc || undefined, subject, text, headers: { 'X-Unsent': '1' },
+        attachments: files.map((f) => ({ filename: f.fileName, content: f.data, contentType: f.mimetype })) }).compile().build((e, o) => (e ? reject(e) : resolve(o)));
+    }) : [
       from ? `From: ${from}` : (user ? `From: ${user}` : ''),
       `To: ${to}`, cc ? `Cc: ${cc}` : '', `Subject: ${encWord(subject)}`, `Date: ${new Date().toUTCString()}`,
       'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', 'X-Unsent: 1', '',
@@ -167,8 +186,9 @@ claude.post('/draft', wrap(async (req, res) => {
     // drafts folder by SPECIAL-USE (Gmail: "[Gmail]/Concepten" in Dutch), fallback "Drafts"
     const drafts = (await c.list()).find((m) => m.specialUse === '\\Drafts')?.path ?? 'Drafts';
     const r = await c.append(drafts, raw, ['\\Draft', '\\Seen']);
-    return { ok: true, folder: drafts, uid: r ? r.uid ?? null : null };
+    return { ok: true, folder: drafts, uid: r ? r.uid ?? null : null, attachments: files.length ? auditFiles(files) : undefined };
   });
+  if (files.length) await auditLog((req as Request & { ic?: Who }).ic!.userId, 'mail.draft.attachments', 'connector', (req as Request & { ic?: Who }).ic!.connectorId, '127.0.0.1', { to, subject, files: auditFiles(files) });
   res.json(out);
 }));
 
@@ -190,13 +210,14 @@ claude.post('/send', wrap(async (req, res) => {
   const text = str(b.text, 'text', 100000);
   const inReplyTo = typeof b.inReplyTo === 'string' && /^<[^<>\s]{3,300}>$/.test(b.inReplyTo.trim()) ? b.inReplyTo.trim() : undefined;
   if (!subject) throw new AppError(400, 'subject ontbreekt');
+  const files = await loadMailAttachments(w.userId, b.attachments);
   try {
-    const r = await sendMail(w.userId, w.connectorId, { to, cc, bcc, subject, text, inReplyTo });
-    await auditLog(w.userId, 'mail.send', 'connector', w.connectorId, '127.0.0.1', { from: r.from, to, cc, bcc, subject, messageId: r.messageId, count: r.count, limit: r.limit });
+    const r = await sendMail(w.userId, w.connectorId, { to, cc, bcc, subject, text, inReplyTo, attachments: files.map((f) => ({ filename: f.fileName, content: f.data, contentType: f.mimetype })) });
+    await auditLog(w.userId, 'mail.send', 'connector', w.connectorId, '127.0.0.1', { from: r.from, to, cc, bcc, subject, messageId: r.messageId, count: r.count, limit: r.limit, ...(files.length ? { attachments: auditFiles(files) } : {}) });
     res.json({ ok: true, messageId: r.messageId, from: r.from, sentFolder: r.sentFolder, sentToday: r.count, dailyLimit: r.limit });
   } catch (e) {
     if (!(e instanceof SendBlocked)) throw e;
-    await auditLog(w.userId, 'mail.send.blocked', 'connector', w.connectorId, '127.0.0.1', { to, subject, status: e.status, reason: e.message.slice(0, 200) });
+    await auditLog(w.userId, 'mail.send.blocked', 'connector', w.connectorId, '127.0.0.1', { to, subject, status: e.status, reason: e.message.slice(0, 200), ...(files.length ? { attachments: auditFiles(files) } : {}) });
     if (e.limitHit && await redis.set(`mailsend-notified:${w.connectorId}:${new Date().toISOString().slice(0, 10)}`, '1', 'EX', 26 * 3600, 'NX')) {
       await sendPushToUser(w.userId, { title: 'Daglimiet mail bereikt', body: `Claude probeerde meer mail te versturen dan de daglimiet toestaat. Niets verstuurd; verhoog de limiet onder Instellingen > E-mail als dat de bedoeling was.`, url: '/settings/m365', tag: `mailsend-${w.connectorId}` }).catch(() => undefined);
     }

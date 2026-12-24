@@ -1,0 +1,2 @@
+# One domain per line: TLS certificate check of ops/healthcheck.sh
+claude.example.com

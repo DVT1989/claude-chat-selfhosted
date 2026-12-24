@@ -19,17 +19,19 @@ export async function ensureQueueSchema(): Promise<void> {
     )`);
   await query('CREATE INDEX IF NOT EXISTS message_queue_conv_idx ON message_queue (conversation_id, sort)');
   await query(`ALTER TABLE message_queue ADD COLUMN IF NOT EXISTS attachment_ids JSONB NOT NULL DEFAULT '[]'::jsonb`);
+  // sent by the app itself (a workplace that finished, a login that succeeded): runs as an auto message, not as the user's bubble
+  await query('ALTER TABLE message_queue ADD COLUMN IF NOT EXISTS auto TEXT');
 }
 
 export async function listQueue(conversationId: string): Promise<QueuedMessage[]> {
   const r = await query<QueuedMessage>(
-    'SELECT q.id, q.content, q.created_at, q.attachment_ids, q.user_id, u.name AS user_name FROM message_queue q LEFT JOIN users u ON u.id = q.user_id WHERE q.conversation_id = $1 ORDER BY q.sort, q.created_at',
+    'SELECT q.id, q.content, q.created_at, q.attachment_ids, q.user_id, u.name AS user_name FROM message_queue q LEFT JOIN users u ON u.id = q.user_id WHERE q.conversation_id = $1 AND q.auto IS NULL ORDER BY q.sort, q.created_at',
     [conversationId]);
   return r.rows;
 }
 
-export async function enqueue(conversationId: string, userId: string, content: string, attachmentIds: string[] = []): Promise<void> {
-  await query('INSERT INTO message_queue (conversation_id, user_id, content, attachment_ids) VALUES ($1, $2, $3, $4::jsonb)', [conversationId, userId, content, JSON.stringify(attachmentIds)]);
+export async function enqueue(conversationId: string, userId: string, content: string, attachmentIds: string[] = [], auto: string | null = null): Promise<void> {
+  await query('INSERT INTO message_queue (conversation_id, user_id, content, attachment_ids, auto) VALUES ($1, $2, $3, $4::jsonb, $5)', [conversationId, userId, content, JSON.stringify(attachmentIds), auto]);
 }
 
 export async function removeQueued(conversationId: string, id: string): Promise<boolean> {
@@ -46,11 +48,11 @@ export async function moveToFront(conversationId: string, id: string): Promise<b
 }
 
 /** Takes the first item off the queue (atomically, so two drains never run the same message). */
-export async function popFirst(conversationId: string): Promise<{ content: string; user_id: string; attachment_ids: string[] } | null> {
-  const r = await query<{ content: string; user_id: string; attachment_ids: string[] }>(
+export async function popFirst(conversationId: string): Promise<{ content: string; user_id: string; attachment_ids: string[]; auto: string | null } | null> {
+  const r = await query<{ content: string; user_id: string; attachment_ids: string[]; auto: string | null }>(
     `DELETE FROM message_queue WHERE id = (
        SELECT id FROM message_queue WHERE conversation_id = $1 ORDER BY sort, created_at LIMIT 1 FOR UPDATE SKIP LOCKED
-     ) RETURNING content, user_id, attachment_ids`, [conversationId]);
+     ) RETURNING content, user_id, attachment_ids, auto`, [conversationId]);
   return r.rows[0] ?? null;
 }
 

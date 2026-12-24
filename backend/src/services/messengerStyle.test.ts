@@ -32,3 +32,11 @@ test('messengerStyle: thinking message and prompt', () => {
   assert.match(p, /Sam/);
   assert.match(p, /geen codeblokken/);
 });
+
+test('keuze block becomes a numbered list on the phone', async () => {
+  const { finalReplyText } = await import('./messengerStyle');
+  const out = finalReplyText('Welk nummer?\n\n```keuze\ntitel: WhatsApp-nummer\nmodus: een\n1 | Persoonlijk | +31 6 1\n2 | Zakelijk\n```');
+  assert.match(out, /1\. Persoonlijk \(\+31 6 1\)\n2\. Zakelijk/);
+  assert.match(out, /Antwoord met het nummer/);
+  assert.doesNotMatch(out, /```|modus:/);
+});

@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import clsx from 'clsx';
+import RailBadge from '@/components/RailBadge';
 import { NavIcons, isItemActive, isNavActive, navColor } from '@/components/navItems';
 import { useTranslations } from '@/lib/i18n';
 import { useNav } from '@/components/useNav';
@@ -44,6 +45,7 @@ export default function MobileTabBar() {
               style={{ '--c': item.color ?? navColor(item.href) } as React.CSSProperties}
             >
               <span className="rail-tile">{icon('w-6 h-6')}</span>
+              {!!item.badge && item.badge > 0 && <RailBadge n={item.badge} label={item.badgeLabel ?? t('mentionsCount', { n: item.badge })} />}
             </Link>
           );
         })}

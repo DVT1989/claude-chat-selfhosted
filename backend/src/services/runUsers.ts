@@ -58,7 +58,9 @@ export const workspaceOfRun = (userId: string) => join(config.workspaceRoot, use
 function ownerFor(path: string): [number, number] | null {
   for (const root of [config.claudeHomesRoot, config.workspaceRoot]) {
     if (!path.startsWith(root + '/')) continue;
-    const seg = path.slice(root.length + 1).split('/')[0];
+    const parts = path.slice(root.length + 1).split('/');
+    let seg = parts[0];
+    if (seg === '_teamruns') { if (parts.length < 2) return null; seg = parts[1]; } // <root>/_teamruns/<userId>/<projectId>
     if (seg.startsWith('admin-') || seg.startsWith('_admin-')) return [ADMIN_UID, 0];
     const uid = uids.get(seg.replace(/^user-/, ''));
     return uid ? [uid, 0] : null;

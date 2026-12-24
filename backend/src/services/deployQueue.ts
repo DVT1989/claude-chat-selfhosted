@@ -11,9 +11,10 @@ import { config } from '../config';
 import { broadcastSse } from './sseEvents';
 import { activeTaskList } from './streamBroker';
 import { activeAgentCalls } from './claudeCode';
+import { reportError } from './appErrors';
 
-export const SERVICES = ['backend', 'frontend', 'nginx', 'watchdog'] as const;
-const ORDER = ['backend', 'frontend', 'nginx', 'watchdog'];
+export const SERVICES = ['backend', 'frontend', 'nginx', 'files', 'watchdog'] as const;
+const ORDER = ['backend', 'frontend', 'nginx', 'files', 'watchdog'];
 
 export async function initDeployQueue(): Promise<void> {
   await query(`CREATE TABLE IF NOT EXISTS deploy_queue (
@@ -69,9 +70,13 @@ export interface QueueItem { id: number; services: string[]; title: string; file
 async function whoIs(conversationId: string | null): Promise<string> {
   if (!conversationId) return '';
   try {
-    const r = (await query<{ name: string | null }>(
-      `SELECT a.name FROM conversations c LEFT JOIN agents a ON a.id::text = c.metadata->>'delegated_agent_id' WHERE c.id = $1`, [conversationId])).rows[0];
-    return r?.name || 'Assistent';
+    // Zelfde conventie als de changelog: "Sam" of "Sam via Builder".
+    const r = (await query<{ name: string | null; agent: string | null }>(
+      `SELECT u.name, a.name AS agent FROM conversations c LEFT JOIN users u ON u.id = c.user_id LEFT JOIN agents a ON a.id::text = COALESCE(c.metadata->>'delegated_agent_id', c.metadata->>'agent_id') WHERE c.id = $1`, [conversationId])).rows[0];
+    if (!r) return '';
+    const person = (r.name || '').trim().split(/\s+/)[0] || '';
+    if (r.agent) return person ? `${person} via ${r.agent}` : r.agent;
+    return person || 'Assistent';
   } catch { return ''; }
 }
 
@@ -143,7 +148,7 @@ export async function activity(): Promise<ActiveRun[]> {
     : [];
   const out: ActiveRun[] = meta.map((c) => {
     const md = c.metadata ?? {};
-    const kind: ActiveRun['kind'] = md.delegation_id || md.delegated_agent_id ? 'agent' : md.task_id ? 'task' : 'chat';
+    const kind: ActiveRun['kind'] = md.delegation_id || md.delegated_agent_id || md.agent_id ? 'agent' : md.task_id ? 'task' : 'chat';
     return { id: c.id, kind, name: (c.title || 'Gesprek').slice(0, 80), seconds: Math.max(0, Math.round((now - (byConv.get(c.id) ?? now)) / 1000)) };
   });
   // agent calls inside a run whose conversation is not listed above
@@ -208,6 +213,8 @@ export async function applyNow(by: string, mode: 'now' | 'wait-done' = 'now'): P
   try {
     await runSelfupdate(['--apply', '--run', String(run.id), ...services]);
   } catch (e) {
+    // Verwacht: er loopt al een selfupdate (lock). Dat is een 409 voor de gebruiker, geen app-fout.
+    if (!/Er loopt al een selfupdate/.test((e as Error).message)) void reportError('build', e, { where: 'deployQueue.applyNow', services: services.join(',') });
     await query('UPDATE deploy_queue SET applied_at = NULL, run_id = NULL WHERE id = ANY($1::int[])', [ids]);
     await query('DELETE FROM deploy_runs WHERE id = $1', [run.id]);
     throw new DeployError(409, (e as Error).message);

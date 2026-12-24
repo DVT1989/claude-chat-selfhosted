@@ -50,6 +50,7 @@ type inputEvent struct {
 	D     int    `json:"d,omitempty"`     // text: milliseconds between characters (0 = as fast as possible)
 	Paste bool   `json:"paste,omitempty"` // clip: after setting the clipboard, press Ctrl+V (Cmd+V on macOS)
 	By    string `json:"by,omitempty"`    // "claude" when Claude sent it
+	Disp  int    `json:"disp,omitempty"`  // Claude: X/Y are 0..65535 over this monitor (1..n), not the whole virtual screen
 }
 
 type remoteCtl struct {
@@ -64,6 +65,7 @@ type remoteCtl struct {
 	Claude   bool         `json:"claude"`   // a session Claude started: the island says "Claude werkt mee"
 	Avatar   bool         `json:"avatar"`   // the operator has a photo: fetch it once from /avatar
 	Shot     int          `json:"shot"`     // screenshot for Claude, max width in pixels
+	ShotDisp int          `json:"shot_display"` // that screenshot: 0 = all screens, 1..n = one monitor
 	Screen   int          `json:"screen"`   // 0 = all screens, 1..n = one monitor (cropped here)
 	Sync     bool         `json:"sync"`     // the viewer wants clipboard text from this device
 	Events   []inputEvent `json:"events"`
@@ -88,6 +90,7 @@ type desktop struct {
 	wantKey     atomic.Bool
 	editing     atomic.Bool // a text field has keyboard focus on the device
 	shotReq     atomic.Int32
+	shotDisp    atomic.Int32
 	cursor      *nameCursor
 	banner      *banner
 	avatarAsked atomic.Bool
@@ -190,6 +193,7 @@ func (d *desktop) applyCtl(c *remoteCtl) {
 		}
 	}
 	if c.Shot >= 320 && c.Shot <= 4096 {
+		d.shotDisp.Store(int32(c.ShotDisp))
 		d.shotReq.Store(int32(c.Shot))
 	}
 	if c.Key {
@@ -444,7 +448,15 @@ func (d *desktop) captureLoop() error {
 			continue
 		}
 		if mw := int(d.shotReq.Swap(0)); mw > 0 {
-			go d.sendShot(shotJPEG(pix, w, h, mw))
+			sp, sw, sh := pix, w, h
+			d.mu.Lock()
+			if n := int(d.shotDisp.Load()); n >= 1 && n <= len(d.mons) {
+				if m := d.mons[n-1]; m.X >= 0 && m.Y >= 0 && m.X+m.W <= w && m.Y+m.H <= h {
+					sp, sw, sh = cropBGRA(nil, pix, w, m), m.W, m.H
+				}
+			}
+			d.mu.Unlock()
+			go d.sendShot(shotJPEG(sp, sw, sh, mw))
 		}
 		d.vw.Store(int32(w))
 		d.vh.Store(int32(h))
@@ -607,12 +619,30 @@ func cropBGRA(dst, src []byte, sw int, m monInfo) []byte {
 func (d *desktop) mapScreen(evs []inputEvent) {
 	m, ok := d.selected()
 	vw, vh := int(d.vw.Load()), int(d.vh.Load())
-	if !ok || vw <= 0 || vh <= 0 {
+	if vw <= 0 || vh <= 0 {
 		return
 	}
 	for i := range evs {
 		ev := &evs[i]
-		if ev.By == "claude" || (ev.T != "m" && ev.T != "d" && ev.T != "u") {
+		if ev.T != "m" && ev.T != "d" && ev.T != "u" {
+			continue
+		}
+		if ev.By == "claude" {
+			// a screenshot of one monitor: its coordinates are relative to that monitor
+			d.mu.Lock()
+			var cm monInfo
+			okc := ev.Disp >= 1 && ev.Disp <= len(d.mons)
+			if okc {
+				cm = d.mons[ev.Disp-1]
+			}
+			d.mu.Unlock()
+			if okc {
+				ev.X = (cm.X*65535 + ev.X*cm.W) / vw
+				ev.Y = (cm.Y*65535 + ev.Y*cm.H) / vh
+			}
+			continue
+		}
+		if !ok {
 			continue
 		}
 		ev.X = (m.X*65535 + ev.X*m.W) / vw

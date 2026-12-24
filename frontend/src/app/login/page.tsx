@@ -23,7 +23,6 @@ function LoginForm() {
   const [loading, setLoading] = useState(false);
   const [needsTotp, setNeedsTotp] = useState(reden === 'totp-aan');
   const [totpCode, setTotpCode] = useState('');
-  const [remember, setRemember] = useState(true);
 
   // Already signed in? An iOS home-screen app can land here because its first request went out
   // without the cookie; this same-site call does carry it (and turns an old Strict cookie into Lax).
@@ -46,7 +45,7 @@ function LoginForm() {
     setError('');
     setLoading(true);
     try {
-      const res = await auth.login(email, password, needsTotp ? totpCode : undefined, remember) as { user: User };
+      const res = await auth.login(email, password, needsTotp ? totpCode : undefined) as { user: User };
       setUser(res.user);
       const from = searchParams.get('from') ?? '/chat';
       router.push(from);
@@ -72,7 +71,7 @@ function LoginForm() {
           <ClaudeLogo className="w-11 h-11 relative z-10" />
         </div>
         <h1 className="text-2xl font-semibold text-(--text)">{t('title')}</h1>
-        <p className="text-(--muted) text-sm mt-1">{t('subtitle')}</p>
+        <p className="text-(--muted) text-sm mt-1">Inloggen</p>
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4 rounded-card border border-(--card-border) bg-(--card-bg) shadow-(--card-shadow) backdrop-blur-xl p-5">
@@ -140,13 +139,6 @@ function LoginForm() {
           </div>
         )}
 
-        <label className="flex items-center justify-between gap-3 py-1 cursor-pointer select-none">
-          <span>
-            <span className="block text-sm text-(--text)">{t('remember')}</span>
-            <span className="block text-xs text-(--muted)">{t('rememberHint')}</span>
-          </span>
-          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="ios-switch" />
-        </label>
 
         <button
           type="submit"

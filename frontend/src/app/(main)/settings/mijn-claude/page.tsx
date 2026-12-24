@@ -5,7 +5,7 @@ import { RequestList } from '@/components/RequestList';
 import { adminRequests, type AdminRequestData } from '@/lib/api';
 import { userFiles, type UserFileData, type UserFileVersion } from '@/lib/api';
 
-type Kind = 'user' | 'soul';
+type Kind = 'user' | 'soul' | 'style';
 const META: Record<Kind, { file: string; title: string; hint: string; max: number; ph: string }> = {
   user: { file: 'USER.md', title: 'Werkafspraken', max: 8000,
     hint: 'Hoe Claude voor jou werkt: voorkeuren, vaste afspraken, wat hij wel of niet moet doen. Geldt in al je gesprekken, ook via Telegram en WhatsApp.',
@@ -13,8 +13,16 @@ const META: Record<Kind, { file: string; title: string; hint: string; max: numbe
   soul: { file: 'SOUL.md', title: 'Karakter', max: 4000,
     hint: 'Wie Claude voor jou is en hoe hij klinkt, in de jij-vorm.',
     ph: 'Je bent een rustige, directe collega die ...' },
+  style: { file: 'Antwoordstijl', title: 'Antwoordstijl', max: 1000,
+    hint: 'Hoe lang en hoe direct Claude antwoordt. Geldt in al je gesprekken en voor je agents; leeg laten = niets verandert. Toon en karakter blijven zoals ze zijn.',
+    ph: 'Leeg = standaard' },
 };
-const kindKey = (k: Kind) => (k === 'user' ? 'user_md' : 'soul_md');
+const PRESETS: Array<{ label: string; text: string }> = [
+  { label: 'Standaard', text: '' },
+  { label: 'Kort en direct', text: 'Antwoord kort en direct. Geef eerst het antwoord, zonder inleiding, waarschuwingen of tegenvragen tenzij echt nodig.' },
+  { label: 'Uitgebreid', text: 'Antwoord uitgebreid en gestructureerd: leg de achtergrond en de afwegingen uit en geef voorbeelden waar dat helpt.' },
+];
+const kindKey = (k: Kind) => (k === 'user' ? 'user_md' : k === 'soul' ? 'soul_md' : 'style_md');
 const when = (d: string) => new Date(d).toLocaleString('nl-NL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const by = (b: string | null) => (b === 'claude' ? 'Claude' : b === 'admin' ? 'beheerder' : 'jij');
 
@@ -49,7 +57,15 @@ function Editor({ kind, file, onSaved }: { kind: Kind; file: UserFileData; onSav
         <h2 className="text-lg font-semibold text-(--text)">{m.title} <span className="text-sm font-normal text-(--muted)">· {m.file}</span></h2>
         <p className="text-sm text-(--muted) mt-1">{m.hint}</p>
       </div>
-      <textarea value={text} onChange={(e) => setText(e.target.value)} rows={12} placeholder={m.ph} spellCheck
+      {kind === 'style' && (
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Startpunt kiezen">
+          {PRESETS.map((p) => (
+            <button key={p.label} type="button" onClick={() => setText(p.text)} aria-pressed={text.trim() === p.text}
+              className={`text-sm px-3 py-1.5 rounded-control border transition-colors ${text.trim() === p.text ? 'border-(--accent) text-(--text) bg-(--border)' : 'border-(--border) text-(--text) hover:bg-(--border)'}`}>{p.label}</button>
+          ))}
+        </div>
+      )}
+      <textarea value={text} onChange={(e) => setText(e.target.value)} rows={kind === 'style' ? 4 : 12} placeholder={m.ph} spellCheck
         className="w-full bg-(--bg) border border-(--border) rounded-control px-3 py-2 text-sm text-(--text) font-mono outline-none focus:border-(--accent) resize-y" />
       <div className="flex flex-wrap items-center gap-3">
         <span className={`text-xs ${over ? 'text-(--bad)' : 'text-(--muted)'}`}>{text.length} / {m.max} tekens</span>
@@ -92,11 +108,11 @@ export default function MijnClaudePage() {
     <div className="space-y-5">
       <div>
         <h1 className="text-xl font-semibold text-(--text)">Mijn Claude</h1>
-        <p className="text-sm text-(--muted) mt-1">Twee eigen bestanden die Claude in elk gesprek van je meekrijgt. Je kunt Claude ook vragen ze voor je aan te passen; hij toont dan eerst wat er verandert. Wachtwoorden en sleutels horen hier niet, en deze bestanden kunnen de regels over veiligheid en goedkeuringen niet opheffen.</p>
+        <p className="text-sm text-(--muted) mt-1">Drie eigen instellingen die Claude in elk gesprek van je meekrijgt. Je kunt Claude ook vragen ze voor je aan te passen; hij toont dan eerst wat er verandert. Wachtwoorden en sleutels horen hier niet, en deze instellingen kunnen de regels over veiligheid en goedkeuringen niet opheffen.</p>
       </div>
       {err && <p className="text-sm text-(--bad)">Fout: {err}</p>}
       {!files && !err && <p className="text-sm text-(--muted)">Laden…</p>}
-      {files && (['user', 'soul'] as Kind[]).map((k) => {
+      {files && (['user', 'soul', 'style'] as Kind[]).map((k) => {
         const f = files.find((x) => x.kind === kindKey(k));
         return f ? <Editor key={k} kind={k} file={f} onSaved={put} /> : null;
       })}

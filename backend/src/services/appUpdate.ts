@@ -8,7 +8,8 @@
  * Private repos need UPDATE_GITHUB_TOKEN in .env; public repos (claude-chat-selfhosted) need nothing.
  */
 import { execFile, spawn } from 'child_process';
-import { chmodSync, chownSync, existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'fs';
+import { chmodSync, chownSync, existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { randomBytes } from 'crypto';
 import { join } from 'path';
 import { config } from '../config';
 import { AppError } from '../middleware/errorHandler';
@@ -49,9 +50,10 @@ export function servicesFor(files: string[]): string[] {
     if (f.startsWith('backend/') || f.startsWith('database/') || f.startsWith('shared-skills/') || f.startsWith('signing/')) s.add('backend');
     else if (f.startsWith('frontend/')) s.add('frontend');
     else if (f.startsWith('nginx/')) s.add('nginx');
-    else if (f === 'docker-compose.yml') { s.add('backend'); s.add('frontend'); }
+    else if (f.startsWith('services/files/')) s.add('files');
+    else if (f === 'docker-compose.yml') { s.add('backend'); s.add('frontend'); s.add('files'); }
   }
-  return ['backend', 'frontend', 'nginx'].filter((x) => s.has(x));
+  return ['backend', 'frontend', 'nginx', 'files'].filter((x) => s.has(x));
 }
 
 let updating = false;
@@ -104,7 +106,20 @@ function chownBack(paths: string[], uid: number, gid: number): void {
   for (const p of paths) walk(p);
 }
 
+/** The file service (services/files) needs a shared key in .env; installations from before it existed get one here. */
+function ensureFilesKey(): void {
+  try {
+    const envPath = join(dir, '.env');
+    const txt = existsSync(envPath) ? readFileSync(envPath, 'utf8') : '';
+    if (/^FILES_KEY=.{24,}/m.test(txt)) return;
+    const key = randomBytes(32).toString('hex');
+    const next = /^FILES_KEY=.*$/m.test(txt) ? txt.replace(/^FILES_KEY=.*$/m, `FILES_KEY=${key}`) : `${txt.replace(/\n*$/, '\n')}\n# File service (services/files)\nFILES_KEY=${key}\n`;
+    writeFileSync(envPath, next);
+  } catch (e) { console.error('[update] FILES_KEY in .env zetten mislukt:', (e as Error).message); }
+}
+
 function selfupdate(services: string[]): Promise<void> {
+  if (services.includes('files') || services.includes('backend')) ensureFilesKey();
   // --force: the admin chose to update now; selfupdate detaches, so this returns right away
   return new Promise<void>((resolve, reject) => {
     const p = spawn('selfupdate', ['--now', '--force', ...services], { env: { ...process.env, PROJECT_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] });

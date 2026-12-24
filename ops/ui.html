@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><meta name="referrer" content="no-referrer">
+<title>Watchdog</title>
+<style>
+:root{--bg:#F3F6F8;--card:#fff;--line:#DDE5EA;--line2:#EBF0F3;--ink:#16222B;--mute:#566772;--soft:#F7F9FA;
+--blue:#2B84AE;--primary:#1F6E96;--primary-h:#195C7F;--on-primary:#fff;--tint:#E6F1F6;
+--ok:#2F7A3E;--ok-bg:#E8F3E8;--warn:#8F5A0A;--warn-bg:#FBF0DC;--bad:#B42318;--bad-bg:#FCE9E7;--bad-line:#E9B4AE;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--r:14px;--sh:0 1px 2px rgba(22,34,43,.05)}
+@media (prefers-color-scheme:dark){:root{--bg:#0E151B;--card:#16202A;--line:#27353F;--line2:#1F2C36;--ink:#E7EEF2;--mute:#9AAAB5;--soft:#121B23;
+--primary:#4DA3CE;--primary-h:#6BB5DA;--on-primary:#0B1620;--tint:#17303D;
+--ok:#81BB80;--ok-bg:#1B2E20;--warn:#E3B04B;--warn-bg:#33290F;--bad:#F2877D;--bad-bg:#37191A;--bad-line:#6B2F2C;--sh:none}}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.top{background:var(--card);border-bottom:1px solid var(--line);border-top:3px solid var(--blue)}
+.top .in{max-width:1200px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:12px}
+.logo{width:36px;height:36px;border-radius:10px;background:var(--blue);display:grid;place-items:center;flex:none}
+.brand b{display:block;font-size:16px;font-weight:650;line-height:1.2}.brand span{font-size:12px;color:var(--mute)}
+.user{margin-left:auto;display:flex;align-items:center;gap:12px;font-size:13px;color:var(--mute)}
+.user em{font-style:normal;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main{max-width:1200px;margin:0 auto;padding:20px;display:grid;gap:16px;grid-template-columns:repeat(12,1fr)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--sh);min-width:0;display:flex;flex-direction:column}
+.ch{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--line2);min-height:56px}
+.ch h2{margin:0;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);font-weight:650}
+.ch .r{margin-left:auto;font-size:12px;color:var(--mute)}
+.cb{padding:16px 18px;flex:1}
+.span12{grid-column:span 12}.span7{grid-column:span 7}.span5{grid-column:span 5}.span6{grid-column:span 6}
+.banner.bad{background:var(--bad-bg);border-color:var(--bad-line)}.banner.bad .ic{background:var(--bad)}
+.banner{display:flex;align-items:center;gap:14px;padding:16px 18px;border-radius:var(--r);border:1px solid var(--line);background:var(--ok-bg);border-color:transparent}
+.banner .ic{width:40px;height:40px;border-radius:50%;background:var(--ok);display:grid;place-items:center;flex:none}
+.banner h1{margin:0;font-size:18px;font-weight:650}.banner p{margin:2px 0 0;font-size:13px;color:var(--mute)}
+.banner .btn{margin-left:auto}
+.btn{appearance:none;border:1px solid var(--line);background:var(--card);color:var(--ink);font:600 14px/1 inherit;font-family:inherit;min-height:44px;padding:0 16px;border-radius:10px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:background .16s,border-color .16s,transform .16s}
+.btn:hover{background:var(--soft);border-color:var(--blue)}.btn:active{transform:scale(.98)}
+.btn:focus-visible{outline:3px solid color-mix(in srgb,var(--blue) 45%,transparent);outline-offset:2px}
+.btn.pri{background:var(--primary);color:var(--on-primary);border-color:transparent}.btn.pri:hover{background:var(--primary-h)}
+.btn.dng{color:var(--bad);border-color:var(--bad-line);background:transparent}.btn.dng:hover{background:var(--bad-bg);border-color:var(--bad)}
+.btn.sm{min-height:44px;font-weight:550}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--mute);min-height:44px}
+.svc{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.s{border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:2px;background:var(--soft)}
+.s .n{font-weight:600;display:flex;align-items:center;gap:8px}
+.s .d{font-size:12px;color:var(--mute)}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 22%,transparent)}
+.s.warn{border-color:color-mix(in srgb,var(--warn) 45%,transparent);background:var(--warn-bg)}.s.warn .dot{background:var(--warn);box-shadow:0 0 0 3px color-mix(in srgb,var(--warn) 22%,transparent)}
+.s.bad{border-color:var(--bad-line);background:var(--bad-bg)}.s.bad .dot{background:var(--bad);box-shadow:0 0 0 3px color-mix(in srgb,var(--bad) 22%,transparent)}
+.tag{margin-left:auto;font-size:11px;font-weight:650;padding:2px 8px;border-radius:99px;background:var(--ok-bg);color:var(--ok)}
+.s.warn .tag{background:var(--card);color:var(--warn)}.s.bad .tag{background:var(--card);color:var(--bad)}
+.big{font-size:34px;font-weight:650;letter-spacing:-.02em;line-height:1}.big small{font-size:15px;font-weight:500;color:var(--mute);letter-spacing:0}
+.bar{height:10px;border-radius:99px;background:var(--line2);margin:12px 0 6px;overflow:hidden}.bar i{display:block;height:100%;width:62%;background:var(--blue);border-radius:99px}
+.kv{display:grid;grid-template-columns:1fr auto;gap:8px 12px;font-size:14px;margin:14px 0}.kv span{color:var(--mute)}.kv b{font-weight:600;font-variant-numeric:tabular-nums}
+.hint{font-size:12px;color:var(--mute);margin:8px 0 0}
+.ver{flex-wrap:wrap;display:flex;gap:12px;align-items:flex-start;padding:13px 0;border-top:1px solid var(--line2)}.ver:first-child{border-top:0;padding-top:0}
+.ver .t{flex:1;min-width:0}.ver .t b{display:block;font-weight:600;overflow-wrap:anywhere}.ver .t span{font-size:12px;color:var(--mute)}
+.pill{font-size:11px;font-weight:650;padding:3px 9px;border-radius:99px;background:var(--tint);color:var(--primary);white-space:nowrap;flex:none}
+.pill.g{background:var(--ok-bg);color:var(--ok)}
+code,.mono{font-family:var(--mono);font-size:12px}
+.acts{display:grid;gap:10px}
+.act{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}.act p{margin:0;font-size:13px;color:var(--mute);flex:1;min-width:160px}.act p b{display:block;color:var(--ink);font-size:14px;font-weight:600}
+hr{border:0;border-top:1px solid var(--line2);margin:14px 0}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.tab{min-height:44px;padding:0 14px;border-radius:99px;border:1px solid var(--line);background:var(--card);color:var(--mute);font:550 13px inherit;font-family:inherit;cursor:pointer}
+.tab[aria-selected=true]{background:var(--tint);color:var(--primary);border-color:var(--blue)}
+pre.log{margin:0;background:#0F1A22;color:#CFE0EA;border-radius:10px;padding:12px 14px;font:12px/1.55 var(--mono);overflow:auto;max-height:230px;white-space:pre-wrap;word-break:break-word}
+pre.log .e{color:#F2877D}pre.log .w{color:#E3B04B}
+.peer{display:flex;gap:12px;align-items:center;margin-bottom:12px}.peer .s{flex:1}
+.mail{display:flex;gap:12px;padding:12px 0;border-top:1px solid var(--line2)}.mail:first-child{border-top:0;padding-top:0}
+.mail .t{flex:1;min-width:0}.mail b{font-weight:600;display:block;overflow-wrap:anywhere}.mail span{font-size:12px;color:var(--mute)}.mail time{font-size:12px;color:var(--mute);white-space:nowrap}
+.dlg{color:var(--ink);border:1px solid var(--bad-line);border-radius:var(--r);background:var(--card);max-width:460px;box-shadow:0 12px 32px rgba(0,0,0,.18)}
+.dlg .h{padding:18px 20px 0;display:flex;gap:12px}.dlg .h i{width:40px;height:40px;border-radius:50%;background:var(--bad-bg);color:var(--bad);display:grid;place-items:center;flex:none;font-style:normal;font-weight:700}
+.dlg h3{margin:0;font-size:17px}.dlg p{margin:4px 0 0;font-size:14px;color:var(--mute)}
+.dlg .b{padding:14px 20px;font-size:14px}.dlg .f{display:flex;gap:10px;justify-content:flex-end;padding:0 20px 18px}
+.dlg label{display:flex;gap:10px;align-items:center;min-height:44px}.dlg input[type=checkbox]{width:20px;height:20px;accent-color:var(--bad)}
+.note{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.06em;font-weight:650}
+.foot{grid-column:span 12;text-align:center;font-size:12px;color:var(--mute);padding:4px 0 16px}
+@media (max-width:900px){main{padding:12px;gap:12px}.span7,.span5,.span6{grid-column:span 12}.top .in{padding:10px 12px}.user em{display:none}
+.banner{flex-wrap:wrap}.banner .btn{margin-left:0;width:100%}.big{font-size:30px}.svc{grid-template-columns:1fr}.svc .s{grid-column:auto!important}.ver .t{flex-basis:calc(100% - 90px)}.ver .btn{width:100%;order:3}.act .btn{width:100%}.dlg{max-width:none}.dlg .f .btn{flex:1}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.55}}.dot.live{animation:pulse 2s ease-in-out infinite}
+.fade{animation:in .24s ease-out both}@keyframes in{from{opacity:0;transform:translateY(4px)}}
+
+.banner.warn{background:var(--warn-bg)}.banner.warn .ic{background:var(--warn)}
+.banner.busy{background:var(--tint);border-color:var(--blue)}.banner.busy .ic{background:var(--blue)}
+.banner.busy .ic svg{animation:spin 1.2s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.banner .prog{margin:6px 0 0;font:12px/1.5 var(--mono);color:var(--mute);white-space:pre-wrap;word-break:break-word;max-height:4.6em;overflow:hidden}
+.banner .txt{min-width:0;flex:1}
+.bar i.warn{background:var(--warn)}.bar i.bad{background:var(--bad)}.bar i{transition:width .3s,background .16s}
+.s{transition:background .16s,border-color .16s}.dot,.tag{transition:background .16s,color .16s}
+.btn:disabled{opacity:.5;cursor:default}.btn:disabled:hover{background:inherit;border-color:var(--line)}
+select.btn{padding:0 12px;appearance:auto}
+.xwarn{background:var(--bad-bg);border:1px solid var(--bad-line);border-radius:10px;padding:12px 14px;font-size:13px;margin-bottom:14px}.xwarn b{color:var(--bad)}
+.xf label{display:block;font-size:13px;font-weight:600;margin:0 0 6px}
+textarea.cmd{width:100%;min-height:76px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--soft);color:var(--ink);font:12px/1.55 var(--mono);resize:vertical}
+textarea.cmd:focus-visible{outline:3px solid color-mix(in srgb,var(--blue) 45%,transparent);outline-offset:1px;border-color:var(--blue)}
+.xrow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.xres{margin-top:14px;animation:fadein .2s ease-out}.xres .xe{font-size:13px;font-weight:600;margin:0 0 8px}
+@keyframes fadein{from{opacity:0;transform:translateY(4px)}}
+.or{display:flex;align-items:center;gap:10px;color:var(--mute);font-size:12px;margin-top:16px}.or:before,.or:after{content:'';flex:1;border-top:1px solid var(--line2)}
+.lcard .btn.sso{margin-top:12px}
+.view[hidden],[hidden]{display:none!important}
+.login{min-height:100vh;display:grid;place-items:center;padding:16px}
+.lcard{width:100%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--sh);border-top:3px solid var(--blue);padding:24px 22px}
+.lcard .logo{margin-bottom:14px}.lcard h1{margin:0 0 4px;font-size:20px;font-weight:650}.lcard p{margin:0 0 16px;color:var(--mute);font-size:13px}
+.lcard label{display:block;font-size:13px;font-weight:600;margin:12px 0 6px}
+.lcard input{width:100%;min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--soft);color:var(--ink);font:inherit}
+.lcard input:focus-visible{outline:3px solid color-mix(in srgb,var(--blue) 45%,transparent);outline-offset:1px;border-color:var(--blue)}
+.lcard .btn{width:100%;margin-top:18px}
+.err{margin-top:12px;font-size:13px;font-weight:600;color:var(--bad);background:var(--bad-bg);border:1px solid var(--bad-line);border-radius:10px;padding:10px 12px}
+.info{margin-top:12px;font-size:13px;color:var(--mute)}
+dialog.dlg{padding:0;margin:auto;width:calc(100% - 24px)}
+dialog.dlg::backdrop{background:rgba(0,0,0,.45);animation:fadebd .16s ease-out}
+dialog.dlg[open]{animation:pop .16s ease-out}
+@keyframes pop{from{opacity:0;transform:scale(.97)}}@keyframes fadebd{from{opacity:0}}
+dialog.dlg .h i svg{display:block}
+.dlg .btn.dng2{background:var(--bad);color:#fff;border-color:transparent}.dlg .btn.dng2:disabled{opacity:.45}
+.empty{color:var(--mute);font-size:14px;margin:0}
+.kv b.bad{color:var(--bad)}
+.sr{position:absolute;left:-9999px}
+dialog.dlg .h{padding-bottom:16px}
+</style>
+</head>
+<body>
+<div id="login" class="login view" hidden>
+ <form class="lcard" id="lform" autocomplete="on" novalidate>
+  <div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg></div>
+  <h1>Inloggen bij de watchdog</h1><p id="lhost">Gebruik je beheerdersaccount van claude-chat.</p>
+  <label for="em">E-mailadres</label><input id="em" name="email" type="text" inputmode="email" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+  <label for="pw">Wachtwoord</label><input id="pw" name="password" type="password" autocomplete="current-password" required>
+  <div id="totprow" hidden><label for="tc">Code uit je authenticator-app</label><input id="tc" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" spellcheck="false"></div>
+  <div id="lerr" class="err" role="alert" hidden></div><div id="linfo" class="info" role="status" hidden></div>
+  <button class="btn pri" id="lbtn" type="submit">Inloggen</button>
+  <div id="ssorow" hidden><div class="or"><span>of</span></div><button class="btn sso" id="ssobtn" type="button">Inloggen met Microsoft</button><p class="hint">Nodig voor vrije commando’s naar een gekoppelde installatie.</p></div>
+ </form>
+</div>
+
+<div id="app" class="view" hidden>
+<header class="top"><div class="in">
+ <div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg></div>
+ <div class="brand"><b>Watchdog</b><span id="hostname">claude.example.com</span></div>
+ <div class="user"><em id="who"></em><button class="btn ghost sm" id="logout" type="button">Uitloggen</button></div>
+</div></header>
+<main id="main">
+ <section class="span12 banner" id="banner" aria-live="polite"><div class="ic" id="bic"></div><div class="txt"><h1 id="bt">Laden...</h1><p id="bp"></p><div class="prog" id="bprog" hidden></div></div><button class="btn" id="bnow" type="button">Nu controleren</button></section>
+
+ <section class="card span7"><div class="ch"><h2>Status per onderdeel</h2><span class="r" id="tcount"></span></div><div class="cb"><div class="svc" id="tiles"></div></div></section>
+
+ <section class="card span5"><div class="ch"><h2>Schijfruimte</h2><span class="r" id="dpath"></span></div>
+  <div class="cb"><div class="big"><span id="dpct">-</span><small> in gebruik</small></div>
+   <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Schijf in gebruik" id="dbar"><i id="dfill" style="width:0"></i></div>
+   <div class="kv"><span>Vrij</span><b id="dfree">-</b><span>Opruimbaar</span><b id="dclean">-</b></div>
+   <p class="hint" id="dhint"></p></div>
+  <div class="ch" style="border-top:1px solid var(--line2);border-bottom:0"><button class="btn pri" id="bclean" style="width:100%" type="button">Veilig opruimen</button></div></section>
+
+ <section class="card span7"><div class="ch"><h2>Versies</h2><span class="r">uitrol-titels</span></div><div class="cb" id="vers"></div></section>
+
+ <section class="card span5"><div class="ch"><h2>Herstelacties</h2></div>
+  <div class="cb acts">
+   <div class="act"><p><b>Herstart stuk services</b>Alleen onderdelen die rood zijn. Data blijft staan.</p><button class="btn" id="arestart" type="button">Herstarten</button></div>
+   <hr style="margin:0">
+   <div class="act"><p><b>Doctor --fix</b>Herstart, daarna terug naar last-good als dat niet helpt.</p><button class="btn dng" id="afix" type="button">Doctor --fix</button></div>
+   <hr style="margin:0">
+   <div class="act"><p><b>Eén service herstarten</b><label class="sr" for="asvc">Service</label>Kies de service.</p><select class="btn" id="asvc"><option>nginx</option><option>frontend</option><option>backend</option><option>postgres</option><option>redis</option></select><button class="btn dng" id="aone" type="button">Herstart</button></div>
+  </div></section>
+
+ <section class="card span12"><div class="ch"><h2>Logs</h2><span class="r">laatste 100 regels · geheimen verborgen</span></div>
+  <div class="cb"><div class="tabs" role="tablist" id="tabs"></div><pre class="log" id="log" tabindex="0" aria-label="Logregels">Kies een service.</pre></div></section>
+
+ <section class="card span6"><div class="ch"><h2>Gekoppelde installatie</h2><span class="r" id="pname"></span></div><div class="cb" id="peers"></div></section>
+ <section class="card span6"><div class="ch"><h2>Meldingen</h2><span class="r">laatste 3 mails</span></div><div class="cb" id="mails"></div></section>
+ <section class="card span12" id="xcard" hidden><div class="ch"><h2 id="xtitle">Vrij commando</h2><span class="r">alleen na inloggen met Microsoft</span></div><div class="cb" id="xbody"></div></section>
+ <div class="foot">Watchdog draait los van de hoofdapp · alle acties worden vastgelegd</div>
+</main>
+</div>
+
+<dialog class="dlg" id="dlg" role="alertdialog" aria-labelledby="dt" aria-describedby="dd"><form method="dialog" id="dform">
+ <div class="h"><i aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5M12 17v.5"/><path d="M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg></i><div><h3 id="dt"></h3><p id="dd"></p></div></div>
+ <div class="b" id="dcheckrow" hidden><label><input type="checkbox" id="dcheck"> <span id="dchecktxt"></span></label></div>
+ <div class="f"><button class="btn" id="dno" type="button">Annuleren</button><button class="btn dng2" id="dyes" type="button">Bevestigen</button></div></form></dialog>
+<script>
+(function(){
+'use strict';
+var $=function(i){return document.getElementById(i)};
+function h(tag,attrs){var e=document.createElement(tag);if(attrs)for(var k in attrs){if(k==='class')e.className=attrs[k];else if(k==='text')e.textContent=attrs[k];else e.setAttribute(k,attrs[k])}
+ for(var i=2;i<arguments.length;i++){var c=arguments[i];if(c==null)continue;e.appendChild(typeof c==='string'?document.createTextNode(c):c)}return e}
+function clear(e){while(e.firstChild)e.removeChild(e.firstChild)}
+function api(path,opt){opt=opt||{};var o={method:opt.body?'POST':(opt.method||'GET'),credentials:'same-origin',headers:{}};
+ if(opt.body){o.headers['Content-Type']='application/json';o.body=JSON.stringify(opt.body)}
+ return fetch('/watchdog/api/'+path,o).then(function(r){return r.text().then(function(t){var j={};try{j=JSON.parse(t)}catch(e){};j._s=r.status;return j})})}
+var MON=['jan','feb','mrt','apr','mei','jun','jul','aug','sep','okt','nov','dec'];
+function pad(n){return n<10?'0'+n:''+n}
+function tm(d){return pad(d.getHours())+':'+pad(d.getMinutes())}
+function dt(iso){if(!iso)return '-';var d=new Date(iso),n=new Date();var same=d.toDateString()===n.toDateString();return (same?'':d.getDate()+' '+MON[d.getMonth()]+' ')+tm(d)}
+function dur(iso){if(!iso)return '';var s=Math.max(0,(Date.now()-Date.parse(iso))/1000),d=Math.floor(s/86400),u=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?d+' d '+u+' u':u?u+' u '+m+' m':m+' m'}
+function gb(n){var v=n/1e9;return (v>=100?Math.round(v):v.toFixed(1).replace('.',','))+' GB'}
+var ICON={ok:'<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',bad:'<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6v7M12 17.5v.5"/></svg>',busy:'<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M12 3a9 9 0 019 9"/></svg>'};
+var S=null,busy=null,tab='backend',firstPaint=true,peerState={},msg=null;
+
+// ---------- weergave wisselen
+function show(v){$('login').hidden=v!=='login';$('app').hidden=v!=='app'}
+var SSOERR={mislukt:'Inloggen met Microsoft is mislukt.',geen_beheerder:'Dit Microsoft-account hoort niet bij een beheerder.',niet_beschikbaar:'Inloggen met Microsoft is niet beschikbaar.'};
+function ssoInfo(){api('sso/info').then(function(j){$('ssorow').hidden=!(j._s===200&&j.available)}).catch(function(){})}
+$('ssobtn').addEventListener('click',function(){location.href='/watchdog/api/sso/start'});
+function totpOff(){$('totprow').hidden=true;$('tc').value=''}
+function toLogin(info){stop();ssoInfo();show('login');var i=$('linfo');i.hidden=!info;i.textContent=info||'';$('lerr').hidden=true;$('pw').value='';totpOff();setTimeout(function(){($('em').value?$('pw'):$('em')).focus()},30)}
+$('lform').addEventListener('submit',function(e){e.preventDefault();var b=$('lbtn');b.disabled=true;$('lerr').hidden=true;$('linfo').hidden=true;
+ var bd={email:$('em').value,password:$('pw').value};if(!$('totprow').hidden)bd.totp_code=$('tc').value;
+ api('login',{body:bd}).then(function(j){b.disabled=false;
+  if(j._s===200){$('pw').value='';totpOff();enter(j.email)}
+  else if(j.requires_totp){$('totprow').hidden=false;$('tc').value='';var e=$('lerr');e.hidden=!j.error;e.textContent=j.error||'';if(!j.error){var i=$('linfo');i.hidden=false;i.textContent='Vul de code uit je authenticator-app in.'}$('tc').focus()}
+  else{totpOff();var l=$('lerr');l.hidden=false;l.textContent=j.error||'Inloggen mislukt.';$('pw').value='';$('pw').focus()}})
+ .catch(function(){b.disabled=false;var l=$('lerr');l.hidden=false;l.textContent='Watchdog niet bereikbaar.'})});
+$('logout').addEventListener('click',function(){api('logout',{body:{}}).then(function(){toLogin()})});
+
+var timer=null,tick=null;
+function enter(email){$('who').textContent=email;show('app');firstPaint=true;load();stop();timer=setInterval(load,10000);tick=setInterval(paintBanner,1000);selectTab(tab)}
+function stop(){clearInterval(timer);clearInterval(tick)}
+function load(){return api('status').then(function(j){if(j._s===401){toLogin(j.expired?'Je sessie is verlopen.':'')
+  return}if(j._s===200){S=j;paint()}}).catch(function(){$('bp').textContent='Watchdog niet bereikbaar.'})}
+
+// ---------- banner
+function counts(){var t=(S&&S.status&&S.status.tiles)||[];return {r:t.filter(function(x){return x.status==='fail'}),o:t.filter(function(x){return x.status==='warn'}),g:t.filter(function(x){return x.status==='ok'}),n:t.length}}
+function paintBanner(){
+ var b=$('banner'),c=counts();
+ if(busy){b.className='span12 banner busy';$('bic').innerHTML=ICON.busy;$('bt').textContent='Bezig met '+busy.name+'...';var p=$('bprog');p.hidden=!busy.out;p.textContent=busy.out||'';$('bp').textContent='Je kunt deze pagina open laten staan.';$('bnow').disabled=true;return}
+ $('bprog').hidden=true;$('bnow').disabled=false;
+ if(msg&&Date.now()<msg.until){b.className='span12 banner '+(msg.bad?'bad':'');$('bic').innerHTML=msg.bad?ICON.bad:ICON.ok;$('bt').textContent=msg.t;$('bp').textContent=msg.p||'';return}
+ if(!S||!S.status){b.className='span12 banner busy';$('bic').innerHTML=ICON.busy;$('bt').textContent='Eerste controle loopt...';$('bp').textContent='Even geduld, de diagnose duurt enkele seconden.';return}
+ var st=S.status,cls='',t;
+ if(c.r.length){cls='bad';t='Aandacht nodig: '+(c.r.length>1?c.r.length+' onderdelen zijn rood':c.r[0].name+' is rood')}
+ else if(c.o.length){cls='warn';t='Let op: '+(c.o.length>1?c.o.length+' onderdelen vragen aandacht':c.o[0].name+' vraagt aandacht')}
+ else t='Alles werkt';
+ b.className='span12 banner '+cls;$('bic').innerHTML=cls==='bad'||cls==='warn'?ICON.bad:ICON.ok;$('bt').textContent=t;
+ var next=Math.max(0,Math.round((Date.parse(st.checkedAt)+S.intervalSec*1000-Date.now())/1000));
+ $('bp').textContent=c.r.length+' rood, '+c.o.length+' oranje, '+c.g.length+' groen \u00b7 laatste controle '+new Date(st.checkedAt).toLocaleTimeString('nl-NL')+' \u00b7 '+(st.checking?'controle bezig':'volgende over '+(next>=60?Math.round(next/60)+' min':next+' sec'))}
+var TXT={ok:'Groen',warn:'Oranje',fail:'Rood'},CLS={ok:'',warn:' warn',fail:' bad'};
+function paint(){
+ paintBanner();paintExec();var st=S.status;$('hostname').textContent=S.host||location.host;
+ var tl=$('tiles');clear(tl);var tiles=(st&&st.tiles)||[],c=counts();
+ tiles.forEach(function(t,i){var wide=(t.key==='oauth'||(i===tiles.length-1&&i>=7&&(tiles.length-7)%2===1))?'grid-column:span 2':'';
+  var det=t.status==='ok'&&t.since&&/^(nginx|backend|frontend|postgres|redis)$/.test(t.key)?'Sinds '+dt(t.since)+' \u00b7 '+dur(t.since):(t.status==='ok'?t.msg:t.msg+(t.since?' \u00b7 sinds '+dt(t.since):''));
+  var e=h('div',{class:'s'+CLS[t.status]+(firstPaint?' fade':''),style:wide},h('div',{class:'n'},h('span',{class:'dot'+(t.status==='ok'?' live':'')}),t.name,h('span',{class:'tag',text:TXT[t.status]})),h('div',{class:'d',text:det}));
+  if(window.innerWidth<=900)e.style.gridColumn='auto';tl.appendChild(e)});
+ if(!tiles.length)tl.appendChild(h('p',{class:'empty',text:'Nog geen diagnose beschikbaar.'}));
+ $('tcount').textContent=tiles.length?c.g.length+' van '+c.n+' in orde':'';
+ // schijf
+ var d=S.disk;if(d){$('dpath').textContent=d.path;$('dpct').textContent=d.pct+'%';var f=$('dfill');f.style.width=d.pct+'%';f.className=d.pct>=90?'bad':d.pct>=80?'warn':'';$('dbar').setAttribute('aria-valuenow',d.pct);
+  $('dpct').style.color=d.pct>=90?'var(--bad)':d.pct>=80?'var(--warn)':'';
+  $('dfree').textContent=gb(d.freeBytes)+' van '+gb(d.totalBytes);var cl=d.cleanable||{total:0,images:0,cache:0};$('dclean').textContent=gb(cl.total);
+  $('dhint').textContent='Opruimbaar: ongebruikte claude-chat-images ('+gb(cl.images)+') en build-cache ('+gb(cl.cache)+', alleen ouder dan 24 uur wordt verwijderd). Back-ups, database, .env en de versies last-good en vorige blijven altijd staan.';
+  $('bclean').textContent='Veilig opruimen ('+gb(cl.total)+')'}
+ // versies
+ var v=$('vers');clear(v);var VK={huidige:'Huidige','last-good':'Last-good',prev:'Vorige'};
+ (S.versions||[]).forEach(function(x){var pills=x.kinds.map(function(k){return h('span',{class:'pill'+(k==='last-good'?' g':'')},VK[k])});
+  var row=h('div',{class:'ver'+(firstPaint?' fade':'')},h('div',{class:'t'},h('b',{text:x.title}),h('span',{text:VK[x.kinds[0]]+' \u00b7 '+dt(x.created)+(x.commit?' \u00b7 ':'')},x.commit?h('code',{text:x.commit}):null)));
+  pills.forEach(function(p){row.appendChild(p)});
+  if(x.rollbackTag){var bt=h('button',{class:'btn sm dng',type:'button',text:'Terug naar deze'});bt.disabled=!!busy;bt.addEventListener('click',function(){rollbackAsk(x)});row.appendChild(bt)}
+  v.appendChild(row)});
+ if(!(S.versions||[]).length)v.appendChild(h('p',{class:'empty',text:'Geen versies gevonden.'}));
+ ['arestart','afix','aone','bclean'].forEach(function(i){$(i).disabled=!!busy});
+ // mails
+ var m=$('mails');clear(m);(S.mails||[]).forEach(function(x){m.appendChild(h('div',{class:'mail'},h('div',{class:'t'},h('b',{text:x.subject}),h('span',{text:'Aan '+(x.to||[]).join(', ')+(x.ok?'':' \u00b7 niet verzonden')})),h('time',{text:dt(x.at)})))});
+ if(!(S.mails||[]).length)m.appendChild(h('p',{class:'empty',text:S.mailConfigured?'Er zijn nog geen meldingen verstuurd.':'Er zijn nog geen meldingen verstuurd. Mail is niet geconfigureerd (ALERT_* in .env).'}));
+ paintPeers();firstPaint=false}
+
+// ---------- gekoppelde installaties
+function paintPeers(){var box=$('peers');var list=S.peers||[];$('pname').textContent=list.length?list.map(function(p){return p.name}).join(', '):'';
+ if(!box._k||box._k!==JSON.stringify(list.map(function(p){return p.name}))){box._k=JSON.stringify(list.map(function(p){return p.name}));clear(box);
+  if(!list.length){box.appendChild(h('p',{class:'empty',text:'Er is geen installatie gekoppeld.'}));return}
+  list.forEach(function(p){box.appendChild(h('div',{id:'peer-'+p.name}));pollPeer(p)})}
+ list.forEach(renderPeer)}
+function pollPeer(p){if(!p.hasKey){peerState[p.name]={err:'Geen sleutel ingesteld (.env).',since:null};renderPeer(p);return}
+ api('peer',{body:{name:p.name,action:'status'}}).then(function(j){
+  if(j._s===200){peerState[p.name]={ok:true,d:j,at:Date.now()}}else{var old=peerState[p.name];peerState[p.name]={err:j.error||('Fout '+j._s),since:(old&&old.since)||new Date().toISOString()}}renderPeer(p)})}
+setInterval(function(){if(S&&!$('app').hidden)(S.peers||[]).forEach(pollPeer)},60000);
+function fedFor(p){var f=S&&S.federation;if(!f)return null;try{var host=new URL(p.url).host;return (f.peers||[]).filter(function(x){try{return new URL(x.url).host===host}catch(e){return false}})[0]||null}catch(e){return null}}
+function renderPeer(p){var e=document.getElementById('peer-'+p.name);if(!e)return;clear(e);var s=peerState[p.name];
+ if(!s){e.appendChild(h('p',{class:'empty',text:p.name+': status ophalen...'}));return}
+ if(!s.ok){e.appendChild(h('div',{class:'peer'},h('div',{class:'s bad'},h('div',{class:'n'},h('span',{class:'dot'}),p.name,h('span',{class:'tag',text:'Rood'})),h('div',{class:'d',text:(s.since?'Niet bereikbaar sinds '+dt(s.since):'Niet bereikbaar')+' \u00b7 '+s.err}))));
+  e.appendChild(h('div',{style:'display:flex;gap:10px;flex-wrap:wrap'},h('button',{class:'btn',disabled:'disabled',type:'button',text:'Herstart daar'}),h('button',{class:'btn dng',disabled:'disabled',type:'button',text:'Terug naar last-good daar'})));
+  e.appendChild(h('p',{class:'hint',text:'Acties zijn uit zolang de andere installatie niet bereikbaar is. Herstel daar lokaal (herstelpagina of de host zelf).'}));return}
+ var d=s.d,ov=(d.overall==='fail'?'bad':d.overall==='warn'?'warn':''),word=d.overall==='fail'?'Rood':d.overall==='warn'?'Oranje':'Groen';
+ var cur=(d.versions||[]).filter(function(x){return x.kinds.indexOf('huidige')>=0})[0],fed=fedFor(p);
+ var bad=(d.tiles||[]).filter(function(t){return t.status!=='ok'})[0];
+ e.appendChild(h('div',{class:'peer'},h('div',{class:'s '+ov},h('div',{class:'n'},h('span',{class:'dot'+(ov?'':' live')}),(d.host||p.name),h('span',{class:'tag',text:word})),h('div',{class:'d',text:(bad?bad.name+': '+bad.msg:'Bereikbaar, alles werkt')+' \u00b7 laatste contact '+tm(new Date(s.at))}))));
+ e.appendChild(h('div',{class:'kv'},h('span',{text:'Versie'}),h('b',{text:cur?dt(cur.created):'-'}),h('span',{text:'Laatste sync'}),h('b',{text:fed&&fed.last?dt(fed.last):'-'}),h('span',{text:'Open conflicten'}),h('b',{text:S.federation&&S.federation.conflicts!=null?String(S.federation.conflicts):'-'})));
+ var r=h('button',{class:'btn',type:'button',text:'Herstart daar'}),b=h('button',{class:'btn dng',type:'button',text:'Terug naar last-good daar'});
+ r.addEventListener('click',function(){confirmDlg({title:'Herstart op '+p.name+'?',text:'De watchdog van '+p.name+' herstart daar alleen de onderdelen die rood zijn. De database blijft ongewijzigd. De actie wordt aan beide kanten vastgelegd en gemaild.',yes:'Ja, herstart',danger:true}).then(function(ok){if(ok)runPeer(p,'restart',{},'herstart op '+p.name)})});
+ b.addEventListener('click',function(){confirmDlg({title:'Terug naar last-good op '+p.name+'?',text:'Backend en frontend op '+p.name+' worden vervangen door de laatst goede versie en herstarten. De database blijft ongewijzigd. De actie wordt aan beide kanten vastgelegd en gemaild.',check:'Ik begrijp dat nieuwere wijzigingen daar niet actief meer zijn',yes:'Ja, terugzetten',danger:true}).then(function(ok){if(ok)runPeer(p,'rollback',{tag:'last-good'},'terugzetten op '+p.name)})});
+ r.disabled=b.disabled=!!busy;e.appendChild(h('div',{style:'display:flex;gap:10px;flex-wrap:wrap'},r,b));
+ e.appendChild(h('p',{class:'hint',text:'Noodacties worden op de andere installatie uitgevoerd en daar ook in het logboek gezet.'}));updateX()}
+function runPeer(p,action,args,name){busy={name:name,out:''};paintBanner();
+ api('peer',{body:{name:p.name,action:action,args:args}}).then(function(j){if(j._s!==202){busy=null;flash(true,'Mislukt: '+(j.error||j._s));return}
+  pollJob(function(){return api('peer',{body:{name:p.name,action:'job',args:{id:j.job}}})},name,function(){pollPeer(p)})})}
+
+// ---------- acties en jobs
+function flash(bad,t,p){msg={bad:bad,t:t,p:p,until:Date.now()+12000};paintBanner()}
+function pollJob(fetchJob,name,after,parse){var n=0;(function go(){fetchJob().then(function(j){
+  if(j._s!==200){if(++n>60){busy=null;flash(true,'Voortgang niet op te halen');return}return setTimeout(go,3000)}
+  var lines=(j.output||'').trim().split('\n').filter(function(l){return !/^FREED=/.test(l)});busy.out=lines.slice(-3).join('\n');paintBanner();
+  if(j.status==='running')return setTimeout(go,2000);
+  busy=null;var ok=j.status==='done',extra='';
+  var f=(j.output||'').match(/FREED=(\d+)/);if(f)extra=gb(+f[1])+' vrijgemaakt';
+  flash(!ok,ok?('Klaar: '+name):('Mislukt: '+name),extra||(ok?'Controleer de status hieronder.':'Zie de uitvoer in het logboek van de watchdog.'));
+  if(after)after(j);api('check',{body:{}}).then(function(s){if(s._s===200){S=s;paint()}})}).catch(function(){if(++n>60){busy=null;flash(true,'Watchdog niet bereikbaar')}else setTimeout(go,4000)})})()}
+function doAction(action,args,name){busy={name:name,out:''};paint();
+ api('action',{body:{action:action,args:args}}).then(function(j){if(j._s!==202){busy=null;paint();flash(true,'Mislukt: '+(j.error||j._s));return}
+  pollJob(function(){return api('action',{body:{action:'job',args:{id:j.job}}})},name)})}
+$('bnow').addEventListener('click',function(){var b=$('bnow');b.disabled=true;if(S&&S.status)S.status.checking=true;paintBanner();api('check',{body:{}}).then(function(s){b.disabled=false;if(s._s===200){S=s;paint()}else if(s._s===401)toLogin('Je sessie is verlopen.')})});
+$('arestart').addEventListener('click',function(){doAction('restart',{},'herstarten van stuk services')});
+$('afix').addEventListener('click',function(){confirmDlg({title:'Doctor --fix uitvoeren?',text:'De watchdog herstart eerst alle onderdelen die rood zijn. Helpt dat niet, dan worden backend en frontend teruggezet naar last-good. De database blijft ongewijzigd en chats kunnen kort worden onderbroken.',yes:'Ja, uitvoeren',danger:true}).then(function(ok){if(ok)doAction('doctor-fix',{},'doctor --fix')})});
+$('aone').addEventListener('click',function(){var s=$('asvc').value;confirmDlg({title:s+' herstarten?',text:s+' wordt opnieuw gestart en is kort niet bereikbaar. Data blijft staan.',yes:'Ja, herstart',danger:true}).then(function(ok){if(ok)doAction('restart',{service:s},'herstarten van '+s)})});
+$('bclean').addEventListener('click',function(){var cl=S&&S.disk&&S.disk.cleanable;confirmDlg({title:'Veilig opruimen?',text:'Dit verwijdert alleen ongebruikte claude-chat-images en build-cache ouder dan 24 uur. Back-ups, database, .env en de versies last-good en vorige blijven staan.',yes:'Opruimen',danger:false}).then(function(ok){if(ok)doAction('cleanup',{},'opruimen')})});
+function rollbackAsk(x){confirmDlg({title:'Terug naar \u201c'+x.title+'\u201d?',text:'Backend en frontend worden vervangen door de versie van '+dt(x.created)+' en herstarten. Ingelogde chats worden kort onderbroken. De database blijft ongewijzigd.',check:'Ik begrijp dat nieuwere wijzigingen niet actief meer zijn',yes:'Ja, terugzetten',danger:true}).then(function(ok){if(ok)doAction('rollback',{tag:x.rollbackTag},'terugzetten naar \u201c'+x.title+'\u201d')})}
+
+// ---------- bevestigingsdialoog (alertdialog)
+function confirmDlg(o){return new Promise(function(res){var d=$('dlg');$('dt').textContent=o.title;$('dd').textContent=o.text;
+ var cr=$('dcheckrow'),ck=$('dcheck'),yes=$('dyes');cr.hidden=!o.check;ck.checked=false;$('dchecktxt').textContent=o.check||'';yes.disabled=!!o.check;yes.textContent=o.yes||'Bevestigen';
+ yes.className='btn '+(o.danger===false?'pri':'dng2');
+ d.querySelector('.h i').style.display=o.danger===false?'none':'';d.style.borderColor=o.danger===false?'var(--line)':'';
+ var done=false;function fin(v){if(done)return;done=true;ck.onchange=null;yes.onclick=null;$('dno').onclick=null;d.onclose=null;if(d.open)d.close();res(v)}
+ ck.onchange=function(){yes.disabled=!ck.checked};yes.onclick=function(){fin(true)};$('dno').onclick=function(){fin(false)};d.onclose=function(){fin(false)};
+ if(d.showModal)d.showModal();else d.setAttribute('open','');$('dno').focus()})}
+
+
+// ---------- vrij commando naar een gekoppelde installatie (alleen met SSO-login en WATCHDOG_REMOTE_EXEC=1)
+var xval='',xkey='',xsel='';
+function xpeer(){var l=(S&&S.peers)||[],n=$('xpeer')?$('xpeer').value:(xsel||(l[0]&&l[0].name));return l.filter(function(p){return p.name===n})[0]||null}
+function paintExec(){var X=S&&S.exec,c=$('xcard'),list=(S&&S.peers)||[];
+ if(!X||!X.on||!list.length){c.hidden=true;xkey='';return}
+ var key=JSON.stringify([X.sso,X.ssoAvail,X.canSend,list.map(function(p){return p.name})]);
+ if(c.hidden){c.hidden=false}
+ if(key===xkey){updateX();return}
+ xkey=key;var b=$('xbody');clear(b);
+ if(!X.canSend){$('xtitle').textContent='Vrij commando';
+  b.appendChild(h('p',{class:'empty',text:X.ssoAvail?'Vrije commando’s naar '+list.map(function(p){return p.name}).join(', ')+' vragen inloggen met Microsoft. Log uit en kies Inloggen met Microsoft.':'Inloggen met Microsoft is op deze installatie niet beschikbaar, dus vrije commando’s sturen kan hier niet. Ontvangen kan wel als dat aan staat.'}));return}
+ var p0=xpeer()||list[0];$('xtitle').textContent='Commando naar '+p0.name;
+ b.appendChild(h('div',{class:'xwarn',role:'note'},h('b',{text:'Let op: '}),'dit commando draait direct op de andere installatie, in de watchdog daar, met toegang tot Docker van die server. Je kunt het niet ongedaan maken. Jouw naam, het commando en de uitkomst worden aan beide kanten vastgelegd en gemaild.'));
+ var f=h('div',{class:'xf'});
+ if(list.length>1){var sel=h('select',{class:'btn',id:'xpeer','aria-label':'Installatie'});list.forEach(function(p){sel.appendChild(h('option',{text:p.name}))});sel.value=xsel||p0.name;sel.addEventListener('change',function(){xsel=sel.value;$('xtitle').textContent='Commando naar '+sel.value;updateX()});f.appendChild(h('div',{style:'margin-bottom:12px'},sel))}
+ f.appendChild(h('label',{for:'xcmd',text:'Commando'}));
+ var ta=h('textarea',{class:'cmd',id:'xcmd',maxlength:'2000',spellcheck:'false',autocapitalize:'off',autocomplete:'off',placeholder:'bijvoorbeeld: docker ps --format "{{.Names}}: {{.Status}}"'});ta.value=xval;ta.addEventListener('input',function(){xval=ta.value;updateX()});f.appendChild(ta);
+ var go=h('button',{class:'btn dng',id:'xgo',type:'button',text:'Uitvoeren'});go.addEventListener('click',runExec);
+ f.appendChild(h('div',{class:'xrow'},go));
+ f.appendChild(h('p',{class:'hint',id:'xhint',text:'Maximaal 120 seconden, uitvoer tot 60 KB, geen interactieve invoer.'}));
+ f.appendChild(h('div',{id:'xres'}));b.appendChild(f);updateX()}
+function updateX(){var go=$('xgo');if(!go)return;var p=xpeer(),st=p&&peerState[p.name],off=!!(st&&st.ok&&st.d.execReceive===false),down=!!(st&&!st.ok);
+ go.disabled=!(p&&xval.trim())||!!busy||off||down;go.textContent=p?'Uitvoeren op '+p.name:'Uitvoeren';
+ $('xhint').textContent=off?'Vrije commando’s staan op '+p.name+' uit (WATCHDOG_REMOTE_EXEC).':down?p.name+' is niet bereikbaar.':'Maximaal 120 seconden, uitvoer tot 60 KB, geen interactieve invoer.'}
+function runExec(){var p=xpeer();if(!p||!xval.trim())return;var cmd=xval,short=cmd.length>300?cmd.slice(0,300)+'...':cmd;
+ confirmDlg({title:'Commando uitvoeren op '+p.name+'?',text:'Dit commando draait nu direct op '+p.name+': '+short+' — Er is geen ongedaan maken. Het wordt aan beide kanten vastgelegd en gemaild.',check:'Ik weet wat dit commando doet en wil het op '+p.name+' uitvoeren',yes:'Ja, uitvoeren',danger:true}).then(function(ok){if(!ok)return;
+  var name='commando op '+p.name;busy={name:name,out:''};clear($('xres'));updateX();paintBanner();
+  api('peer-exec',{body:{name:p.name,command:cmd,confirm:true}}).then(function(j){if(j._s!==202){busy=null;updateX();flash(true,'Mislukt: '+(j.error||j._s));return}
+   pollJob(function(){return api('peer',{body:{name:p.name,action:'job',args:{id:j.job}}})},name,function(job){showExec(job)})})})}
+function showExec(j){updateX();var r=$('xres');if(!r)return;clear(r);var ok=j&&j.exit===0;
+ r.appendChild(h('div',{class:'xres'},h('p',{class:'xe',style:'color:'+(ok?'var(--ok)':'var(--bad)'),text:(ok?'Klaar':'Mislukt')+' · exitcode '+(j&&j.exit!=null?j.exit:'?')}),h('pre',{class:'log',tabindex:'0','aria-label':'Uitvoer van het commando',text:(j&&j.output||'').trim()||'(geen uitvoer)'})))}
+
+// ---------- logs
+var SV=['nginx','backend','frontend','postgres','redis','watchdog'];
+function selectTab(s){tab=s;var t=$('tabs');clear(t);SV.forEach(function(x){var b=h('button',{class:'tab',role:'tab',type:'button','aria-selected':x===s?'true':'false',text:x});b.addEventListener('click',function(){selectTab(x)});t.appendChild(b)});
+ var l=$('log');l.textContent='Laden...';api('action',{body:{action:'logs',args:{service:s,tail:100}}}).then(function(j){if(tab!==s)return;clear(l);
+  if(j._s===401)return toLogin('Je sessie is verlopen.');
+  if(j._s!==200){l.textContent=j.error||'Logs niet op te halen.';return}
+  (j.text||'(geen logregels)').split('\n').forEach(function(line,i,a){var sp=document.createElement('span');if(/\b(ERROR|ERR|FATAL|CRITICAL)\b|\berror\b/.test(line))sp.className='e';else if(/\bWARN(ING)?\b/i.test(line))sp.className='w';sp.textContent=line+(i<a.length-1?'\n':'');l.appendChild(sp)});l.scrollTop=l.scrollHeight})}
+
+// ---------- start
+var qs=(location.search.match(/[?&]sso=([a-z_]+)/)||[])[1];if(qs&&history.replaceState)history.replaceState(null,'','/watchdog');
+api('me').then(function(j){if(j._s===200){enter(j.email)}else{toLogin(j.expired?'Je sessie is verlopen.':'');if(qs){var l=$('lerr');l.hidden=false;l.textContent=SSOERR[qs]||SSOERR.mislukt}}}).catch(function(){toLogin('Watchdog niet bereikbaar.')});
+})();
+</script>
+</body></html>

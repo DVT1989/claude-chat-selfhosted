@@ -4,6 +4,7 @@ import { requireAuth } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import { startOutlookLogin, outlookLoginStatus, outlookForToken, cachedOutlookAccess, dropOutlookCache, graphBase, withOutlookSend, OutlookSendBlocked } from '../services/outlook';
 import { auditLog } from '../middleware/auth';
+import { loadMailAttachments, auditFiles, SendFile } from '../services/sendFiles';
 import { sendPushToUser } from '../services/pushNotifications';
 import { redis } from '../redis';
 
@@ -164,14 +165,25 @@ const rcpts = (s: string) => s.split(/[,;]/).map((x) => x.trim()).filter(Boolean
   const m = x.match(/^(.*)<([^>]+)>$/);
   return { emailAddress: m ? { name: m[1].trim().replace(/^"|"$/g, ''), address: m[2].trim() } : { address: x } };
 });
+// Attachments go inline through Graph (JSON, base64): the whole request has to stay under ~4 MB, so max 3 MB of files in total (otherwise 413).
+const OUTLOOK_MAX_TOTAL = 3 * 1024 * 1024;
+const outlookFiles = (userId: string, raw: unknown) => loadMailAttachments(userId, raw, OUTLOOK_MAX_TOTAL).catch((e) => {
+  if (e instanceof AppError && e.statusCode === 413) throw new AppError(413, `${e.message}. Outlook.com neemt hier tot ${OUTLOOK_MAX_TOTAL / 1024 / 1024} MB aan bijlagen per mail; verklein het bestand of deel het via OneDrive.`);
+  throw e;
+});
+const graphFiles = (files: SendFile[]) => files.map((f) => ({ '@odata.type': '#microsoft.graph.fileAttachment', name: f.fileName, contentType: f.mimetype, contentBytes: f.data.toString('base64') }));
 claude.post('/draft', wrap(async (req, res) => {
   const b = req.body as Record<string, unknown>;
   const to = str(b.to, 'to', 1000), text = str(b.text, 'text', 100000);
   const subject = typeof b.subject === 'string' ? b.subject.replace(/[\r\n]+/g, ' ').slice(0, 300) : '';
+  const w = (req as Request & { ol?: Who }).ol!;
+  const files = await outlookFiles(w.userId, b.attachments);
   const j = await graph(req, '/me/messages', { method: 'POST', body: JSON.stringify({
     subject, body: { contentType: 'Text', content: text }, toRecipients: rcpts(to), ccRecipients: typeof b.cc === 'string' ? rcpts(b.cc) : [],
+    ...(files.length ? { attachments: graphFiles(files) } : {}),
   }) });
-  res.json({ ok: true, folder: 'drafts', id: j.id ?? null, webLink: j.webLink ?? null });
+  if (files.length) await auditLog(w.userId, 'mail.draft.attachments', 'connector', w.connectorId, '127.0.0.1', { to, subject, files: auditFiles(files) });
+  res.json({ ok: true, folder: 'drafts', id: j.id ?? null, webLink: j.webLink ?? null, attachments: files.length ? auditFiles(files) : undefined });
 }));
 
 // POST /send {to, subject, text, cc?, bcc?} = new mail, or {replyTo: id, text, replyAll?, cc?} = reply in the thread.
@@ -193,6 +205,7 @@ claude.post('/send', wrap(async (req, res) => {
   const subject = typeof b.subject === 'string' ? b.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 300) : '';
   if (!replyTo && !subject) throw new AppError(400, 'subject ontbreekt');
   const replyAll = b.replyAll === true;
+  const files = await outlookFiles(w.userId, b.attachments);
   try {
     const r = await withOutlookSend(w.userId, w.connectorId, async () => {
       if (replyTo) {
@@ -200,19 +213,29 @@ claude.post('/send', wrap(async (req, res) => {
         if (to) message.toRecipients = rcpts(to);
         if (cc) message.ccRecipients = rcpts(cc);
         if (bcc) message.bccRecipients = rcpts(bcc);
-        await graph(req, `/me/messages/${enc(replyTo)}/${replyAll ? 'replyAll' : 'reply'}`, { method: 'POST', body: JSON.stringify({ comment: text, ...(Object.keys(message).length ? { message } : {}) }) });
+        const body = JSON.stringify({ comment: text, ...(Object.keys(message).length ? { message } : {}) });
+        if (!files.length) await graph(req, `/me/messages/${enc(replyTo)}/${replyAll ? 'replyAll' : 'reply'}`, { method: 'POST', body });
+        else {
+          // reply with attachments: create the reply draft, add the files, then send it
+          const d = await graph(req, `/me/messages/${enc(replyTo)}/${replyAll ? 'createReplyAll' : 'createReply'}`, { method: 'POST', body });
+          const did = String(d.id ?? '');
+          if (!did) throw new AppError(502, 'Outlook: antwoordconcept maken mislukt');
+          for (const a of graphFiles(files)) await graph(req, `/me/messages/${enc(did)}/attachments`, { method: 'POST', body: JSON.stringify(a) });
+          await graph(req, `/me/messages/${enc(did)}/send`, { method: 'POST' });
+        }
       } else {
         await graph(req, '/me/sendMail', { method: 'POST', body: JSON.stringify({ saveToSentItems: true, message: {
           subject, body: { contentType: 'Text', content: text }, toRecipients: rcpts(to), ccRecipients: cc ? rcpts(cc) : [], bccRecipients: bcc ? rcpts(bcc) : [],
+          ...(files.length ? { attachments: graphFiles(files) } : {}),
         } }) });
       }
       return {};
     });
-    await auditLog(w.userId, 'mail.send', 'connector', w.connectorId, '127.0.0.1', { from: r.from, to, cc, bcc, subject, replyTo: replyTo || undefined, replyAll: replyAll || undefined, count: r.count, limit: r.limit });
+    await auditLog(w.userId, 'mail.send', 'connector', w.connectorId, '127.0.0.1', { from: r.from, to, cc, bcc, subject, replyTo: replyTo || undefined, replyAll: replyAll || undefined, count: r.count, limit: r.limit, ...(files.length ? { attachments: auditFiles(files) } : {}) });
     res.json({ ok: true, from: r.from, sentFolder: 'sentitems', reply: !!replyTo, sentToday: r.count, dailyLimit: r.limit });
   } catch (e) {
     if (!(e instanceof OutlookSendBlocked)) throw e;
-    await auditLog(w.userId, 'mail.send.blocked', 'connector', w.connectorId, '127.0.0.1', { to, subject, status: e.status, reason: e.message.slice(0, 200) });
+    await auditLog(w.userId, 'mail.send.blocked', 'connector', w.connectorId, '127.0.0.1', { to, subject, status: e.status, reason: e.message.slice(0, 200), ...(files.length ? { attachments: auditFiles(files) } : {}) });
     if (e.limitHit && await redis.set(`mailsend-notified:${w.connectorId}:${new Date().toISOString().slice(0, 10)}`, '1', 'EX', 26 * 3600, 'NX')) {
       await sendPushToUser(w.userId, { title: 'Daglimiet mail bereikt', body: 'Claude probeerde meer mail te versturen dan de daglimiet toestaat. Niets verstuurd; verhoog de limiet onder Instellingen > E-mail als dat de bedoeling was.', url: '/settings/m365', tag: `mailsend-${w.connectorId}` }).catch(() => undefined);
     }

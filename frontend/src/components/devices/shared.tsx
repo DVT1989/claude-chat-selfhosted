@@ -75,7 +75,7 @@ export function ago(iso: string | null | undefined): string {
   return `${Math.round(s / 86400)} dagen geleden`;
 }
 export const fmtDate = (iso?: string) => (iso ? new Date(iso).toLocaleDateString('nl-NL', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
-export const osLabel = (os: string | null) => (os === 'windows' ? 'Windows' : os === 'darwin' ? 'Mac' : os === 'browser' ? 'Browser' : os === 'nasbrowser' ? 'Browser (NAS)' : os ?? '?');
+export const osLabel = (os: string | null) => (os === 'windows' ? 'Windows' : os === 'darwin' ? 'Mac' : os === 'browser' ? 'Browser' : os === 'nasbrowser' ? 'Browser (VM)' : os ?? '?');
 
 export function Badge({ tone, children }: { tone: 'ok' | 'warn' | 'bad' | 'muted'; children: React.ReactNode }) {
   return (

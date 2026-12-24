@@ -90,7 +90,7 @@ export default function NasBrowserPage({ id }: { id: string }) {
         <span>/</span><span className="text-(--text)">{d.display_name || d.name}</span>
       </nav>
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-(--border) bg-(--input) p-3">
-        <span className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0"><DeviceIcon os={d.os} className="w-6 h-6" /></span>
+        <span className="dv-ico br w-11 h-11 rounded-xl flex items-center justify-center shrink-0"><DeviceIcon os={d.os} className="w-6 h-6" /></span>
         <div className="flex-1 min-w-[12rem]">
           <h2 className="text-xl font-semibold text-(--text) truncate">{d.display_name || d.name}</h2>
           <div className="flex flex-wrap items-center gap-2 text-xs text-(--muted)"><Badge tone="ok">Altijd beschikbaar</Badge><span>Chromium op de server</span></div>

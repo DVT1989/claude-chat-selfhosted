@@ -31,11 +31,11 @@ const CLAUDE_IDLE_MS = 90_000;     // a session Claude started without a viewer 
 const HOLD_MS = 25_000;            // input long-poll
 const MAX_EVENTS = 2000;
 
-interface Viewer { res: Response; needKey: boolean }
+interface Viewer { res: Response; needKey: boolean; drops: number }
 interface Session {
   sid: string; key: string; deviceId: string; deviceName: string; userId: string; ip: string;
   viewers: Set<Viewer>; events: unknown[]; waiter: { res: Response; timer: NodeJS.Timeout } | null;
-  wantKey: boolean; quality: number; scale: number; ctlDirty: boolean;
+  resending?: boolean; wantKey: boolean; quality: number; scale: number; ctlDirty: boolean;
   started: number; firstFrame: number; frames: number; bytes: number; control: boolean;
   timers: { start?: NodeJS.Timeout; idle?: NodeJS.Timeout; ping?: NodeJS.Timeout }; ended: boolean;
   // Claude: screenshot requests, last screenshot size (its coordinate space), last use
@@ -50,7 +50,9 @@ interface Session {
   nas: NasBrowser | null; unsub: (() => void) | null;
   /** screen choice (0 = all), clipboard sync on, monitors and secure-desktop flag as last reported by the helper */
   screen?: number; sync?: boolean; mon?: Array<Record<string, unknown>>; secure?: boolean;
-  shotReq: number; shot: { w: number; h: number; jpeg: Buffer; at: number } | null; shotWaiters: Array<() => void>; claudeAt: number;
+  /** frames not sent to a slow viewer (until the next key frame), for the meter and the audit */
+  drops: number;
+  shotReq: number; shotDisp?: number; shot: { w: number; h: number; jpeg: Buffer; at: number; display?: number } | null; shotWaiters: Array<() => void>; claudeAt: number;
 }
 const sessions = new Map<string, Session>();
 
@@ -105,7 +107,7 @@ function ctl(s: Session, extra: Record<string, unknown> = {}) {
       viewers = s.notice && !s.claudeOnly ? watchersOf(s.deviceId) : [];
     }
   }
-  const out = { stop: s.ended, key: s.wantKey, quality: s.quality, scale: s.scale, shot: s.shotReq, name: s.userName, notice, claude, accent: s.accent, initials: s.initials, avatar: !!s.avatar, viewers, screen: s.screen ?? 0, sync: !!s.sync, ...extra };
+  const out = { stop: s.ended, key: s.wantKey, quality: s.quality, scale: s.scale, shot: s.shotReq, shot_display: s.shotReq ? (s.shotDisp ?? 0) : 0, name: s.userName, notice, claude, accent: s.accent, initials: s.initials, avatar: !!s.avatar, viewers, screen: s.screen ?? 0, sync: !!s.sync, ...extra };
   s.wantKey = false;
   s.shotReq = 0;
   s.ctlDirty = false;
@@ -114,7 +116,13 @@ function ctl(s: Session, extra: Record<string, unknown> = {}) {
 
 function flushWaiter(s: Session): void {
   if (s.nas) {
-    if (s.wantKey) { s.wantKey = false; s.nas.resend(); }
+    // Re-entrancy guard: resend() delivers a frame synchronously; for a lagging viewer deliverFrame sets
+    // wantKey and calls flushWaiter again, which recursed until the stack overflowed. wantKey stays set
+    // for the next flush instead.
+    if (s.wantKey && !s.resending) {
+      s.wantKey = false; s.resending = true;
+      try { s.nas.resend(); } finally { s.resending = false; }
+    }
     s.ctlDirty = false; s.shotReq = 0;
     if (s.events.length) s.nas.input(s.events.splice(0, s.events.length) as NasEvent[]);
     return;
@@ -141,7 +149,7 @@ async function end(s: Session, reason: string): Promise<void> {
   // keep it a minute so the helper still gets "stop" instead of a bare 404
   setTimeout(() => sessions.delete(s.sid), 60_000);
   await auditLog(s.userId, 'device.remote.end', 'device', s.deviceId, s.ip, {
-    device: s.deviceName, reason, control: s.control, seconds: Math.round((Date.now() - s.started) / 1000), frames: s.frames, mb: Math.round(s.bytes / 1e5) / 10,
+    device: s.deviceName, reason, control: s.control, seconds: Math.round((Date.now() - s.started) / 1000), frames: s.frames, dropped: s.drops, mb: Math.round(s.bytes / 1e5) / 10,
   }).catch(() => undefined);
 }
 
@@ -198,8 +206,10 @@ function deliverFrame(s: Session, body: Buffer): void {
   const head = Buffer.alloc(4); head.writeUInt32LE(body.length);
   for (const v of s.viewers) {
     if (v.needKey && !isKey) continue;
-    // a slow viewer skips frames until the next key frame, so its picture never gets corrupted
-    if (v.res.writableNeedDrain) { v.needKey = true; s.wantKey = true; continue; }
+    // A slow viewer skips frames until the next key frame, so its picture never gets corrupted. Only when
+    // the socket really lags (> 768 KB waiting): writableNeedDrain flips at 16 KB, so one key frame made
+    // the next deltas drop. The key frame is asked for at once (flushWaiter), not with the next heartbeat.
+    if (v.res.writableLength > 768 * 1024) { v.needKey = true; v.drops++; s.drops++; s.wantKey = true; flushWaiter(s); continue; }
     try { v.res.write(head); v.res.write(body); v.needKey = false; } catch { /* gone */ }
   }
 }
@@ -349,7 +359,7 @@ async function openNasSession(d: DeviceInfo, userId: string, ip: string, by: 'vi
     sid, key: randomBytes(24).toString('hex'), deviceId: d.id, deviceName: d.name, userId, ip,
     viewers: new Set(), events: [], waiter: null, wantKey: true, quality: 55, scale: 1, ctlDirty: false,
     started: Date.now(), firstFrame: 0, frames: 0, bytes: 0, control: false, timers: {}, ended: false,
-    shotReq: 0, shot: null, shotWaiters: [], claudeAt: by === 'claude' ? Date.now() : 0,
+    drops: 0, shotReq: 0, shot: null, shotWaiters: [], claudeAt: by === 'claude' ? Date.now() : 0,
     userName: '', nameSent: true, notice: false, accent: '', initials: '', avatar: null, claudeOnly: by === 'claude', agentAt: Date.now(), stalled: false,
     nas, unsub: null,
   };
@@ -387,7 +397,7 @@ async function openSession(d: DeviceInfo, userId: string, ip: string, quality: n
     sid, key, deviceId: d.id, deviceName: d.name, userId, ip,
     viewers: new Set(), events: [], waiter: null, wantKey: true, quality, scale, ctlDirty: false,
     started: Date.now(), firstFrame: 0, frames: 0, bytes: 0, control: false, timers: {}, ended: false,
-    shotReq: 0, shot: null, shotWaiters: [], claudeAt: by === 'claude' ? Date.now() : 0,
+    drops: 0, shotReq: 0, shot: null, shotWaiters: [], claudeAt: by === 'claude' ? Date.now() : 0,
     userName: await firstName(userId), nameSent: false, notice: await noticeOn(userId), ...(await looks(userId)), claudeOnly: by === 'claude', agentAt: Date.now(), stalled: false,
     nas: null, unsub: null,
   };
@@ -420,7 +430,7 @@ remoteRouter.get('/:id/s/:sid/stream', requireAuth, (req: Request, res: Response
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no' });
     res.flushHeaders();
     req.socket.setNoDelay(true);
-    const v: Viewer = { res, needKey: true };
+    const v: Viewer = { res, needKey: true, drops: 0 };
     s.viewers.add(v);
     s.wantKey = true;
     flushWaiter(s);
@@ -429,7 +439,9 @@ remoteRouter.get('/:id/s/:sid/stream', requireAuth, (req: Request, res: Response
     if (s.nas) void s.nas.state().then((st) => status(v, { status: 'tabs', ...st }));
     // keeps proxies from closing a quiet stream (static screen)
     const ping = setInterval(() => { const z0 = Buffer.alloc(4); try { res.write(z0); } catch { /* gone */ } }, 15_000);
-    res.on('close', () => { clearInterval(ping); s.viewers.delete(v); if (!s.viewers.size) scheduleIdle(s); });
+    // numbers for the viewer's meter: how long the helper has been quiet, what waits in this socket, frames dropped
+    const srv = setInterval(() => status(v, { status: 'srv', agentAge: Date.now() - s.agentAt, queued: res.writableLength, drops: v.drops, frames: s.frames }), 1_000);
+    res.on('close', () => { clearInterval(ping); clearInterval(srv); s.viewers.delete(v); if (!s.viewers.size) scheduleIdle(s); });
   } catch (err) { next(err); }
 });
 
@@ -552,7 +564,8 @@ function tell(s: Session, body: Record<string, unknown>): void {
 }
 
 function queue(s: Session, ...events: Array<Record<string, unknown>>): void {
-  s.events.push(...events.map((e) => ({ ...e, by: 'claude' })));
+  const disp = s.shot?.display ?? 0;
+  s.events.push(...events.map((e) => ({ ...e, by: 'claude', ...(disp > 0 && ['m', 'd', 'u'].includes(String(e.t)) ? { disp } : {}) })));
   flushWaiter(s);
 }
 
@@ -565,21 +578,47 @@ async function claudeSession(d: DeviceInfo, userId: string): Promise<Session> {
 }
 
 /** Fresh screenshot (max 1280 wide) as JPEG; its pixel size is the coordinate space for act(). */
-export async function claudeScreen(d: DeviceInfo, userId: string): Promise<{ jpeg: Buffer; w: number; h: number }> {
+export async function claudeScreen(d: DeviceInfo, userId: string, display = 0): Promise<{ jpeg: Buffer; w: number; h: number; display: number }> {
+  if (display > 0 && d.os !== 'nasbrowser' && !atLeast(d.agent_version, DISPLAY_MIN)) throw new AppError(409, `Agent ${d.agent_version ?? '?'} kan nog geen los scherm vastleggen; werk de agent bij naar ${DISPLAY_MIN.join('.')}`);
   const s = await claudeSession(d, userId);
+  if (display > 0 && !s.nas) {
+    await waitMons(s);
+    const n = s.mon?.length ?? 0;
+    if (display > Math.max(n, 1)) throw new AppError(400, `Scherm ${display} bestaat niet; dit apparaat heeft ${Math.max(n, 1)} scherm${Math.max(n, 1) === 1 ? '' : 'en'} (zie /displays)`);
+  }
   tell(s, { t: 'look' });
   if (s.nas) {
-    const shot = await s.nas.screenshot().catch((err: Error) => { throw new AppError(502, `Schermafbeelding mislukt: ${err.message.split('\n')[0]}`); });
+    const shot = await s.nas.screenshot().catch((err: Error) => { throw new AppError(err.name === 'NoTabError' ? 409 : 502, `Schermafbeelding mislukt: ${err.message.split('\n')[0]}`); });
     s.shot = { ...shot, at: Date.now() };
-    return shot;
+    return { ...shot, display: 0 };
   }
   const before = s.shot?.at ?? 0;
   const got = new Promise<void>((resolve) => s.shotWaiters.push(resolve));
   s.shotReq = SHOT_W;
+  s.shotDisp = display;
   flushWaiter(s);
   await Promise.race([got, sleep(s.firstFrame ? 8000 : 25_000)]);
   if (!s.shot || s.shot.at === before) throw new AppError(504, 'Geen schermafbeelding ontvangen van het apparaat');
-  return { jpeg: s.shot.jpeg, w: s.shot.w, h: s.shot.h };
+  s.shot.display = display;
+  return { jpeg: s.shot.jpeg, w: s.shot.w, h: s.shot.h, display };
+}
+
+const DISPLAY_MIN = [1, 9, 0];
+
+/** The helper reports its monitors right after it starts (an empty list = one screen). */
+async function waitMons(s: Session): Promise<void> {
+  for (let i = 0; i < 40 && s.mon === undefined && !s.ended; i++) await sleep(250);
+}
+
+/** Screens of a device: 1..n as the agent counts them (n = 1 when there is only one). */
+export async function claudeDisplays(d: DeviceInfo, userId: string): Promise<{ displays: Array<{ display: number; w?: number; h?: number; x?: number; y?: number; primary: boolean }> }> {
+  if (!atLeast(d.agent_version, DISPLAY_MIN)) throw new AppError(409, `Agent ${d.agent_version ?? '?'} kan de schermen nog niet opsommen; werk de agent bij naar ${DISPLAY_MIN.join('.')}`);
+  const s = await claudeSession(d, userId);
+  await waitMons(s);
+  if (s.mon === undefined) throw new AppError(504, 'Het apparaat gaf geen schermlijst door');
+  const mons = s.mon as Array<{ id: number; x: number; y: number; w: number; h: number; primary?: boolean }>;
+  if (mons.length < 2) return { displays: [{ display: 1, primary: true, ...(s.shot && !s.shot.display ? { w: s.shot.w, h: s.shot.h } : {}) }] };
+  return { displays: mons.map((m, i) => ({ display: i + 1, w: m.w, h: m.h, x: m.x, y: m.y, primary: !!m.primary })) };
 }
 
 const KEY_NAMES: Record<string, string> = {

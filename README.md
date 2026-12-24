@@ -177,6 +177,7 @@ frontend/           Next.js app
 browser-extension/  Chrome extension
 database/           SQL schema (first start); later migrations run from backend/src/index.ts
 nginx/              reverse proxy in front of frontend and backend
+services/files/     file service: resumable uploads of large attachments and video (ffmpeg); limits FILES_* in .env
 shared-skills/      Claude Code skills and hooks for every user (empty by default)
 ```
 

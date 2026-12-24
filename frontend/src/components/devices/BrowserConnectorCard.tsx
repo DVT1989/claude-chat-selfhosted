@@ -40,9 +40,9 @@ export default function BrowserConnectorCard({ mode = 'full', kind = 'chrome', o
     try { setEnroll(await api<Enroll>('/enroll-code', { method: 'POST', body: JSON.stringify({}) })); return true; }
     catch (e) { setErr((e as Error).message); return false; }
   }
-  // opening 'add' makes the code at once
+  // 'full' makes the code on opening; 'add' waits for an explicit click (button below)
   useEffect(() => {
-    if (open && !enroll && data) void makeCode();
+    if (open && !enroll && data && mode !== 'add') void makeCode();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, !!data]);
 
@@ -118,6 +118,9 @@ export default function BrowserConnectorCard({ mode = 'full', kind = 'chrome', o
             <li>Kies Uitgepakte extensie laden en selecteer de map. Klaar, geen code typen.</li>
             <li>Updates: de extensie meldt zelf een nieuwe versie. Pak die uit over dezelfde map en klik op vernieuwen.</li>
           </ol>
+          )}
+          {!enroll && mode === 'add' && (
+            <button type="button" className={primary} onClick={() => void makeCode()}>Koppelcode maken</button>
           )}
           {enroll && (
             <div>

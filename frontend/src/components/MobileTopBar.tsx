@@ -3,14 +3,16 @@
 import Link from 'next/link';
 
 /** Phone top bar: optional back arrow, the title (or a custom title node) and an optional action on the right. Clears the iOS status bar. */
-export default function MobileTopBar({ title, back, right, children }: {
+export default function MobileTopBar({ title, back, right, children, agentColor }: {
+  /** agent conversations: colour of the line on the bottom edge */
+  agentColor?: string;
   title?: string;
   back?: { href: string; label: string };
   right?: React.ReactNode;
   children?: React.ReactNode;
 }) {
   return (
-    <header className="md:hidden mtopbar shrink-0 pt-safe-header">
+    <header className={`md:hidden mtopbar shrink-0 pt-safe-header relative${agentColor ? ' ag-bar' : ''}`} style={agentColor ? ({ '--ag': agentColor } as React.CSSProperties) : undefined}>
       <div className="flex items-center h-14 pl-2 pr-3 gap-1">
         {back ? (
           <Link href={back.href} aria-label={back.label} className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full text-(--accent) active:bg-(--input)">

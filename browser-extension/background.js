@@ -309,6 +309,26 @@ const FOCUS_JS = (ref, selector, clear) => `(() => {
   return 'ok';
 })()`;
 
+const UPLOAD_JS = (ref, selector) => `(() => {
+  let el = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : ref !== undefined && ref !== null ? `(window.__claudeRefs || [])[${Number(ref)}]` : `document.querySelector('input[type=file]')`};
+  if (el && el.tagName === 'LABEL' && el.control) el = el.control;
+  if (!el || !el.isConnected) return 'niet gevonden';
+  if (el.tagName !== 'INPUT' || el.type !== 'file') return 'geen bestandsveld';
+  window.__claudeUp = { el, files: [] };
+  return 'ok:' + (el.multiple ? 'multi' : 'single');
+})()`;
+const UPLOAD_PUSH_JS = (name, mime, i, b64) => `(() => { const u = window.__claudeUp; if (!u) return 'weg'; const bin = atob(${JSON.stringify(b64)}); const a = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) a[k] = bin.charCodeAt(k); (u.files[${i}] = u.files[${i}] || { name: ${JSON.stringify(name)}, mime: ${JSON.stringify(mime)}, parts: [] }).parts.push(a); return 'ok'; })()`;
+const UPLOAD_COMMIT_JS = `(() => {
+  const u = window.__claudeUp; if (!u || !u.el.isConnected) return 'weg';
+  const dt = new DataTransfer();
+  for (const f of u.files) dt.items.add(new File(f.parts, f.name, { type: f.mime, lastModified: Date.now() }));
+  u.el.files = dt.files;
+  u.el.dispatchEvent(new Event('input', { bubbles: true }));
+  u.el.dispatchEvent(new Event('change', { bubbles: true }));
+  const n = u.el.files.length; window.__claudeUp = null; return 'ok:' + n;
+})()`;
+function b64(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
+
 const cmds = {
   async tabs() {
     return { tabs: (await chrome.tabs.query({})).map(info) };
@@ -371,6 +391,35 @@ const cmds = {
     touch(t.id);
     return { tab: t.id, width: out.width, height: out.height, dataB64: out.data };
   },
+  async upload(a, link) {
+    const t = await resolveTab(a);
+    await attach(t.id);
+    await gate(t);
+    const files = Array.isArray(a.files) ? a.files : [];
+    if (!files.length) fail('Geen bestand opgegeven');
+    if (!link) fail('Geen verbinding met de server voor de upload');
+    touch(t.id); guard(t.id);
+    const found = await evalIn(t.id, UPLOAD_JS(a.ref, a.selector));
+    if (typeof found !== 'string' || !found.startsWith('ok:')) fail(found === 'geen bestandsveld' ? 'Dat element is geen bestandsveld (input type=file); geef de selector van het veld of laat hem weg voor het eerste bestandsveld' : 'Bestandsveld niet gevonden (lees de pagina opnieuw, of geef een selector mee)');
+    if (files.length > 1 && found !== 'ok:multi') fail('Dit bestandsveld accepteert maar een bestand');
+    const SLICE = 3 * 1024 * 1024;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const res = await fetch(`${link.apiBase}/devices/agent/upload/${encodeURIComponent(f.id)}`, { headers: { Authorization: `Bearer ${link.token}` } });
+      if (!res.ok) fail(`Bestand ophalen van de server mislukt (${res.status})`);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      for (let o = 0; o < buf.length || o === 0; o += SLICE) {
+        touch(t.id); guard(t.id);
+        const r = await evalIn(t.id, UPLOAD_PUSH_JS(f.name, f.mime || 'application/octet-stream', i, b64(buf.subarray(o, o + SLICE))));
+        if (r !== 'ok') fail('De pagina is veranderd tijdens het uploaden; probeer opnieuw');
+        if (buf.length === 0) break;
+      }
+    }
+    const done = await evalIn(t.id, UPLOAD_COMMIT_JS);
+    if (typeof done !== 'string' || !done.startsWith('ok:')) fail('Het bestandsveld verdween tijdens het uploaden; probeer opnieuw');
+    await sleep(300);
+    return { uploaded: Number(done.slice(3)), via: 'input' };
+  },
   async act(a) {
     const t = await resolveTab(a);
     await attach(t.id);
@@ -420,13 +469,13 @@ const cmds = {
   },
 };
 
-async function runJob(job) {
+async function runJob(job, link) {
   const s = await store.get();
   if (job.type !== 'browser') fail('Dit is een browser: gebruik tabs, read, screen, act of browser (open, navigate, history, close, focus)');
   if (s.paused) fail('Besturing is gepauzeerd door de gebruiker (popup van de extensie)');
   const fn = cmds[job.cmd];
   if (!fn) fail(`Onbekend commando "${job.cmd}"`);
-  return fn(job.args ?? {});
+  return fn(job.args ?? {}, link);
 }
 
 // ── Verbinding met de server ─────────────────────────────────
@@ -446,7 +495,7 @@ async function postResult(link, r) {
 async function handle(job, link) {
   const t0 = Date.now();
   try {
-    const out = await runJob(job);
+    const out = await runJob(job, link);
     const { dataB64, ...data } = out ?? {};
     await postResult(link, { id: job.id, ok: true, data, ...(dataB64 ? { dataB64 } : {}), durationMs: Date.now() - t0 });
   } catch (e) {

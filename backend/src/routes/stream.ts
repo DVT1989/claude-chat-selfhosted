@@ -1,10 +1,13 @@
-import { userFilesBlock } from '../services/userFiles';
+import { isVideoFile, waitProcessed, describeVideo } from '../services/largeFiles';
+import { userFilesBlock, styleBlock } from '../services/userFiles';
 import { resumePlan, resumeMessage, type LastMessage } from '../services/resumePlan';
+import { titleMomentDue, isTitleLocked, buildRetitlePrompt, parseRetitleAnswer } from '../services/convTitle';
 import { mainCharacterBlock } from '../services/userCharacter';
 import { Router, Request, Response } from 'express';
+import { recomputeCost } from '../services/pricing';
 import { query } from '../db';
 import { accountEvents, earliestRoom, hasRoomElsewhere, listAccounts } from '../services/claudeAccounts';
-import { requireAuth } from '../middleware/auth';
+import { requireAuth, auditLog } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import { runTask, isRateLimitText, getAuthStatus, ConnectorConfig, AttachmentInfo, getUserWorkspace, getUserHomeDir, getValidAccessToken, ensureAdminProjectWorkspace } from '../services/claudeCode';
 import { readFileSync } from 'fs';
@@ -12,6 +15,7 @@ import { broadcastSse } from '../services/sseEvents';
 import { join } from 'path';
 import { decrypt } from '../services/crypto';
 import * as broker from '../services/streamBroker';
+import { markActivity, resetActivity, clearActivity } from '../services/taskWatchdog';
 import { graphAccessToken, m365RunMode } from '../services/m365';
 import { scrubIfSecret } from '../services/agentTraining';
 import { sendPushToUser } from '../services/pushNotifications';
@@ -51,13 +55,14 @@ async function drainQueue(convId: string): Promise<void> {
     const started = await startConversationRun({
       userId: item.user_id, role: u.role, language: u.language ?? 'nl', conv,
       userMessage: item.content, attachmentIds: item.attachment_ids ?? [], push: true,
+      ...(item.auto ? { auto: item.auto as AutoKind } : {}),
     });
     if (started.busy) {
       // Lost a race with another start: put it back in front, the next finish drains it
       await query(
-        `INSERT INTO message_queue (conversation_id, user_id, content, attachment_ids, sort)
-         VALUES ($1, $2, $3, $4::jsonb, (SELECT COALESCE(MIN(sort), 0) - 1 FROM message_queue WHERE conversation_id = $1))`,
-        [convId, item.user_id, item.content, JSON.stringify(item.attachment_ids ?? [])]);
+        `INSERT INTO message_queue (conversation_id, user_id, content, attachment_ids, auto, sort)
+         VALUES ($1, $2, $3, $4::jsonb, $5, (SELECT COALESCE(MIN(sort), 0) - 1 FROM message_queue WHERE conversation_id = $1))`,
+        [convId, item.user_id, item.content, JSON.stringify(item.attachment_ids ?? []), item.auto ?? null]);
     }
     await publishQueue(convId);
   } catch (e) { console.error('[queue] drain failed:', e); }
@@ -69,6 +74,19 @@ export async function enqueueMessage(convId: string, userId: string, content: st
   stoppedByUser.delete(convId);
   await publishQueue(convId);
   await drainQueue(convId); // the answer may have finished in the meantime
+}
+
+/**
+ * Wake a conversation by itself (a workplace finished, a login succeeded, a workplace must go on): the
+ * message runs as an auto message (small notice, no user bubble), now when idle or right after the
+ * current answer. Works with the app closed and survives a restart (message_queue).
+ * Does not wake a conversation the user just stopped; returns false then (the next turn hears it).
+ */
+export async function wakeConversation(convId: string, userId: string, content: string, auto: AutoKind): Promise<boolean> {
+  if (stoppedByUser.has(convId)) return false;
+  await queue.enqueue(convId, userId, content, [], auto);
+  await drainQueue(convId);
+  return true;
 }
 
 /** After a restart: continue every conversation that still has waiting messages. */
@@ -207,7 +225,7 @@ function firstSentence(text: string): string {
 }
 
 /** Push for a finished answer: the start of the answer itself (fallback "Ik ben klaar met: <question>"). Never throws. */
-async function notifyAnswerReady(userId: string, convId: string, isSystemConv: boolean, text: string, failed = false): Promise<void> {
+async function notifyAnswerReady(userId: string, convId: string, isSystemConv: boolean, text: string, failed = false, messageId?: string): Promise<void> {
   try {
     const r = await query<{ title: string | null; on: boolean | null }>("SELECT title, (metadata->>'push_on')::boolean AS on FROM conversations WHERE id = $1", [convId]);
     if (!r.rows[0]?.on) return; // only conversations where the bell is switched on
@@ -217,7 +235,7 @@ async function notifyAnswerReady(userId: string, convId: string, isSystemConv: b
     await sendPushToUser(userId, {
       title: isSystemConv ? 'Admin-chat' : (r.rows[0]?.title || 'Claude'),
       body: failed ? (first ? `${lead}\n${first}` : lead) : (first || lead),
-      url: isSystemConv ? '/settings/adminprompt' : `/chat/${convId}`,
+      url: `${isSystemConv ? '/settings/adminprompt' : `/chat/${convId}`}${messageId ? `?m=${encodeURIComponent(messageId)}` : ''}`,
       conversationId: convId,
       tag: `conv-${convId}`,
     }, { onlyAway: true });
@@ -249,13 +267,13 @@ async function sharedChatContext(convId: string, userId: string, name: string, h
 }
 
 /** Push to the other members (only to devices where the app is not open) */
-async function pushToOthers(projectId: string, projectName: string, convId: string, fromId: string, fromName: string, message: string): Promise<void> {
+async function pushToOthers(projectId: string, projectName: string, convId: string, fromId: string, fromName: string, message: string, skip: Set<string> = new Set()): Promise<void> {
   try {
     const members = await projectMembers(projectId);
     const t = (await query<{ title: string | null }>('SELECT title FROM conversations WHERE id = $1', [convId])).rows[0]?.title;
     const body = message.replace(/\s+/g, ' ').trim().slice(0, 140);
-    await Promise.all(members.filter((m) => m.id !== fromId).map((m) => sendPushToUser(m.id, {
-      title: `${fromName} in ${projectName}`, body: t ? `${t}: ${body}` : body, url: `/chat/${convId}`, conversationId: convId, tag: `shared-${convId}`,
+    await Promise.all(members.filter((m) => m.id !== fromId && !skip.has(m.id)).map((m) => sendPushToUser(m.id, {
+      title: `${fromName} in ${projectName}`, body: t ? `${t}: ${body}` : body, url: `/teams/${projectId}/${convId}`, conversationId: convId, tag: `shared-${convId}`,
     }, { onlyAway: true })));
   } catch (e) { console.error('[push] shared notification failed:', e); }
 }
@@ -329,6 +347,7 @@ async function startOrJoinStream(
   /** Instructions for Claude in front of this message (device sessions), never stored as the user's text */
   promptPrefix?: string,
   replyTo?: ReplyQuote,
+  choice?: boolean,
 ): Promise<void> {
   // ── Join an in-flight task if one exists for this conversation ──
   const existing = broker.getActiveTask(conv.id);
@@ -386,6 +405,7 @@ async function startOrJoinStream(
     push: true,
     promptPrefix,
     replyTo,
+    choice,
   });
 }
 
@@ -430,11 +450,17 @@ export interface StartRunOptions {
   /** Instructions for Claude in front of the user's message; the stored message stays the user's own text */
   promptPrefix?: string;
   /** Sent by the app itself (e.g. continue after a restart): shown as a small notice, not as the user's bubble */
-  auto?: 'resume' | 'limit' | 'task' | 'agent' | 'delegation';
+  auto?: AutoKind;
   /** The user replies to an earlier message: quote goes to Claude and is stored in metadata.reply_to */
   replyTo?: ReplyQuote;
+  /** Answer from a keuze card: stored with metadata.choice, the chat shows no bubble for it */
+  choice?: boolean;
   /** The agent that answers this turn as the main thread (Telegram agent bot): connector and M365 rights follow this agent, not every agent of the bot */
   agentId?: string;
+  /** Group run (Telegram group): guest rights, no connectors of the owner at all */
+  guest?: boolean;
+  /** This run only is privileged (admin rights, admin home and workspace), for an admin owner: set by services/tasks.ts for a task with run_as_admin. Never stored in the conversation. */
+  asAdmin?: boolean;
 }
 
 /**
@@ -442,6 +468,9 @@ export interface StartRunOptions {
  * Telegram bot). Persists the user message and an assistant placeholder, then runs in the background.
  * Returns busy when a run is already active for this conversation.
  */
+/** report: a workplace of this chat finished; login: a login card succeeded; nudge: a workplace stopped before its task was done */
+export type AutoKind = 'resume' | 'limit' | 'task' | 'agent' | 'delegation' | 'report' | 'login' | 'nudge';
+
 const askerOf = new Map<string, string>(); // conversation -> user whose run is active (shared projects: queue "na <naam>")
 
 export async function startConversationRun(o: StartRunOptions): Promise<{ busy: true } | { busy: false; assistantMsgId: string }> {
@@ -465,6 +494,15 @@ export async function startConversationRun(o: StartRunOptions): Promise<{ busy: 
   }
 }
 
+/** Run an approved admin_run request: the saved follow-up question runs privileged in its own task conversation (services/adminRequests.ts). */
+export async function startApprovedAdminRun(convId: string, ownerId: string, userMessage: string, promptPrefix: string): Promise<{ busy: true } | { busy: false; assistantMsgId: string }> {
+  const conv = await getConversation(convId, ownerId);
+  const u = (await query<{ role: string; language: string | null }>('SELECT role, language FROM users WHERE id = $1 AND is_active = true', [ownerId])).rows[0];
+  if (!conv || !u) throw new AppError(404, 'Gesprek of eigenaar niet gevonden');
+  if (u.role !== 'admin') throw new AppError(403, 'De eigenaar van de taak is geen beheerder of eigenaar meer');
+  return startConversationRun({ userId: ownerId, role: u.role, language: u.language ?? 'nl', conv, attachmentIds: [], push: true, userMessage, promptPrefix, auto: 'task', asAdmin: true });
+}
+
 async function prepareAndRun(
   o: StartRunOptions,
   reserved: { abort: AbortController; cleanup: () => void },
@@ -476,39 +514,70 @@ async function prepareAndRun(
   }
   const userMessage = o.userMessage;
   const attachmentIds = o.attachmentIds;
-  const meta = conv.metadata as { claude_session_id?: string; isSystem?: boolean; delegated_privileged?: boolean; delegation_id?: string };
+  // a finished workplace or a succeeded login continues the user's own chat: treat it like the user's turn
+  const userTurn = !o.auto || o.auto === 'report' || o.auto === 'login';
+  const meta = conv.metadata as { claude_session_id?: string; claude_session_id_admin?: string; isSystem?: boolean; delegated_privileged?: boolean; delegation_id?: string };
   const metaShared = conv.metadata as { claude_sessions?: Record<string, string> };
 
   // Chat in a project: runs in the project dir with its instructions. In a shared project every question runs as the asker.
   let project: Awaited<ReturnType<typeof projectRunInfo>> | null = null;
   let projectOwnerId: string | null = null;
-  const isSystemConv0 = meta.isSystem === true || meta.delegated_privileged === true;
+  // Follow-up in the chat of a run_as_admin task: an admin owner runs privileged right away (own admin session);
+  // a non-admin gets the instruction to file an admin_run request (services/adminRequests.ts). Never for automatic messages.
+  let followUpPrefix = '';
+  if (userTurn && !o.asAdmin && meta.isSystem !== true) {
+    try {
+      const ar = await import('../services/adminRequests');
+      const t = await ar.adminTaskOfConversation(conv.id);
+      if (t && o.role === 'admin' && o.userId === t.ownerId) {
+        o.asAdmin = true;
+        followUpPrefix = 'Deze run heeft admin-rechten voor deze opdracht (dezelfde als de admin-chat). Gebruik ze alleen voor wat de gebruiker vraagt.';
+        await auditLog(o.userId, 'task.run_as_admin', 'task', t.taskId, '', { source: 'follow-up', conversation_id: conv.id }).catch(() => {});
+      } else if (t && o.role !== 'admin') followUpPrefix = ar.adminRunRequestNote();
+    } catch (e) { console.error('[stream] follow-up admin check failed:', (e as Error).message); }
+  }
+  const adminRun = o.asAdmin === true && o.role === 'admin';
+  const isSystemConv0 = meta.isSystem === true || meta.delegated_privileged === true || adminRun;
   if (!isSystemConv0) {
     try {
-      const pid = (await query<{ project_id: string | null }>('SELECT project_id FROM conversations WHERE id = $1', [conv.id])).rows[0]?.project_id;
+      const prow = (await query<{ project_id: string | null; team_project_id: string | null }>('SELECT project_id, team_project_id FROM conversations WHERE id = $1', [conv.id])).rows[0];
+      const pid = prow?.project_id;
       const pa = pid ? await projectAccess(pid, o.userId) : null;
-      if (pa) { project = await projectRunInfo(pa); projectOwnerId = pa.ownerId; }
+      if (pa) { project = await projectRunInfo(pa, prow?.team_project_id ?? null); projectOwnerId = pa.ownerId; }
     } catch (e) { console.error('[stream] project lookup failed:', (e as Error).message); }
   }
   const sharedProject = !!project?.shared;
   let askerName = '';
   if (sharedProject) askerName = (await query<{ n: string }>('SELECT COALESCE(name, email) AS n FROM users WHERE id = $1', [o.userId])).rows[0]?.n ?? '';
   // a session file lives in the home of whoever ran it: in a shared project each member has his own session
-  const sessionId = sharedProject
+  let sessionId = sharedProject
     ? (metaShared.claude_sessions?.[o.userId] ?? (!metaShared.claude_sessions && o.userId === projectOwnerId ? meta.claude_session_id ?? null : null))
-    : (meta.claude_session_id ?? null);
+    : (adminRun ? (meta.claude_session_id_admin ?? null) : (meta.claude_session_id ?? null));
+  // token saver A (per user, off by default): after >1 h silence and >60k context start a new session with a digest
+  let coldDigest: string | null = null;
+  if (sessionId && !o.auto && !sharedProject && !meta.delegation_id) {
+    try {
+      const { coldRestart } = await import('../services/tokenSaver');
+      const cold = await coldRestart(o.userId, conv.id, sessionId);
+      if (cold) {
+        console.log(`[tokensaver] cold restart conv=${conv.id} idle=${cold.idleMin}min context=${Math.round(cold.tokens / 1000)}k`);
+        coldDigest = cold.digest;
+        sessionId = null;
+      }
+    } catch (e) { console.error('[tokensaver] cold restart failed:', (e as Error).message); }
+  }
 
   // Admin system conversations run privileged (see runTask's privileged option), and so does the
   // workplace of a delegation that came from the admin chat (services/delegations.ts)
-  const isSystemConv = (meta.isSystem === true || meta.delegated_privileged === true) && o.role === 'admin';
+  const isSystemConv = (meta.isSystem === true || meta.delegated_privileged === true || adminRun) && o.role === 'admin';
 
   // a workplace of a delegation: running (again), also after a limit or a restart
   if (meta.delegation_id) {
     try { const { onRunStarted } = await import('../services/delegations'); await onRunStarted(conv.id, conv.metadata); } catch { /* ignore */ }
   }
   // the user goes on in a conversation that delegated work: tell Claude what finished meanwhile
-  let promptPrefix = o.promptPrefix;
-  if (!o.auto) {
+  let promptPrefix = [o.promptPrefix, followUpPrefix].filter(Boolean).join('\n\n') || undefined;
+  if (userTurn) {
     try {
       const { reportForParent } = await import('../services/delegations');
       const report = await reportForParent(conv.id);
@@ -522,6 +591,9 @@ async function prepareAndRun(
     promptPrefix = [RESET_NOTE, promptPrefix].filter(Boolean).join('\n\n');
     await query("UPDATE conversations SET metadata = metadata - 'fresh_after_reset' WHERE id = $1", [conv.id]).catch(() => {});
   }
+
+  if (coldDigest) promptPrefix = [coldDigest, promptPrefix].filter(Boolean).join('\n\n');
+
   if (sharedProject && project) {
     try {
       promptPrefix = [await sharedChatContext(conv.id, o.userId, askerName, !!sessionId), promptPrefix].filter(Boolean).join('\n\n');
@@ -539,6 +611,12 @@ async function prepareAndRun(
     const { listAgents } = await import('../services/agents');
     sharedAgentIds = (await listAgents(o.userId)).filter((a) => a.is_active && a.owner_id !== o.userId).map((a) => a.id);
   } catch (err) { console.error('[stream] shared agents failed:', err); }
+  // Teams chats: "Mijn tools in Teams-chats" (default on) = the asker's OWN active agents and connectors next to the project's
+  const teamTools = await import('../services/teamTools');
+  const ownTools = sharedProject && !o.guest && !o.agentId && await teamTools.ownToolsEnabled(o.userId);
+  const scope = (await import('../services/telegram/groupFilter')).connectorScope({
+    sharedProject: !!sharedProject, guest: !!o.guest, sharedAgentIds, ownTools, ownAgentIds: ownTools ? await teamTools.ownAgentIds(o.userId) : [],
+  });
   const connResult = await query<{
     id: string; name: string; type: string; config: Record<string, unknown>; credentials_enc: string | null; owner_id: string; agent_name: string | null; agent_id: string | null;
   }>(
@@ -553,20 +631,41 @@ async function prepareAndRun(
      UNION ALL
      -- connectors that members share with the project (their own, see routes/projects.ts)
      SELECT c.id, c.name || ' (' || p.name || ')', c.type, c.config, c.credentials_enc, c.user_id, NULL::text, NULL::text
-     FROM project_connectors pc
-     JOIN projects p ON p.id = pc.project_id
-     JOIN connectors c ON c.id = pc.connector_id
-     WHERE pc.project_id = $3::uuid AND c.is_active = true`,
+     FROM projects p
+     JOIN connectors c ON TRUE
+     WHERE p.id = $3::uuid AND c.is_active = true
+       -- Teams v3: in a team project the team connectors minus the ones switched off, plus the own ones added to the project
+       AND ((EXISTS (SELECT 1 FROM project_connectors pc WHERE pc.project_id = p.id AND pc.connector_id = c.id)
+             AND NOT EXISTS (SELECT 1 FROM team_project_links l WHERE l.tp_id = $5::uuid AND l.kind = 'connector' AND l.ref_id = c.id AND l.state = 'off'))
+         OR EXISTS (SELECT 1 FROM team_project_links l WHERE l.tp_id = $5::uuid AND l.kind = 'connector' AND l.ref_id = c.id AND l.state = 'on'))
+     ORDER BY agent_name NULLS FIRST, name, id`,
     // shared project: only the connectors the project shares (no own connectors of the asker or the owner outside it)
-    [o.userId, sharedProject ? [] : sharedAgentIds, sharedProject ? project!.id : null, sharedProject],
+    [o.userId, scope.agentIds, scope.projectOnly ? project!.id : null, scope.noOwn, sharedProject ? project!.tpId ?? null : null],
   );
+
+  // shared project: an own connector can also be a project connector: use every row once
+  if (sharedProject) {
+    const seen = new Set<string>();
+    connResult.rows = connResult.rows.filter((c) => { const k = `${c.id}|${c.agent_id ?? ''}`; if (seen.has(k)) return false; seen.add(k); return true; });
+  }
 
   // connectors limited to chosen agents (config.agent_ids): only for the owner's main Claude and those agents
   let runAgents: string[] = [];
+  let directAgentBlock = '';
   const m365Denied: Array<{ name: string; config: Record<string, unknown> }> = [];
   {
     const { runAgentIds, connectorAllowed } = await import('../services/ninjaone');
     runAgents = o.agentId ? [o.agentId] : await runAgentIds(meta as Record<string, unknown>);
+    // direct chat with one agent (metadata.agent_id): the whole conversation is that agent
+    const directId = (meta as { agent_id?: unknown }).agent_id;
+    if (typeof directId === 'string' && !o.agentId) {
+      try {
+        const { listAgents } = await import('../services/agents');
+        const { agentDirectBlock } = await import('../services/agentCharacter');
+        const ag = (await listAgents(o.userId)).find((x) => x.id === directId && x.is_active);
+        if (ag) { directAgentBlock = agentDirectBlock(ag); runAgents = [ag.id]; }
+      } catch (err) { console.error('[stream] direct agent failed:', err); }
+    }
     connResult.rows = connResult.rows.filter(c => connectorAllowed(c.config ?? {}, runAgents));
     // Microsoft 365 is opt-in per agent (config.agent_access: agent id -> 'read' | 'write'; no entry = no access).
     // The owner's own main Claude (no agent in the run) keeps full access.
@@ -587,6 +686,12 @@ async function prepareAndRun(
       ? (() => { try { return JSON.parse(decrypt(c.credentials_enc!)) as Record<string, unknown>; } catch { return {}; } })()
       : {},
   }));
+  // own tools in a Teams chat: which of the asker's own connectors/agents were in this run (label + audit, see runConversationTask)
+  const ownToolInfo: OwnToolInfo | null = ownTools ? {
+    connectors: connResult.rows.filter((c) => c.owner_id === o.userId).map((c) => ({ name: c.name, type: c.type, alias: c.name.replace(/[^a-zA-Z0-9_-]/g, '_') })),
+    agentIds: scope.agentIds,
+  } : null;
+  if (ownToolInfo && (ownToolInfo.connectors.length || ownToolInfo.agentIds.length)) promptPrefix = [teamTools.TEAM_TOOLS_PROMPT, promptPrefix].filter(Boolean).join('\n\n');
   // M365 tenants this agent may not use: no token, but a clear note (and the stale token file is removed)
   for (const d of m365Denied) connectors.push({ name: d.name, type: 'm365', config: { ...d.config, m365Denied: true }, credentials: {} });
   // Microsoft 365: trade the stored refresh token for a fresh Graph access token for this run
@@ -632,6 +737,20 @@ async function prepareAndRun(
     }
   }));
 
+  // Algemene API-koppeling: token per run voor de proxy, nooit het geheim; de leernotitie gaat mee in de prompt
+  await Promise.all(connResult.rows.map(async (row, i) => {
+    if (row.type !== 'api') return;
+    try {
+      const { issueApiToken, apiBase } = await import('../services/apiConn');
+      const notes = (await query<{ notes: string | null }>('SELECT notes FROM connectors WHERE id = $1', [row.id])).rows[0]?.notes ?? '';
+      connectors[i].credentials = { token: await issueApiToken(row.owner_id, row.id) };
+      connectors[i].config = { ...row.config, base: apiBase(row.config)?.href.replace(/\/+$/, '') ?? '', notes };
+    } catch (err) {
+      connectors[i].credentials = {};
+      console.error('[stream] api token failed:', err);
+    }
+  }));
+
   // GRIPP: Claude gets a per-run proxy token, never the API token
   await Promise.all(connResult.rows.map(async (row, i) => {
     if (row.type !== 'gripp') return;
@@ -641,6 +760,18 @@ async function prepareAndRun(
     } catch (err) {
       connectors[i].credentials = {};
       console.error('[stream] gripp token failed:', err);
+    }
+  }));
+
+  // AgentHub: Claude gets a per-run proxy token, never the agent token
+  await Promise.all(connResult.rows.map(async (row, i) => {
+    if (row.type !== 'agenthub') return;
+    try {
+      const { issueAgentHubToken } = await import('../services/agenthub');
+      connectors[i].credentials = { token: await issueAgentHubToken(row.owner_id, row.id) };
+    } catch (err) {
+      connectors[i].credentials = {};
+      console.error('[stream] agenthub token failed:', err);
     }
   }));
 
@@ -681,11 +812,15 @@ async function prepareAndRun(
   }));
 
   // Telegram / WhatsApp as a pseudo-connector: a fresh per-run token, only for channels the user allows
-  if (!isSystemConv) {
+  // also in the admin chat (isSystemConv): an admin must be able to reach their own channels
+  if (!o.guest) {
     try {
       const { issueClaudeToken } = await import('../services/messenger');
-      const issued = await issueClaudeToken(o.userId);
-      if (issued) connectors.push({ name: 'Telegram/WhatsApp', type: 'messenger', config: { channels: issued.channels, contacts: issued.contacts, recipientsPerHour: issued.recipientsPerHour, botName: issued.botName }, credentials: { token: issued.token } });
+      const issued = await issueClaudeToken(o.userId, (typeof (meta as { task_id?: unknown }).task_id === 'string'
+        ? (await query<{ b: string | null }>('SELECT telegram_bot_id::text AS b FROM scheduled_tasks WHERE id = $1 AND user_id = $2', [(meta as { task_id: string }).task_id, o.userId])).rows[0]?.b : null) ?? undefined,
+        { history: !sharedProject && !o.agentId && userTurn && !meta.delegation_id && !(meta as { task_id?: unknown }).task_id && !(meta as { agent_id?: unknown }).agent_id,
+          taskConversationId: typeof (meta as { task_id?: unknown }).task_id === 'string' ? conv.id : undefined });
+      if (issued) connectors.push({ name: 'Telegram/WhatsApp', type: 'messenger', config: { channels: issued.channels, contacts: issued.contacts, history: issued.history, recipientsPerHour: issued.recipientsPerHour, botName: issued.botName }, credentials: { token: issued.token } });
     } catch (err) {
       console.error('[stream] messenger token failed:', err);
     }
@@ -693,13 +828,27 @@ async function prepareAndRun(
 
   // Devices (Claude Agent) as a pseudo-connector: per-run token, only when there are devices.
   // Every chat, Telegram/WhatsApp and the admin chat: own devices only.
-  if (!sharedProject) {
+  if (!sharedProject && !o.guest) {
     try {
       const { issueClaudeToken } = await import('../services/devices');
       const issued = await issueClaudeToken(o.userId);
       if (issued) connectors.push({ name: 'Apparaten', type: 'devices', config: { devices: issued.devices }, credentials: { token: issued.token } });
     } catch (err) {
       console.error('[stream] devices token failed:', err);
+    }
+  }
+
+  // Team files (Teams > Bestanden): in a team with a Microsoft 365 link Claude gets a per-run proxy token, never a Graph token
+  if (sharedProject && project) {
+    try {
+      const { getTeamM365 } = await import('../services/teamFiles');
+      const link = await getTeamM365(project.id);
+      if (link) {
+        const { issueTeamFilesToken } = await import('../services/teamTakeover');
+        connectors.push({ name: 'Teambestanden', type: 'teamfiles', config: { tenant: link.tenantName, write: link.write }, credentials: { token: await issueTeamFilesToken(o.userId, project.id, conv.id) } });
+      }
+    } catch (err) {
+      console.error('[stream] teamfiles token failed:', err);
     }
   }
 
@@ -713,9 +862,13 @@ async function prepareAndRun(
     if (sharedProject && project) {
       // shared project: only the project memory; no personal memory (not of the asker, not of the owner), no lessons token
       const { projectMemoryCore, issueProjectToken } = await import('../services/sharedProjects');
+      const { profileLines } = await import('../services/teamKnowledge');
       connectors.push({ name: 'Gedeelde kennis', type: 'lessons',
-        config: { lessons: await lessonsFor(types), projectMemory: await projectMemoryCore(project.id), budgetTokens: await getBudget(o.userId) },
-        credentials: { projectMemoryToken: await issueProjectToken(o.userId, project.id, conv.id) } });
+        config: { lessons: await lessonsFor(types), projectMemory: await projectMemoryCore(project.id, project.tpId ?? null), teamProfiles: await profileLines(project.id), budgetTokens: await getBudget(o.userId) },
+        credentials: { projectMemoryToken: await issueProjectToken(o.userId, project.id, conv.id, project.tpId ?? null) } });
+    } else if (o.guest) {
+      // group run: only the shared lessons, no personal memory and no tokens of the owner
+      connectors.push({ name: 'Gedeelde kennis', type: 'lessons', config: { lessons: await lessonsFor(types), budgetTokens: await getBudget(o.userId) }, credentials: {} });
     } else {
     // personal memory (database, per user) rides along: a small core here, the rest Claude searches
     connectors.push({ name: 'Gedeelde kennis', type: 'lessons',
@@ -734,15 +887,22 @@ async function prepareAndRun(
       'SELECT id, original_name, mime_type, size_bytes FROM conversation_attachments WHERE id = ANY($1) AND user_id = $2 AND conversation_id = $3',
       [attachmentIds, o.userId, conv.id])).rows;
   }
-  await query(
-    'INSERT INTO messages (conversation_id, role, content, metadata, user_id) VALUES ($1, $2, $3, $4::jsonb, $5)',
-    [conv.id, 'user', userMessage, JSON.stringify({ ...(msgAtts.length ? { attachments: msgAtts } : {}), ...(o.auto ? { auto: o.auto } : {}), ...(o.replyTo ? { reply_to: o.replyTo } : {}) }), o.auto ? null : o.userId],
+  const userMsgRow = await query<{ id: string }>(
+    'INSERT INTO messages (conversation_id, role, content, metadata, user_id) VALUES ($1, $2, $3, $4::jsonb, $5) RETURNING id',
+    [conv.id, 'user', userMessage, JSON.stringify({ ...(msgAtts.length ? { attachments: msgAtts } : {}), ...(o.auto ? { auto: o.auto } : {}), ...(o.replyTo ? { reply_to: o.replyTo } : {}), ...(o.choice ? { choice: true } : {}) }), o.auto ? null : o.userId],
   );
+  // a sent message puts the chat on top of the list right away, not only once the answer is done
+  await query('UPDATE conversations SET updated_at = NOW() WHERE id = $1', [conv.id]).catch(() => undefined);
+  broadcastSse('conversation-update', { action: 'message', userId: o.userId, conversationId: conv.id });
   if (sharedProject && project && !o.auto) {
     await query(`INSERT INTO conversation_reads (conversation_id, user_id, last_read_at) VALUES ($1,$2,now())
                  ON CONFLICT (conversation_id, user_id) DO UPDATE SET last_read_at = now()`, [conv.id, o.userId]).catch(() => undefined);
     void notifyMembers(project.id, { action: 'shared', conversationId: conv.id, userId: o.userId });
-    void pushToOthers(project.id, project.name, conv.id, o.userId, askerName, userMessage);
+    // team: @mentions of members get a notification; the others get the usual push
+    void import('../services/teams').then(async (tm) => {
+      const named = await tm.recordMentions({ projectId: project!.id, projectName: project!.name, conversationId: conv.id, messageId: userMsgRow.rows[0].id, fromId: o.userId, fromName: askerName, content: userMessage });
+      void pushToOthers(project!.id, project!.name, conv.id, o.userId, askerName, userMessage, new Set(named));
+    }).catch((e) => console.error('[teams] mentions failed:', (e as Error).message));
   }
 
   // Live list: a new conversation gets a provisional title from the first message right away (the AI title
@@ -788,8 +948,8 @@ async function prepareAndRun(
   // Load conversation attachments (also for the admin chat; files are read by absolute path)
   const attachmentInfos: AttachmentInfo[] = [];
   if (attachmentIds.length > 0) {
-    const attResult = await query<{ stored_name: string; mime_type: string; original_name: string }>(
-      'SELECT stored_name, mime_type, original_name FROM conversation_attachments WHERE id = ANY($1) AND user_id = $2',
+    const attResult = await query<{ id: string; stored_name: string; mime_type: string; original_name: string; size_bytes: string; purged_at: string | null }>(
+      'SELECT id, stored_name, mime_type, original_name, size_bytes::text AS size_bytes, purged_at FROM conversation_attachments WHERE id = ANY($1) AND user_id = $2',
       [attachmentIds, o.userId]
     );
     await query('UPDATE conversation_attachments SET sent_at = now() WHERE id = ANY($1) AND user_id = $2 AND sent_at IS NULL',
@@ -797,9 +957,26 @@ async function prepareAndRun(
     const ws = getUserWorkspace(o.userId);
     for (const att of attResult.rows) {
       const isImage = att.mime_type.startsWith('image/');
-      const filePath = join(ws, 'attachments', conv.id, att.stored_name);
+      let filePath = join(ws, 'attachments', conv.id, att.stored_name);
+      // shared project: the agent reads the project copy (every member and a team run can reach it)
+      const bigFile = Number(att.size_bytes) > 100 * 1048576; // too big to copy into memory / the project dir
+      if (sharedProject && !bigFile) {
+        try {
+          const { syncAttachment } = await import('../services/projectFiles');
+          const pc = await syncAttachment(att.id, false);
+          if (pc) filePath = pc.abs;
+        } catch (e) { console.error('[stream] project copy failed:', (e as Error).message); }
+      }
       let textContent: string | undefined;
-      if (!isImage) {
+      if (att.purged_at) {
+        textContent = `Bijlage ${att.original_name} is verlopen en van de server verwijderd; de inhoud is niet meer beschikbaar.`;
+      } else if (isVideoFile(att.original_name, att.mime_type)) {
+        // video: Claude cannot play it; give it duration and the extracted frames (the files service converts first)
+        try {
+          const v = await waitProcessed(att.id);
+          if (v) { filePath = join(ws, 'attachments', conv.id, v.stored_name); textContent = describeVideo(v, o.userId, conv.id); }
+        } catch (e) { console.error('[stream] video info failed:', (e as Error).message); }
+      } else if (!isImage && !bigFile) {
         try {
           // binary files (PDF, Office, zip): no inline text, Claude reads them via the path (null bytes break the CLI args)
           const buf = readFileSync(filePath);
@@ -827,11 +1004,13 @@ async function prepareAndRun(
   void runConversationTask({
     project,
     askedBy: sharedProject ? { id: o.userId, name: askerName } : null,
+    ownToolInfo,
     userId: o.userId,
     language: o.language,
     conv,
     sessionId,
     isSystemConv,
+    adminSession: adminRun && !(meta.isSystem === true || meta.delegated_privileged === true),
     connectors,
     attachmentInfos,
     effectiveModel,
@@ -839,7 +1018,7 @@ async function prepareAndRun(
     assistantMsgId,
     reserved,
     // the user's own character (soul, tone, emotion) for the main Claude; runs that are an agent (workplace, agent bot, task with agent) keep the agent's own
-    appendSystemPrompt: [!o.agentId && !runAgents.length ? await mainCharacterBlock(o.userId) : '', !o.agentId && !runAgents.length ? await userFilesBlock(o.userId) : '', o.appendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
+    appendSystemPrompt: [!o.agentId && !runAgents.length ? await mainCharacterBlock(o.userId) : '', !o.agentId && !runAgents.length ? await userFilesBlock(o.userId) : '', await styleBlock(o.userId), directAgentBlock, o.appendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
     push: o.push,
     promptPrefix,
   });
@@ -916,7 +1095,7 @@ streamRouter.get('/:id/stream', async (req: Request, res: Response, next) => {
 streamRouter.post('/:id/stream', async (req: Request, res: Response, next) => {
   try {
     // ── Body validation (mirrors GET's pre-flight checks) ──
-    const body = (req.body ?? {}) as { message?: unknown; attachments?: unknown; context?: unknown; reply_to?: unknown };
+    const body = (req.body ?? {}) as { message?: unknown; attachments?: unknown; context?: unknown; reply_to?: unknown; choice?: unknown };
     const userMessage = typeof body.message === 'string' ? body.message : '';
     const context = typeof body.context === 'string' ? body.context.trim().slice(0, 4000) : '';
 
@@ -948,7 +1127,7 @@ streamRouter.post('/:id/stream', async (req: Request, res: Response, next) => {
       if (!q) throw new AppError(400, 'Bericht om op te reageren niet gevonden in dit gesprek');
       replyTo = q;
     }
-    await startOrJoinStream(req, res, conv, userMessage, attachmentIds, context || undefined, replyTo);
+    await startOrJoinStream(req, res, conv, userMessage, attachmentIds, context || undefined, replyTo, body.choice === true && /^(Gekozen|Niets gekozen|Wachtwoord [a-z0-9_-]+ (opgeslagen|niet opgegeven))/.test(userMessage));
   } catch (err) {
     if (!res.headersSent) {
       next(err);
@@ -1045,7 +1224,12 @@ streamRouter.post('/:id/stream/stop', async (req: Request, res: Response, next) 
 // Decoupled from the HTTP request so closing the browser does NOT kill it.
 // ────────────────────────────────────────────────────────────────────────────
 
+interface OwnToolInfo { connectors: Array<{ name: string; type: string; alias: string }>; agentIds: string[] }
+
 interface RunArgs {
+  ownToolInfo?: OwnToolInfo | null;
+  /** The Owner ordered a commit/push in this message (push guard) */
+  pushOrder?: boolean;
   userId: string;
   language: string;
   conv: { id: string; model: string; metadata: Record<string, unknown> };
@@ -1053,6 +1237,8 @@ interface RunArgs {
   project?: { id: string; name: string; instructions: string; shared?: { gid: number; ownerId: string } | null } | null;
   askedBy?: { id: string; name: string } | null;
   isSystemConv: boolean;
+  /** privileged by the run option (task), not by the conversation: its session lives under claude_session_id_admin */
+  adminSession?: boolean;
   connectors: ConnectorConfig[];
   attachmentInfos: AttachmentInfo[];
   effectiveModel: string;
@@ -1089,6 +1275,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
     broker.publish(conv.id, 'done', {});
     return;
   }
+  resetActivity(conv.id); // failsafe for tasks (services/taskWatchdog.ts): progress clock starts now
 
   // ── Accumulators for DB persistence + final summary ──
   let assistantText = '';
@@ -1176,6 +1363,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
     .catch(() => () => { /* not available */ });
 
   const handleEvent = (ev: { type: string; [key: string]: unknown }): void => {
+    markActivity(conv.id, ev);
     switch (ev.type) {
       case 'limit_note':
         // the owner's account of a shared agent is full: this turn runs on the user's own account (one quiet line)
@@ -1276,6 +1464,20 @@ async function runConversationTask(args: RunArgs): Promise<void> {
         break;
       }
       case 'rate_limited':
+        // "Fable 5.2 requires usage credits. Switch to another model to continue.": no time limit, so no reset time or auto-resume
+        if (typeof ev.message === 'string' && /requires usage credits|switch to another model/i.test(ev.message)) {
+          if (abort.signal.aborted) break;
+          runFailed = true;
+          errorMessage = CREDITS_NOTE;
+          // the run lib locked the account for 30 min as if it were a time limit: lift that lock again
+          void import('../services/claudeAccounts').then((m) => m.clearLimitsForUser(userId)).catch(() => undefined);
+          for (let i = assistantEvents.length - 1; i >= 0; i--) {
+            const t = typeof assistantEvents[i].text === 'string' ? assistantEvents[i].text as string : '';
+            if (assistantEvents[i].type === 'text' && t.length < 300 && /requires usage credits/i.test(t)) { assistantEvents.splice(i, 1); assistantText = assistantText.replace(t, ''); }
+          }
+          broker.publish(conv.id, 'error', { message: CREDITS_NOTE });
+          break;
+        }
         limitHit = true;
         limitHitAt = Date.now();
         if (typeof ev.resetAt === 'string') limitResetAt = ev.resetAt;
@@ -1323,23 +1525,26 @@ async function runConversationTask(args: RunArgs): Promise<void> {
         if (abort.signal.aborted) break;
         runFailed = true;
         errorMessage = (ev.message as string) ?? 'Onbekende fout';
-        broker.publish(conv.id, 'error', { message: ev.message });
+        if (ev.code === 'auth_expired') authExpired = { slot: Number(ev.slot) || 0, email: (ev.email as string | null) ?? null };
+        broker.publish(conv.id, 'error', { message: ev.message, ...(authExpired ? { code: 'auth_expired', ...authExpired } : {}) });
         break;
     }
   };
 
   let newSessionId = sessionId ?? '';
   let runFailed = false;
+  let authExpired = null as { slot: number; email: string | null } | null;
   let errorMessage = '';
 
   // One Claude run. When the subscription runs out in the middle of an answer and another linked
   // subscription has room, the answer continues there once (same session, so nothing is lost).
+  const CREDITS_NOTE = 'Fable vraagt usage credits; zet extra gebruik aan of kies een ander model.';
   const SWITCH_NOTE = 'Ik doe even een snelle wissel naar mijn andere account: de tokens voor deze sessie zijn bijna op. Ik ga gewoon verder.';
   const CONTINUE_PROMPT = 'Je werd net onderbroken door een gebruikslimiet. Ga verder met mijn vorige vraag, precies waar je gebleven was.';
   // admin chat and its workplaces get every connector of the admin (also ssh, ftp, smb, sudo, m365), same as a normal chat
-  const ADMIN_RUN_TYPES: string[] = ['devices', 'github', 'lessons', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'm365app', 'ssh', 'sftp', 'ftp', 'smb', 'git', 'm365', 'sudo', 'python'];
+  const ADMIN_RUN_TYPES: string[] = ['devices', 'github', 'lessons', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'agenthub', 'm365app', 'api', 'ssh', 'sftp', 'ftp', 'smb', 'git', 'm365', 'sudo', 'python', 'messenger'];
   if (isSystemConv) {
-    const skipped = connectors.filter(c => !ADMIN_RUN_TYPES.includes(c.type) && c.type !== 'messenger');
+    const skipped = connectors.filter(c => !ADMIN_RUN_TYPES.includes(c.type));
     if (skipped.length) console.log(`[stream] admin-run ${conv.id}: niet meegegeven ${skipped.map(c => `${c.type}:${c.name}`).join(', ')}`);
   }
   const attempt = async (message: string, sid: string | null, first: boolean): Promise<string> => {
@@ -1381,8 +1586,8 @@ async function runConversationTask(args: RunArgs): Promise<void> {
     }
   } catch (e) {
     runFailed = true;
-    errorMessage = e instanceof Error ? e.message : 'Onbekende fout';
-    broker.publish(conv.id, 'error', { message: errorMessage });
+    if (!authExpired) errorMessage = e instanceof Error ? e.message : 'Onbekende fout';
+    if (!authExpired) broker.publish(conv.id, 'error', { message: errorMessage }); // auth_expired was published with its slot already
   }
 
   // Every subscription is full: resume by itself at the reset time (or earlier when an account
@@ -1436,11 +1641,31 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   }
 
   const finalContent = computeContent();
+  // own tools of the asker in a Teams chat: label under the answer (metadata.own_tools) and one audit line per tool that was used
+  let ownToolsMeta: Record<string, unknown> = {};
+  if (args.ownToolInfo && args.askedBy) {
+    try {
+      const info = args.ownToolInfo;
+      const usedAgents = [...new Map(assistantEvents.filter((e) => e.type === 'agent_start' && info.agentIds.includes(String(e.agentId)))
+        .map((e) => [String(e.agentId), String(e.agentName ?? '')] as const)).entries()];
+      const inputs = assistantEvents.filter((e) => e.type === 'tool_use').map((e) => JSON.stringify(e.toolInput ?? '')).join('\n');
+      const usedConns = info.connectors.filter((c) => c.alias.length > 2 && inputs.includes(c.alias));
+      if (usedAgents.length || usedConns.length) {
+        ownToolsMeta = { own_tools: { agents: usedAgents.map(([, n]) => n).filter(Boolean), connectors: usedConns.map((c) => ({ name: c.name.replace(/\s*\([^)]*\)\s*$/, ''), type: c.type })) } };
+        const { auditLog } = await import('../middleware/auth');
+        for (const [id, name] of usedAgents) void auditLog(userId, 'team.own_agent_use', 'agent', id, '', { agent: name, conversation_id: conv.id, project_id: args.project?.id ?? null }).catch(() => undefined);
+        for (const c of usedConns) void auditLog(userId, 'team.own_connector_use', 'connector', null, '', { connector: c.name, type: c.type, conversation_id: conv.id, project_id: args.project?.id ?? null }).catch(() => undefined);
+      }
+    } catch (e) { console.error('[stream] own tools label failed:', (e as Error).message); }
+  }
   if (runFailed) {
+    // an expired Claude login is an expected state the user fixes (the message in the chat says how): not an app error
+    if (!authExpired && errorMessage !== CREDITS_NOTE) void import('../services/appErrors').then((m) => m.reportError('agent', new Error(errorMessage || 'Run mislukt'),
+      { where: 'agent-run', conversationId: conv.id, model: (conv as { model?: string }).model }, { userId })).catch(() => undefined);
     try {
       await query(
-        `UPDATE messages SET content = $1, metadata = $2::jsonb WHERE id = $3`,
-        [finalContent, JSON.stringify({ streaming: false, error: errorMessage, ...askedMeta }), assistantMsgId],
+        `UPDATE messages SET content = $1, metadata = $2::jsonb || jsonb_build_object('completed_at', now()) WHERE id = $3`,
+        [finalContent, JSON.stringify({ streaming: false, error: errorMessage, ...(authExpired ? { error_code: 'auth_expired', error_slot: authExpired.slot, error_email: authExpired.email } : {}), ...askedMeta, ...ownToolsMeta }), assistantMsgId],
       );
     } catch (e) { console.error('[stream] final (error) UPDATE failed:', e); }
   } else if (!finalContent && abort.signal.aborted) {
@@ -1464,8 +1689,8 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   } else {
     try {
       await query(
-        `UPDATE messages SET content = $1, metadata = (metadata - 'streaming') || $3::jsonb WHERE id = $2`,
-        [finalContent, assistantMsgId, JSON.stringify(abort.signal.aborted && stoppedByUser.has(conv.id) ? { stopped: true } : {})],
+        `UPDATE messages SET content = $1, metadata = (metadata - 'streaming') || $3::jsonb || jsonb_build_object('completed_at', now()) WHERE id = $2`,
+        [finalContent, assistantMsgId, JSON.stringify({ ...(abort.signal.aborted && stoppedByUser.has(conv.id) ? { stopped: true } : {}), ...ownToolsMeta })],
       );
     } catch (e) { console.error('[stream] final UPDATE failed:', e); }
   }
@@ -1476,7 +1701,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
       await query(
         args.project?.shared
           ? `UPDATE conversations SET metadata = jsonb_set(metadata, '{claude_sessions}', COALESCE(metadata->'claude_sessions', '{}'::jsonb) || jsonb_build_object($3::text, $1::text)) WHERE id = $2`
-          : `UPDATE conversations SET metadata = metadata || jsonb_build_object('claude_session_id', $1::text) WHERE id = $2`,
+          : `UPDATE conversations SET metadata = metadata || jsonb_build_object('${args.adminSession ? 'claude_session_id_admin' : 'claude_session_id'}', $1::text) WHERE id = $2`,
         args.project?.shared ? [newSessionId, conv.id, userId] : [newSessionId, conv.id],
       ).catch((e) => console.error('[stream] Failed to update session_id:', e));
     }
@@ -1484,13 +1709,26 @@ async function runConversationTask(args: RunArgs): Promise<void> {
     // Auto-title on first exchange (skip system conversations, workplaces and task conversations — they keep their fixed title)
     if (!isSystemConv && !(conv.metadata as { delegation_id?: string }).delegation_id && !(conv.metadata as { task_id?: string }).task_id) {
       try {
-        const msgCount = await query('SELECT COUNT(*) FROM messages WHERE conversation_id = $1', [conv.id]);
-        if (parseInt((msgCount.rows[0] as { count: string }).count, 10) <= 2) {
-          const shortReply = (assistantText ?? '').slice(0, 300);
-          generateTitle(userId, userMessage, shortReply, conv.id).catch(() => {
-            const fallback = userMessage.slice(0, 80) + (userMessage.length > 80 ? '…' : '');
-            void setConvTitle(userId, conv.id, fallback);
-          });
+        const tm = (await query<{ title_locked: boolean | null; team: string | null; n: string; ex: string; checked: string | null }>(
+          `SELECT (c.metadata->>'title_locked') = 'true' AS title_locked, c.team_project_id AS team, c.metadata->>'title_checked' AS checked,
+                  (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS n,
+                  (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user') AS ex
+             FROM conversations c WHERE c.id = $1`, [conv.id])).rows[0];
+        if (tm && !tm.title_locked) {
+          if (parseInt(tm.n, 10) <= 2) {
+            const shortReply = (assistantText ?? '').slice(0, 300);
+            generateTitle(userId, userMessage, shortReply, conv.id).catch(() => {
+              const fallback = userMessage.slice(0, 80) + (userMessage.length > 80 ? '…' : '');
+              void setConvTitle(userId, conv.id, fallback);
+            });
+          } else if (!tm.team) {
+            // growing title: re-check at fixed exchange counts (user messages), once per moment
+            const ex = parseInt(tm.ex, 10);
+            if (titleMomentDue(ex, tm.checked ? parseInt(tm.checked, 10) : undefined)) {
+              await query(`UPDATE conversations SET metadata = metadata || jsonb_build_object('title_checked', $1::int) WHERE id = $2`, [ex, conv.id]);
+              retitleConversation(userId, conv.id).catch((e) => console.error('[stream] retitle failed:', e));
+            }
+          }
         }
       } catch (e) { console.error('[stream] auto-title check failed:', e); }
     }
@@ -1513,7 +1751,11 @@ async function runConversationTask(args: RunArgs): Promise<void> {
         `INSERT INTO usage_logs (user_id, conversation_id, action, input_tokens, output_tokens, cost_usd, metadata)
          VALUES ($1, $2, 'chat', $3, $4, $5, $6::jsonb)`,
         [userId, conv.id, doneInputTokens, doneOutputTokens, doneCostUsd ?? 0,
-          JSON.stringify({ cache_read: doneCacheRead, cache_creation: doneCacheCreation, delegation: !!(conv.metadata as { delegation_id?: string }).delegation_id })],
+          JSON.stringify({ message_id: assistantMsgId, model: effectiveModel, cache_read: doneCacheRead, cache_creation: doneCacheCreation,
+            cost_recalc_usd: recomputeCost(effectiveModel, { input: doneInputTokens, output: doneOutputTokens, cacheRead: doneCacheRead, cacheCreation: doneCacheCreation }) ?? undefined,
+            context_start: usageFirst || undefined,
+            agents: [...new Set(assistantEvents.filter((e) => e.type === 'agent_start').map((e) => String(e.agentName)))],
+            delegation: !!(conv.metadata as { delegation_id?: string }).delegation_id })],
       ).catch((e) => console.error('[stream] Failed to insert usage_log:', e));
     }
   }
@@ -1529,6 +1771,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
     ).catch((e) => console.error('[stream] Failed to insert partial usage_log:', e));
   }
 
+  clearActivity(conv.id);
   // Always publish a final 'done' so subscribers know to stop spinning.
   broker.publish(conv.id, 'done', { costUsd: doneCostUsd, inputTokens: doneInputTokens, outputTokens: doneOutputTokens });
 
@@ -1536,12 +1779,18 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   void import('../services/tasks').then((t) => t.onRunFinished({
     convId: conv.id, userId, assistantMsgId, userMessage, failed: runFailed, limitHit, aborted: abort.signal.aborted, error: runFailed ? errorMessage : '',
   })).catch((e) => console.error('[tasks] finish hook failed:', e));
+  // An approved admin_run request: the privileged run is done, close the request. Never throws.
+  void import('../services/adminRequests').then((m) => m.onRunFinished({
+    convId: conv.id, assistantMsgId, failed: runFailed, limitHit, aborted: abort.signal.aborted, error: runFailed ? errorMessage : '',
+  })).catch((e) => console.error('[adminRequests] finish hook failed:', e));
   // The fixed "Overleg" conversation of a linked installation: the answer goes back to the asker (services/federationChat.ts). Never throws.
   if ((conv.metadata as { federation_consult?: string }).federation_consult) {
     void import('../services/federationChat').then((m) => m.onConsultRunFinished({
       convId: conv.id, assistantMsgId, userMessage, failed: runFailed, limitHit, aborted: abort.signal.aborted, error: runFailed ? errorMessage : '',
     })).catch((e) => console.error('[federation-chat] finish hook failed:', e));
   }
+  // Overname-modus (Teams > Bestanden): the takeover of this conversation ends with the run. Never throws.
+  void import('../services/teamTakeover').then((m) => m.onRunFinished(conv.id, runFailed, errorMessage)).catch(() => undefined);
   // A run in a shared project may have edited geheugen.md: read it back into the project memory
   void query<{ project_id: string | null }>('SELECT project_id FROM conversations WHERE id = $1', [conv.id])
     .then((r) => r.rows[0]?.project_id ? import('../services/projectMemoryFile').then((m) => m.syncProjectMemory(r.rows[0].project_id!)) : undefined).catch(() => undefined);
@@ -1553,7 +1802,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   }
 
   if (args.push && !abort.signal.aborted) {
-    void notifyAnswerReady(userId, conv.id, isSystemConv, runFailed ? errorMessage : assistantText, runFailed);
+    void notifyAnswerReady(userId, conv.id, isSystemConv, runFailed ? errorMessage : assistantText, runFailed, assistantMsgId);
   }
 
   // Release the active-task slot AFTER the final 'done' so it ends up in the
@@ -1575,9 +1824,30 @@ async function runConversationTask(args: RunArgs): Promise<void> {
 // Title is set after the run is done; tell open clients so the list and header stop showing "Nieuw gesprek".
 async function setConvTitle(userId: string, convId: string, title: string): Promise<void> {
   try {
-    await query('UPDATE conversations SET title = $1 WHERE id = $2', [title, convId]);
-    broadcastSse('conversation-update', { action: 'title', userId, conversationId: convId });
+    const r = await query(`UPDATE conversations SET title = $1 WHERE id = $2 AND COALESCE(metadata->>'title_locked','') <> 'true'`, [title, convId]);
+    if (r.rowCount) broadcastSse('conversation-update', { action: 'title', userId, conversationId: convId });
   } catch (e) { console.error('[stream] set title failed:', e); }
+}
+
+async function retitleConversation(userId: string, convId: string): Promise<void> {
+  const cur = (await query<{ title: string; metadata: unknown }>('SELECT title, metadata FROM conversations WHERE id = $1', [convId])).rows[0];
+  if (!cur || isTitleLocked(cur.metadata)) return;
+  const first = (await query<{ content: string }>(`SELECT content FROM messages WHERE conversation_id = $1 AND role = 'user' ORDER BY created_at ASC LIMIT 1`, [convId])).rows[0];
+  const recent = (await query<{ role: string; content: string }>(
+    `SELECT role, content FROM messages WHERE conversation_id = $1 AND role IN ('user','assistant') ORDER BY created_at DESC LIMIT 4`, [convId])).rows.reverse();
+  if (!first) return;
+  const token = await getValidAccessToken(getUserHomeDir(userId));
+  if (!token) return;
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01', 'Authorization': `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20' },
+    body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 40, messages: [{ role: 'user', content: buildRetitlePrompt(cur.title, first.content, recent) }] }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`Retitle API: ${res.status}`);
+  const body = await res.json() as { content?: Array<{ text?: string }> };
+  const next = parseRetitleAnswer(body.content?.[0]?.text ?? '', cur.title);
+  if (next) await setConvTitle(userId, convId, next);
 }
 
 async function generateTitle(userId: string, userMsg: string, assistantMsg: string, convId: string): Promise<void> {

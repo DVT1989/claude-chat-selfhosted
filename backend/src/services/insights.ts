@@ -13,6 +13,7 @@
  */
 import { query } from '../db';
 import { AppError } from '../middleware/errorHandler';
+import { recomputeCost } from './pricing';
 import { similarity, approveProposal as approveSkillProposal, rejectProposal as rejectSkillProposal } from './learning';
 
 export async function ensureInsightsSchema(): Promise<void> {
@@ -58,10 +59,10 @@ const normCmd = (c: unknown) => String(c ?? '').replace(/\s+/g, ' ').trim().slic
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 const sec = (ms: number) => Math.round(ms / 1000);
 
-interface RunStat { conv: string; msg: string; at: Date; dur: number | null; steps: number; errs: number; repeats: number; agents: string[]; stopped: boolean }
-interface ConvStat { id: string; title: string; runs: number; dur: number; steps: number; errs: number; repeats: number; agentRounds: number;
+interface RunStat { costRecalc: number | null; ctxStart: number | null; cacheRead: number; cacheCreation: number; conv: string; msg: string; at: Date; dur: number | null; steps: number; errs: number; repeats: number; agents: string[]; stopped: boolean }
+interface ConvStat { costRecalc: number; cacheRead: number; cacheCreation: number; id: string; title: string; runs: number; dur: number; steps: number; errs: number; repeats: number; agentRounds: number;
   interrupts: Record<string, number>; tin: number; tout: number; cost: number; userMsgs: number; frustration: number }
-interface AgentStat { name: string; rounds: number; errors: number; interrupted: number; steps: number; toolErrors: number; durs: number[]; convs: Set<string>; reportChars: number; resumed: number }
+interface AgentStat { ctxs: number[]; runCacheRead: number; runCacheCreation: number; name: string; rounds: number; errors: number; interrupted: number; steps: number; toolErrors: number; durs: number[]; convs: Set<string>; reportChars: number; resumed: number }
 
 export async function buildInsights(userId: string, since: Date, until: Date): Promise<Record<string, unknown>> {
   const rows = (await query<Row>(
@@ -69,7 +70,7 @@ export async function buildInsights(userId: string, since: Date, until: Date): P
      FROM messages m JOIN conversations c ON c.id = m.conversation_id
      WHERE c.user_id = $1 AND c.status <> 'deleted' AND m.created_at >= $2 AND m.created_at < $3
      ORDER BY m.conversation_id, m.created_at LIMIT 4000`, [userId, since, until])).rows;
-  const usage = (await query<{ conversation_id: string | null; created_at: Date; input_tokens: number; output_tokens: number; cost_usd: string; action: string; metadata: { cache_read?: number; cache_creation?: number } | null }>(
+  const usage = (await query<{ conversation_id: string | null; created_at: Date; input_tokens: number; output_tokens: number; cost_usd: string; action: string; metadata: { cache_read?: number; cache_creation?: number; message_id?: string; model?: string; cost_recalc_usd?: number; context_start?: number } | null }>(
     `SELECT conversation_id, created_at, input_tokens, output_tokens, cost_usd, action, metadata FROM usage_logs
      WHERE user_id = $1 AND created_at >= $2 AND created_at < $3::timestamptz + interval '6 hours' ORDER BY created_at`, [userId, since, until])).rows;
 
@@ -98,7 +99,7 @@ export async function buildInsights(userId: string, since: Date, until: Date): P
     const convId = rows[i].conversation_id;
     const list: Row[] = [];
     while (i < rows.length && rows[i].conversation_id === convId) list.push(rows[i++]);
-    const cs: ConvStat = { id: convId, title: list[0].title, runs: 0, dur: 0, steps: 0, errs: 0, repeats: 0, agentRounds: 0, interrupts: {}, tin: 0, tout: 0, cost: 0, userMsgs: 0, frustration: 0 };
+    const cs: ConvStat = { costRecalc: 0, cacheRead: 0, cacheCreation: 0, id: convId, title: list[0].title, runs: 0, dur: 0, steps: 0, errs: 0, repeats: 0, agentRounds: 0, interrupts: {}, tin: 0, tout: 0, cost: 0, userMsgs: 0, frustration: 0 };
     convs.set(convId, cs);
     const cmdsInConv = new Map<string, number>();
     const recentUser: string[] = [];
@@ -139,7 +140,7 @@ export async function buildInsights(userId: string, since: Date, until: Date): P
           const name = String(e.agentName ?? '?');
           names.push(name);
           cs.agentRounds++;
-          const a = agents.get(name) ?? agents.set(name, { name, rounds: 0, errors: 0, interrupted: 0, steps: 0, toolErrors: 0, durs: [], convs: new Set(), reportChars: 0, resumed: 0 }).get(name)!;
+          const a = agents.get(name) ?? agents.set(name, { ctxs: [], runCacheRead: 0, runCacheCreation: 0, name, rounds: 0, errors: 0, interrupted: 0, steps: 0, toolErrors: 0, durs: [], convs: new Set(), reportChars: 0, resumed: 0 }).get(name)!;
           a.rounds++; a.convs.add(convId);
           if (e.resumed) a.resumed++;
           a.steps += Number(e.steps) || 0;
@@ -172,12 +173,22 @@ export async function buildInsights(userId: string, since: Date, until: Date): P
       const nextAssistant = list.slice(k + 1).find((x) => x.role === 'assistant')?.created_at.getTime() ?? Infinity;
       const log = logs.find((u) => u.created_at.getTime() >= start && u.created_at.getTime() <= nextAssistant);
       let dur: number | null = null;
-      if (log) { dur = log.created_at.getTime() - start; logs.splice(logs.indexOf(log), 1); }
+      let cRead = 0, cCreate = 0, cRecalc: number | null = null, ctx: number | null = null;
+      if (log) {
+        dur = log.created_at.getTime() - start; logs.splice(logs.indexOf(log), 1);
+        cRead = log.metadata?.cache_read ?? 0; cCreate = log.metadata?.cache_creation ?? 0;
+        cs.cacheRead += cRead; cs.cacheCreation += cCreate;
+        // cost from the four token kinds (formula in services/pricing.ts); logs from before this field are recomputed when they carry a model
+        cRecalc = log.metadata?.cost_recalc_usd ?? recomputeCost(log.metadata?.model, { input: log.input_tokens, output: log.output_tokens, cacheRead: cRead, cacheCreation: cCreate });
+        if (cRecalc !== null) cs.costRecalc += cRecalc;
+        ctx = log.metadata?.context_start ?? null;
+        for (const n of new Set(names)) { const a = agents.get(n); if (a) { a.runCacheRead += cRead; a.runCacheCreation += cCreate; if (ctx !== null) a.ctxs.push(ctx); } }
+      }
       if (dur !== null && dur > 6 * 3600_000) dur = null;
       const stopped = !log && !meta.error && !meta.streaming && !meta.interrupted;   // no usage log: stopped, or a source without logging
       if (dur !== null) cs.dur += dur;
       cs.steps += steps; cs.errs += errs; cs.repeats += repeats;
-      runs.push({ conv: convId, msg: m.id, at: m.created_at, dur, steps, errs, repeats, agents: [...new Set(names)], stopped });
+      runs.push({ costRecalc: cRecalc, ctxStart: ctx, cacheRead: cRead, cacheCreation: cCreate, conv: convId, msg: m.id, at: m.created_at, dur, steps, errs, repeats, agents: [...new Set(names)], stopped });
     });
     for (const [c, n] of cmdsInConv) if (n > 1) {
       const r = repeatedCmds.get(c) ?? repeatedCmds.set(c, { times: 0, convs: new Set() }).get(c)!;
@@ -213,12 +224,12 @@ export async function buildInsights(userId: string, since: Date, until: Date): P
   const convOut = (c: ConvStat) => ({
     id: c.id, title: clip(c.title, 60), runs: c.runs, dur_s: sec(c.dur), steps: c.steps, tool_errors: c.errs, repeated_cmds: c.repeats,
     agent_rounds: c.agentRounds, interrupts: Object.keys(c.interrupts).length ? c.interrupts : undefined,
-    tokens_in: c.tin, tokens_out: c.tout, user_msgs: c.userMsgs, frustration: c.frustration || undefined,
+    tokens_in: c.tin, tokens_out: c.tout, cache_read: c.cacheRead || undefined, cache_creation: c.cacheCreation || undefined, cost_recalc_usd: c.costRecalc ? Math.round(c.costRecalc * 1e4) / 1e4 : undefined, user_msgs: c.userMsgs, frustration: c.frustration || undefined,
   });
 
   const out: Record<string, unknown> = {
     period: { since: since.toISOString(), until: until.toISOString() },
-    notes: 'dur_s per run = start antwoord tot usage-log (einde run); runs zonder usage-log (gestopt of bron zonder logging) hebben geen duur. tokens_in is zonder cache (cache staat per action in tokens_by_action, sinds 21-11-2026). Laptop-imports hebben geen usage. Tool-fouten en agent-stappen worden pas sinds 21-11-2026 opgeslagen (err, steps, errs, t0/t1); oudere runs tellen daar 0.',
+    notes: 'dur_s per run = start antwoord tot usage-log (einde run); runs zonder usage-log (gestopt of bron zonder logging) hebben geen duur. tokens_in is zonder cache (cache staat per action in tokens_by_action, sinds 21-11-2026, en per run en gesprek als cache_read en cache_creation. LET OP agents[].run_cache_*_total = som van de HELE-run-cache over alle runs waarin die agent meedeed: dezelfde tokens staan bij elke deelnemende agent en bij de run zelf, dus NIET optellen en geen aandeel per agent; de data splitst cache niet per agent. cost_recalc_usd = kosten herberekend uit input, output, cache_read en cache_creation met lijstprijzen per model (formule in services/pricing.ts; modelalias opus/sonnet/haiku = huidige generatie, aanname), te vergelijken met cost_usd van de CLI; context_start = contexttokens (input+cache) bij de eerste modelaanroep van de run, sinds 10-12-2026; agents[].context_start_avg/max/runs_over_200k_context = per agent over de runs waarin die meedeed, dus de hele-run-waarde). Laptop-imports hebben geen usage. Tool-fouten en agent-stappen worden pas sinds 21-11-2026 opgeslagen (err, steps, errs, t0/t1); oudere runs tellen daar 0.',
     totals: {
       conversations: convList.length, runs: tot.runs, user_msgs: tot.user, tool_steps: tot.steps, tool_errors: tot.errs, repeated_cmds: tot.repeats,
       agent_rounds: tot.rounds, interrupts: totals.interrupts, tokens_in: tot.tin, tokens_out: tot.tout,
@@ -230,10 +241,17 @@ export async function buildInsights(userId: string, since: Date, until: Date): P
       name: a.name, rounds: a.rounds, conversations: a.convs.size, resumed: a.resumed || undefined, errors: a.errors, interrupted: a.interrupted,
       tool_steps: a.steps, tool_errors: a.toolErrors, avg_dur_s: a.durs.length ? sec(avg(a.durs)!) : undefined,
       avg_run_dur_s: agentRunDur.has(a.name) ? sec(avg(agentRunDur.get(a.name)!)!) : undefined, avg_report_chars: Math.round(a.reportChars / Math.max(1, a.rounds)),
+      context_start_avg: a.ctxs.length ? Math.round(avg(a.ctxs)!) : undefined, context_start_max: a.ctxs.length ? Math.max(...a.ctxs) : undefined, runs_over_200k_context: a.ctxs.filter((c) => c > 200_000).length || undefined,
+      run_cache_read_total: a.runCacheRead || undefined, run_cache_creation_total: a.runCacheCreation || undefined,
     })),
     slowest_runs: runs.filter((r) => r.dur !== null).sort((a, b) => b.dur! - a.dur!).slice(0, 10).map((r) => ({
       conversation_id: r.conv, message_id: r.msg, title: clip(convs.get(r.conv)?.title ?? '', 50), at: r.at.toISOString().slice(0, 16), dur_s: sec(r.dur!),
       steps: r.steps, tool_errors: r.errs || undefined, repeated_cmds: r.repeats || undefined, agents: r.agents.length ? r.agents : undefined,
+      cache_read: r.cacheRead || undefined, cache_creation: r.cacheCreation || undefined, cost_recalc_usd: r.costRecalc ?? undefined, context_start: r.ctxStart ?? undefined,
+    })),
+    top_cache_runs: runs.filter((r) => r.cacheRead > 0).sort((a, b) => b.cacheRead - a.cacheRead).slice(0, 10).map((r) => ({
+      conversation_id: r.conv, message_id: r.msg, at: r.at.toISOString().slice(0, 16), cache_read: r.cacheRead, cache_creation: r.cacheCreation, cost_recalc_usd: r.costRecalc ?? undefined, context_start: r.ctxStart ?? undefined,
+      dur_s: r.dur !== null ? sec(r.dur) : undefined, agents: r.agents.length ? r.agents : undefined,
     })),
     conversations: convList.sort((a, b) => score(b) - score(a)).slice(0, 25).map(convOut),
     repeated_commands: [...repeatedCmds.entries()].sort((a, b) => b[1].times - a[1].times).slice(0, 10)
@@ -377,7 +395,10 @@ export async function applyProposal(userId: string, id: string): Promise<ApplyRe
   const full = (await query<{ title: string; reason: string; evidence: string; after: string | null; delegation_id: string | null; ds: string | null; agent: string | null }>(
     `SELECT p.title, p.reason, p.evidence, p.after, p.delegation_id, d.status AS ds, a.name AS agent
        FROM agent_proposals p LEFT JOIN agent_delegations d ON d.id = p.delegation_id LEFT JOIN agents a ON a.id = p.agent_id WHERE p.id = $1`, [id])).rows[0];
-  if (full.delegation_id && full.ds && full.ds !== 'failed') throw new AppError(409, `Builder werkt hier al aan (delegatie ${full.delegation_id}, status ${full.ds})`);
+  if (full.delegation_id && full.ds && ['queued', 'running', 'interrupted'].includes(full.ds)) throw new AppError(409, `Builder werkt hier al aan (delegatie ${full.delegation_id}, status ${full.ds})`);
+  // the build assignment must run in the admin workspace (project dir, selfupdate): only an admin can have that
+  const role = (await query<{ role: string }>('SELECT role FROM users WHERE id = $1', [userId])).rows[0]?.role;
+  if (role !== 'admin') throw new AppError(403, 'Een bouwvoorstel (soort other) kan alleen door een admin worden uitgevoerd');
   const { createDelegation } = await import('./delegations');
   const prompt = [
     'Dit is een verbetervoorstel van Coach (prestaties van het agentteam) dat niet automatisch is toe te passen. Voer het uit.',
@@ -386,11 +407,11 @@ export async function applyProposal(userId: string, id: string): Promise<ApplyRe
     full.reason ? `Reden: ${full.reason}` : '',
     full.evidence ? `Onderbouwing: ${full.evidence}` : '',
     full.after ? `Voorgestelde uitwerking:\n${full.after}` : '',
-    'Werk volgens je gewone regels (backup, bouwen, testen, uitrol, commit en push). Sluit af met kort wat je deed en wat open staat; Coach markeert het voorstel pas als toegepast als jij klaar bent.',
+    'Werk volgens je gewone regels (backup, bouwen, testen, uitrol, commit en push). Begin je verslag met "Live: ja" of "Live: nee, uitrol nodig: wachtrij #N"; Coach markeert het voorstel pas als toegepast als daaruit blijkt dat er iets is opgeleverd.',
   ].filter(Boolean).join('\n');
-  const d = await createDelegation(userId, { agent: 'Builder', task: `Coach-voorstel: ${full.title}`, prompt }, null);
+  const d = await createDelegation(userId, { agent: 'Builder', task: `Coach-voorstel: ${full.title}`, prompt }, null, { asAdmin: true });
   await query('UPDATE agent_proposals SET delegation_id = $2 WHERE id = $1', [id, d.id]);
-  return { status: 'delegated', delegation_id: d.id, note: 'Aan Builder gegeven; het voorstel wordt applied zodra die delegatie klaar is' };
+  return { status: 'delegated', delegation_id: d.id, note: 'Aan Builder gegeven; het voorstel wordt applied zodra die delegatie klaar is en iets heeft opgeleverd' };
 }
 
 export async function rejectProposal(userId: string, id: string): Promise<void> {
@@ -414,4 +435,24 @@ export async function revertProposal(userId: string, id: string): Promise<void> 
     await query(`UPDATE agents SET ${field} = $1, updated_at = now() WHERE id = $2 AND user_id = $3`, [p.before, p.agent_id, userId]);
   }
   await query(`UPDATE agent_proposals SET status = 'reverted' WHERE id = $1`, [id]);
+}
+
+/** Back to 'open' (rejected, reverted, applied by mistake or a delegation that delivered nothing), so Coach can apply it again. Not while its delegation is running. */
+export async function reopenProposal(userId: string, id: string): Promise<void> {
+  if (await isSkillProposal(userId, id)) throw new AppError(400, 'Een skillvoorstel kan niet opnieuw worden geopend; maak een nieuw voorstel');
+  const p = await getOwn(userId, id);
+  if (p.status === 'open') throw new AppError(400, 'Dit voorstel is al open');
+  const d = (await query<{ ds: string | null }>(
+    `SELECT d.status AS ds FROM agent_proposals p LEFT JOIN agent_delegations d ON d.id = p.delegation_id WHERE p.id = $1`, [id])).rows[0];
+  if (d?.ds && ['queued', 'running', 'interrupted'].includes(d.ds)) throw new AppError(409, `De delegatie loopt nog (status ${d.ds})`);
+  await query(`UPDATE agent_proposals SET status = 'open', applied_at = NULL WHERE id = $1`, [id]);
+}
+
+/** Mark a build proposal (kind 'other') as applied by hand, with what was delivered (e.g. "wachtrij #112"). Only kind other, only from open/reverted. */
+export async function markProposalApplied(userId: string, id: string, note: string): Promise<void> {
+  const p = await getOwn(userId, id);
+  if (p.kind !== 'other') throw new AppError(400, 'Alleen een voorstel van soort other kan zo worden afgerond');
+  if (p.status !== 'open' && p.status !== 'reverted') throw new AppError(400, 'Dit voorstel is al verwerkt');
+  if (note.trim().length < 3) throw new AppError(400, 'Geef in note kort op wat is opgeleverd (bijv. wachtrijnummer)');
+  await query(`UPDATE agent_proposals SET status = 'applied', applied_at = now() WHERE id = $1`, [id]);
 }

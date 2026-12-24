@@ -49,6 +49,20 @@ export const NavIcons = {
   tasks: (c?: string) => <Icon className={c}><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6" /><path d="M20.5 3.5V8H16" /><path d="M12 7.5V12l3 2" /></Icon>,
   /** circular arrow with a clock hand: session reset */
   sessions: (c?: string) => <Icon className={c}><path d="M21 12a8.5 8.5 0 0 1-12.4 7.5L3.5 21l1.5-4.6A8.5 8.5 0 1 1 21 12Z" /><path d="M9 10.5a3.5 3.5 0 1 1 1 3.5" /><path d="M9 8v2.5h2.5" /></Icon>,
+  /** three people: a team */
+  teams: (c?: string) => <Icon className={c}><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20a6.5 6.5 0 0 1 13 0" /><circle cx="17.5" cy="9" r="2.5" /><path d="M17 14.2a5.5 5.5 0 0 1 4.5 5.3" /></Icon>,
+  /** box with a lid and a down arrow: archive */
+  archive: (c?: string) => <Icon className={c}><rect x="3" y="4" width="18" height="4.5" rx="1.2" /><path d="M5 8.5V18a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5" /><path d="M12 11.5v5M9.8 14.6l2.2 2.2 2.2-2.2" /></Icon>,
+  /** paper plane: Telegram source */
+  send: (c?: string) => <Icon className={c}><path d="M21 3 10.5 13.5" /><path d="M21 3 14.5 21l-4-7.5L3 9.5Z" /></Icon>,
+  /** counter-clockwise arrow: restore */
+  restore: (c?: string) => <Icon className={c}><path d="M3.5 12a8.5 8.5 0 1 1 2.5 6" /><path d="M3.5 20.5V16H8" /></Icon>,
+  /** pencil: rename */
+  pencil: (c?: string) => <Icon className={c}><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16Z" /><path d="m13.5 6.5 4 4" /></Icon>,
+  /** tray with arrow: export / download */
+  download: (c?: string) => <Icon className={c}><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5" /><path d="M4 19h16" /></Icon>,
+  hash: (c?: string) => <Icon className={c}><path d="M5 9h14M5 15h14M10 4 8 20M16 4l-2 16" /></Icon>,
+  lock: (c?: string) => <Icon className={c}><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></Icon>,
   plus: (c?: string) => <Icon className={c}><path d="M12 5v14M5 12h14" /></Icon>,
   /** map with a tab: project */
   folder: (c?: string) => <Icon className={c}><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5Z" /></Icon>,
@@ -56,6 +70,8 @@ export const NavIcons = {
   gear: (c?: string) => <Icon className={c}><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></Icon>,
   dots: (c?: string) => <Icon className={c}><circle cx="5.5" cy="12" r="1.2" /><circle cx="12" cy="12" r="1.2" /><circle cx="18.5" cy="12" r="1.2" /></Icon>,
   chat: (c?: string) => <Icon className={c}><path d="M21 12a8.5 8.5 0 0 1-12.4 7.5L3.5 21l1.5-4.6A8.5 8.5 0 1 1 21 12Z" /></Icon>,
+  gift: (c?: string) => <Icon className={c}><rect x="3" y="8" width="18" height="4" rx="1" /><path d="M5 12v8h14v-8M12 8v12M12 8H8.5a2.5 2.5 0 1 1 0-5C11 3 12 8 12 8Zm0 0h3.5a2.5 2.5 0 1 0 0-5C13 3 12 8 12 8Z" /></Icon>,
+  alert: (c?: string) => <Icon className={c}><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" /><path d="M12 9.5v4M12 17h.01" /></Icon>,
   check: (c?: string) => <Icon className={c}><path d="m5 12.5 4.5 4.5L19 7.5" /></Icon>,
   trash: (c?: string) => <Icon className={c}><path d="M4 7h16M10 11v6M14 11v6M6 7l.9 12a2 2 0 0 0 2 1.9h6.2a2 2 0 0 0 2-1.9L18 7M9 7V4.5A.5.5 0 0 1 9.5 4h5a.5.5 0 0 1 .5.5V7" /></Icon>,
   search: (c?: string) => <Icon className={c}><circle cx="11" cy="11" r="7" /><path d="m21 21-4.3-4.3" /></Icon>,
@@ -66,6 +82,10 @@ export type NavItem = {
   href: string; label: string; short: string; icon: (c?: string) => React.ReactNode; tint: string; color?: string;
   /** Sub-pages shown as tabs; the item counts as active on any of them */
   children?: NavItem[];
+  /** count shown as a small pill on the tile (unread @mentions) */
+  badge?: number;
+  /** screen reader text of the badge (default: unread mentions) */
+  badgeLabel?: string;
   /** child only: a divider before this tab in the tab strip (start of a second subgroup) */
   sep?: boolean;
   /** Beheer children: subgroup on the overview page; tabs only show siblings of the same subgroup */
@@ -81,6 +101,7 @@ export function isItemActive(pathname: string, item: NavItem): boolean {
 
 const COLORS: Record<string, string> = {
   '/chat': '#CC785C',
+  '/teams': '#7C6BD6',
   '/settings/profiel': '#71717a',
   '/settings/claude': '#D97757',
   '/settings/connectors': '#3b82f6',
@@ -100,7 +121,11 @@ const COLORS: Record<string, string> = {
   '/settings/admin': '#10b981',
   '/settings/backups': '#14b8a6',
   '/settings/changelog': '#f59e0b',
+  '/settings/auditlog': '#0369a1',
   '/settings/verzoeken': '#8b5cf6',
+  '/settings/fouten': '#e11d48',
+  '/settings/nieuw': '#f59e0b',
+  '/settings/backlog': '#0ea5e9',
   '/settings/gebruiker-claude': '#D97757',
   '/settings/mijn-claude': '#71717a',
   '/settings/installaties': '#8b5cf6',
@@ -129,17 +154,23 @@ export function settingsGroups(l: Labels, isAdmin: boolean): NavGroup[] {
     { href: '/settings/adminprompt', label: n('adminChat'), short: n('adminShort'), icon: NavIcons.terminal, tint: 'bg-slate-600', section: 'system', desc: n('descAdminChat') },
     { href: '/settings/backups', label: n('backups'), short: n('backups'), icon: NavIcons.backups, tint: 'bg-teal-500', section: 'system', desc: n('descBackups') },
     { href: '/settings/installaties', label: n('installations'), short: n('installations'), icon: NavIcons.federation, tint: 'bg-violet-500', section: 'system', desc: n('descInstallations') },
+    { href: '/settings/fouten', label: n('errors'), short: n('errors'), icon: NavIcons.alert, tint: 'bg-rose-600', section: 'system', desc: n('descErrors') },
+    { href: '/settings/backlog', label: n('backlog'), short: n('backlog'), icon: NavIcons.tasks, tint: 'bg-sky-500', section: 'system', desc: n('descBacklog') },
     { href: '/settings/changelog', label: n('changelog'), short: n('changelog'), icon: NavIcons.changelog, tint: 'bg-amber-500', section: 'system', desc: n('descChangelog') },
     // Gebruikers en toegang
     { href: '/settings/admin', label: l.users, short: n('users'), icon: NavIcons.users, tint: 'bg-emerald-500', section: 'users', desc: n('descUsers') },
     { href: '/settings/groepen', label: n('groups'), short: n('groups'), icon: NavIcons.groups, tint: 'bg-sky-500', section: 'users', desc: n('descGroups') },
     { href: '/settings/verzoeken', label: n('requests'), short: n('requests'), icon: NavIcons.check, tint: 'bg-violet-500', section: 'users', desc: n('descRequests') },
     { href: '/settings/gebruiker-claude', label: n('userClaude'), short: n('userClaude'), icon: NavIcons.claudeWhite, tint: 'bg-[#D97757]', section: 'users', desc: n('descUserClaude') },
+    { href: '/settings/auditlog', label: n('auditlog'), short: n('auditlog'), icon: NavIcons.shield, tint: 'bg-sky-700', section: 'users', desc: n('descAuditlog') },
   ] : [];
   return [
     { title: 'Account', items: [
       { href: '/settings/profiel', label: l.profile, short: n('profile'), icon: NavIcons.profile, tint: 'bg-zinc-500', color: '#71717a', children: [
         { href: '/settings/profiel', label: l.profile, short: n('profile'), icon: NavIcons.profile, tint: 'bg-zinc-500' },
+        { href: '/settings/nieuw', label: n('whatsNew'), short: n('whatsNew'), icon: NavIcons.gift, tint: 'bg-amber-500' },
+        ...(isAdmin ? [] : [{ href: '/settings/backlog', label: n('myBacklog'), short: n('myBacklog'), icon: NavIcons.tasks, tint: 'bg-sky-500' }]),
+        { href: '/settings/auditlog', label: n('auditlog'), short: n('auditlog'), icon: NavIcons.shield, tint: 'bg-sky-700' },
         { href: '/settings/mijn-claude', label: n('myClaude'), short: n('myClaude'), icon: NavIcons.claude, tint: 'bg-[#3a2a24]' },
       ] },
     ] },

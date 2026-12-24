@@ -18,7 +18,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
   const pathname = usePathname() ?? '';
   const inChat = pathname === '/chat' || pathname.startsWith('/chat/');
   // Inside a conversation the composer owns the bottom of the screen (back arrow leads out)
-  const tabBar = !pathname.startsWith('/chat/');
+  const tabBar = !pathname.startsWith('/chat/') && !pathname.startsWith('/settings/adminprompt') && !/^\/teams\/[^/]+\/[^/]+/.test(pathname);
   return (
     <div className="flex h-full overflow-hidden bg-(--bg)">
       <Sidebar withList={inChat} />

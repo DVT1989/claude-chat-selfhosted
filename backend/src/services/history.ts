@@ -93,3 +93,75 @@ export async function rankConversations(userId: string, terms: string[], limit =
     [userId, parts.map((p) => `(${p})`).join(' | '), Math.min(Math.max(limit, 1), 1000)]);
   return r.rows;
 }
+
+// ── Search bar of the conversation list ─────────────────────
+export interface ContentHit {
+  id: string; title: string; status: string; list_kind: string; project_id: string | null; updated_at: string;
+  snippet: string; hit: string;
+}
+
+/** Readable text of a message: only the text blocks (never tool input or results); null when it cannot be read safely. */
+function messageText(content: string): string | null {
+  const c = content.trimStart();
+  if (!c.startsWith('[') && !c.startsWith('{')) return content;
+  try {
+    const j = JSON.parse(c);
+    const blocks = Array.isArray(j) ? j : [j];
+    return blocks.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
+  } catch {
+    return /^\s*[[{]\s*"type"/.test(c) ? null : content;
+  }
+}
+
+/** A short fragment around the first term that occurs in the text; the term itself is returned as `hit`. */
+function fragment(text: string, terms: string[]): { snippet: string; hit: string } | null {
+  const flat = text.replace(/[`*_#>|]+/g, ' ').replace(/\s+/g, ' ');
+  const low = flat.toLowerCase();
+  for (const t of terms.flatMap((x) => [x, x.length > 5 ? x.slice(0, x.length - 2) : ''])) {
+    if (t.length < 3) continue;
+    const i = low.indexOf(t);
+    if (i < 0) continue;
+    const from = Math.max(0, i - 45), to = Math.min(flat.length, i + t.length + 75);
+    const snippet = (from > 0 ? '…' : '') + flat.slice(from, to).trim() + (to < flat.length ? '…' : '');
+    return { snippet: scrubIfSecret(snippet), hit: flat.slice(i, i + t.length) };
+  }
+  return null;
+}
+
+/**
+ * Conversations of this user whose messages (user/assistant text) contain the query: full text first
+ * (Dutch stemming, uses the index), then ILIKE for word parts and codes. Newest conversations first.
+ */
+export async function searchConversationContent(userId: string, q: string, limit = 30): Promise<ContentHit[]> {
+  const phrase = q.trim().toLowerCase().slice(0, 100);
+  if (phrase.length < 3) return [];
+  // a query with codes or symbols (Top_desk, 100%) is literal: no word split, only the ILIKE route
+  const plain = /^[\p{L}\p{N}\s'-]+$/u.test(phrase);
+  const w = plain ? words(q) : [];
+  const max = Math.min(Math.max(limit, 1), 50);
+  const out = new Map<string, ContentHit>();
+  const base = `SELECT DISTINCT ON (c.id) c.id, COALESCE(c.title, '') AS title, c.status, c.list_kind, c.project_id, c.updated_at, left(m.content, 60000) AS content
+       FROM messages m JOIN conversations c ON c.id = m.conversation_id
+       WHERE c.user_id = $1 AND c.status <> 'deleted' AND m.role IN ('user', 'assistant') AND `;
+  const collect = (rows: Array<{ id: string; title: string; status: string; list_kind: string; project_id: string | null; updated_at: string; content: string }>) => {
+    for (const r of rows) {
+      if (out.size >= max) return;
+      if (out.has(r.id)) continue;
+      const text = messageText(r.content);
+      const f = text && fragment(text, [phrase, ...w]);
+      if (f) out.set(r.id, { id: r.id, title: r.title.slice(0, 120), status: r.status, list_kind: r.list_kind, project_id: r.project_id, updated_at: r.updated_at, ...f });
+    }
+  };
+  if (w.length) {
+    const tsq = w.map((x) => `${x}:*`).join(' & ');
+    const r = await query(`SELECT * FROM (${base} ${TSV} @@ to_tsquery('dutch', $2) ORDER BY c.id, m.created_at DESC) s ORDER BY updated_at DESC LIMIT $3`, [userId, tsq, max * 2]);
+    collect(r.rows as never);
+  }
+  // the ILIKE scan is slow (about 1.5 s over all messages): only when the index gave (almost) nothing
+  if (out.size < (plain ? 5 : max)) {
+    const pat = '%' + phrase.replace(/[\\%_]/g, (ch) => '\\' + ch) + '%';
+    const r = await query(`SELECT * FROM (${base} left(m.content, 60000) ILIKE $2 ESCAPE '\\' ORDER BY c.id, m.created_at DESC) s ORDER BY updated_at DESC LIMIT $3`, [userId, pat, max * 2]);
+    collect(r.rows as never);
+  }
+  return [...out.values()].sort((a, b) => +new Date(b.updated_at) - +new Date(a.updated_at)).slice(0, max);
+}

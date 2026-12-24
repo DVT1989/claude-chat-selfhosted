@@ -22,6 +22,10 @@ const taskSchema = z.object({
   source_pattern: z.string().max(80).nullable().optional(),
   memory_mode: z.enum(['stack', 'fresh']).optional(),
   wish: z.string().trim().max(4000).nullable().optional(),
+  telegram_bot_id: z.string().uuid().nullable().optional(),
+  max_minutes: z.number().int().min(0).max(1440).nullable().optional(),
+  run_as_admin: z.boolean().optional(),
+  push: z.boolean().optional(),
 });
 const patchSchema = taskSchema.partial();
 const newAgentSchema = z.object({
@@ -63,6 +67,11 @@ async function withAgent<T extends { agent_id?: string | null }>(userId: string,
   return { ...parsed, agent_id: a.id };
 }
 
+/** run_as_admin is never set through the claude API: an admin does it in the task screen. */
+function noAdminFlag(body: unknown): void {
+  if (body && typeof body === 'object' && 'run_as_admin' in body) throw new AppError(403, "'Run als admin' kan niet via de API; een admin zet het zelf aan in het taakvenster. Stel dat voor onder Voorgestelde acties.");
+}
+
 claude.get('/', async (req, res, next) => {
   try {
     const agents = await listAgents(cuid(req));
@@ -72,15 +81,17 @@ claude.get('/', async (req, res, next) => {
 // Claude proposes: a new task starts switched off until the user agrees (then PATCH enabled=true)
 claude.post('/', async (req, res, next) => {
   try {
+    noAdminFlag(req.body);
     const b = await withAgent(cuid(req), req.body, taskSchema.parse(req.body));
-    const t = await tasks.createTask(cuid(req), { ...b, enabled: b.enabled ?? false });
+    const t = await tasks.createTask(cuid(req), { ...b, enabled: b.enabled ?? false }, 'claude');
     await auditLog(cuid(req), 'task.create', 'task', t.id, '', { name: t.name, via: 'claude' });
     res.json({ task: view(t) });
   } catch (err) { next(err); }
 });
 claude.patch('/:id', async (req, res, next) => {
   try {
-    const t = await tasks.updateTask(cuid(req), String(req.params.id), await withAgent(cuid(req), req.body, patchSchema.parse(req.body)));
+    noAdminFlag(req.body);
+    const t = await tasks.updateTask(cuid(req), String(req.params.id), await withAgent(cuid(req), req.body, patchSchema.parse(req.body)), 'claude');
     await auditLog(cuid(req), 'task.update', 'task', t.id, '', { via: 'claude', enabled: t.enabled });
     res.json({ task: view(t) });
   } catch (err) { next(err); }
@@ -120,7 +131,7 @@ tasksRouter.post('/', async (req, res, next) => {
       await auditLog(userId, 'agent.create', 'agent', agentId, req.ip ?? '', { name: b.new_agent.name, via: 'task-wizard' });
     }
     const { new_agent: _n, ...input } = b;
-    const t = await tasks.createTask(userId, { ...input, agent_id: agentId });
+    const t = await tasks.createTask(userId, { ...input, agent_id: agentId }, 'app');
     await auditLog(userId, 'task.create', 'task', t.id, req.ip ?? '', { name: t.name });
     res.status(201).json({ task: view(t), ...await listAll(userId) });
   } catch (err) { next(err); }
@@ -129,7 +140,7 @@ tasksRouter.post('/', async (req, res, next) => {
 tasksRouter.patch('/:id', async (req, res, next) => {
   try {
     const userId = req.user!.userId;
-    const t = await tasks.updateTask(userId, String(req.params.id), patchSchema.parse(req.body));
+    const t = await tasks.updateTask(userId, String(req.params.id), patchSchema.parse(req.body), 'app');
     await auditLog(userId, 'task.update', 'task', t.id, req.ip ?? '', { enabled: t.enabled, autonomous: t.autonomous });
     res.json({ task: view(t), ...await listAll(userId) });
   } catch (err) { next(err); }
@@ -145,7 +156,10 @@ tasksRouter.delete('/:id', async (req, res, next) => {
 });
 
 tasksRouter.get('/:id/runs', async (req, res, next) => {
-  try { res.json({ runs: await tasks.listRuns(req.user!.userId, String(req.params.id)) }); } catch (err) { next(err); }
+  try {
+    const q = z.object({ limit: z.coerce.number().int().min(1).max(100).default(20), offset: z.coerce.number().int().min(0).default(0) }).parse(req.query);
+    res.json(await tasks.listRuns(req.user!.userId, String(req.params.id), q.limit, q.offset));
+  } catch (err) { next(err); }
 });
 
 // Run now

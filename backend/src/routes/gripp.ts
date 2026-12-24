@@ -25,12 +25,21 @@ claude.post('/call', async (req: Request, res: Response, next: NextFunction) => 
     const body = req.body as unknown;
     if (!body || typeof body !== 'object') throw new AppError(400, 'Stuur een JSON-body met method, params en id (of een array daarvan)');
     const token = await grippAuthFor(who.userId, who.connectorId);
-    const r = await fetch(GRIPP_URL, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(60000),
-    });
+    let r: globalThis.Response;
+    try {
+      r = await fetch(GRIPP_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(60000),
+      });
+    } catch (e) {
+      const n = (e as Error)?.name;
+      if (n === 'TimeoutError' || n === 'AbortError') {
+        throw new AppError(504, 'GRIPP reageerde niet binnen 60 seconden. Probeer het opnieuw, met een kleinere batch of een strakker filter (paging: offset/rowCount).');
+      }
+      throw e;
+    }
     const buf = Buffer.from(await r.arrayBuffer());
     res.status(r.status).type(r.headers.get('content-type') ?? 'application/json').send(buf);
   } catch (err) { next(err); }

@@ -73,15 +73,17 @@ claude.post('/proposals', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// Coach handles his own proposals: apply, reject and revert (also skill proposals: apply = approve)
-for (const action of ['apply', 'reject', 'revert'] as const) {
+// Coach handles his own proposals: apply, reject, revert, reopen (back to open) and applied (manual completion of kind other, body {note}) (also skill proposals: apply = approve)
+for (const action of ['apply', 'reject', 'revert', 'reopen', 'applied'] as const) {
   claude.post(`/proposals/:id/${action}`, async (req, res, next) => {
     try {
       const id = String(req.params.id);
       if (!/^[0-9a-f-]{36}$/i.test(id)) throw new AppError(404, 'Niet gevonden');
-      let out: Record<string, unknown> = { status: action === 'apply' ? 'applied' : action === 'reject' ? 'rejected' : 'reverted' };
+      let out: Record<string, unknown> = { status: action === 'apply' || action === 'applied' ? 'applied' : action === 'reject' ? 'rejected' : action === 'reopen' ? 'open' : 'reverted' };
       if (action === 'apply') out = { ...(await insights.applyProposal(uid(req), id)) };
       else if (action === 'reject') await insights.rejectProposal(uid(req), id);
+      else if (action === 'reopen') await insights.reopenProposal(uid(req), id);
+      else if (action === 'applied') { const note = String((req.body as { note?: unknown })?.note ?? ''); await insights.markProposalApplied(uid(req), id, note); out = { ...out, note: note.slice(0, 200) }; }
       else await insights.revertProposal(uid(req), id);
       await auditLog(uid(req), `pit.proposal.${action}`, 'agent_proposal', id, req.ip ?? '', out);
       res.json({ id, ...out });

@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useContext, useMemo, useState } from 'react';
+import { createContext, useContext, useMemo, useState, useSyncExternalStore } from 'react';
 import clsx from 'clsx';
 import type { Message } from '@/types';
 
@@ -44,9 +44,52 @@ export const ChoiceLiveCtx = createContext<string | null>(null);
 
 export const CHOICE_EVENT = 'agent-continue';
 
+/** Several keuze cards in one message share one state per message: a click only selects, one button sends all answers. */
+interface GroupState { sel: Record<number, number[]>; sent: boolean }
+const EMPTY_GROUP: GroupState = { sel: {}, sent: false };
+const groupStore = new Map<string, GroupState>();
+const groupSubs = new Set<() => void>();
+const GROUP_KEY = (id: string) => `kz-sel:${id}`;
+function getGroup(id: string | null): GroupState {
+  if (!id) return EMPTY_GROUP;
+  let g = groupStore.get(id);
+  if (!g) {
+    g = { sel: {}, sent: false };
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(GROUP_KEY(id)) : null;
+      if (raw) { const o = JSON.parse(raw); if (o && typeof o === 'object') g = { sel: o as Record<number, number[]>, sent: false }; }
+    } catch { /* ignore */ }
+    groupStore.set(id, g);
+  }
+  return g;
+}
+function putGroup(id: string, g: GroupState) {
+  groupStore.set(id, g);
+  try { localStorage.setItem(GROUP_KEY(id), JSON.stringify(g.sel)); } catch { /* ignore */ }
+  groupSubs.forEach((f) => f());
+}
+function subscribeGroup(f: () => void) { groupSubs.add(f); return () => { groupSubs.delete(f); }; }
+
+/** The keuze blocks (bodies) of a saved message; content is plain markdown or a JSON list of events. */
+function messageBlocks(content: unknown): string[] {
+  let t = typeof content === 'string' ? content : '';
+  if (t.startsWith('[')) {
+    try {
+      const ev = JSON.parse(t) as Array<{ type?: string; text?: string }>;
+      t = ev.filter((e) => e.type === 'text' && typeof e.text === 'string').map((e) => e.text).join('\n\n');
+    } catch { /* plain text */ }
+  }
+  const out: string[] = [];
+  const re = /^```keuze[^\n]*\n([\s\S]*?)^```/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(t))) out.push(m[1]);
+  return out;
+}
+const preNums = (s: ChoiceSpec) => s.items.filter((x) => x.pre).map((x) => x.n);
+
 type Locked = { kind: 'chosen'; nums: Set<number>; labels: string[] } | { kind: 'text' } | null;
 
-function deriveLocked(spec: ChoiceSpec, msgId: string | null, messages: Message[] | undefined): Locked {
+function deriveLocked(spec: ChoiceSpec, msgId: string | null, messages: Message[] | undefined, multi = false): Locked {
   if (!msgId || !messages) return null;
   const i = messages.findIndex((m) => m.id === msgId);
   if (i < 0) return null;
@@ -55,6 +98,16 @@ function deriveLocked(spec: ChoiceSpec, msgId: string | null, messages: Message[
     if (m.role !== 'user') continue;
     if (m.metadata?.auto) continue;
     const t = m.content;
+    if (multi) {
+      const prefix = `Gekozen bij "${spec.title}": `;
+      const line = t.split('\n').find((l) => l.startsWith(prefix));
+      if (line) {
+        const nums = new Set<number>();
+        for (const part of line.slice(prefix.length).split(/, (?=\d+ )/)) { const k = /^(\d+) /.exec(part); if (k) nums.add(Number(k[1])); }
+        return { kind: 'chosen', nums, labels: [] };
+      }
+      return { kind: 'text' };
+    }
     if (spec.mode === 'een') {
       const g = /^Gekozen: (.+)$/m.exec(t);
       if (g) {
@@ -72,6 +125,18 @@ function deriveLocked(spec: ChoiceSpec, msgId: string | null, messages: Message[
     return { kind: 'text' };
   }
   return null;
+}
+
+const CHOICE_TEXT = /^(Gekozen: .+|(Gekozen|Niets gekozen) bij ".*"[\s\S]*)$/;
+/** An answer from a keuze card is not shown as a bubble: the card shows it itself.
+ *  New ones carry metadata.choice; older ones are recognised by their exact format right after a message with a keuze block. */
+export function isChoiceReply(messages: Message[], m: Message): boolean {
+  if (m.role !== 'user' || m.metadata?.auto) return false;
+  if (m.metadata?.choice === true) return true;
+  if (!CHOICE_TEXT.test(m.content) || m.attachments?.length) return false;
+  const i = messages.indexOf(m);
+  const prev = i > 0 ? messages[i - 1] : undefined;
+  return !!prev && prev.role === 'assistant' && /^\s*```keuze/m.test(prev.content);
 }
 
 export function buildChoiceMessage(spec: ChoiceSpec, nums: number[]): string {
@@ -106,32 +171,62 @@ export default function ChoiceList({ src }: { src: string }) {
   const open = live !== null && (live.match(/^\s*```/gm) ?? []).length % 2 === 1
     && live.slice(live.lastIndexOf('```keuze') + 8).trim() === src.trim();
 
-  const derived = deriveLocked(spec, msgId, ctx?.messages);
-  const locked: Locked = derived ?? sent;
+  // more than one card in this message: selections are kept per message, one button sends them all
+  const msg = msgId ? ctx?.messages.find((m) => m.id === msgId) : undefined;
+  const bodies = useMemo(() => messageBlocks(msg?.content), [msg?.content]);
+  const idx = bodies.findIndex((b) => b.trim() === src.trim());
+  const multi = bodies.length >= 2 && idx >= 0;
+  const specs = useMemo(() => bodies.map(parseChoice), [bodies]);
+  const grp = useSyncExternalStore(subscribeGroup, () => getGroup(multi ? msgId : null), () => EMPTY_GROUP);
+  const msel = multi ? (grp.sel[idx] ?? preNums(spec)) : [];
+  const answered = multi ? specs.filter((s, i) => (grp.sel[i] ?? preNums(s)).length > 0).length : 0;
+  const allAnswered = multi && answered === specs.length;
+  const pick = (nums: number[]) => { if (multi && msgId) putGroup(msgId, { ...getGroup(msgId), sel: { ...getGroup(msgId).sel, [idx]: nums } }); };
+  const toggle = (n: number, v: boolean) => pick(v ? Array.from(new Set([...msel, n])) : msel.filter((x) => x !== n));
+
+  const derived = deriveLocked(spec, msgId, ctx?.messages, multi);
+  const sentMulti: Locked = multi && grp.sent ? { kind: 'chosen', nums: new Set(msel), labels: [] } : null;
+  const locked: Locked = derived ?? sentMulti ?? sent;
   const inert = open || live !== null || !msgId; // not interactive without a saved message
   const single = spec.mode === 'een';
   const quick = single && spec.items.length <= 8;
   const checked = (it: ChoiceItem) => (over[it.n] ?? it.pre);
-  const sel = quick ? [] : single ? (radio != null ? [radio] : spec.items.filter((x) => x.pre).map((x) => x.n)) : spec.items.filter(checked).map((x) => x.n);
+  const sel = multi ? msel : quick ? [] : single ? (radio != null ? [radio] : spec.items.filter((x) => x.pre).map((x) => x.n)) : spec.items.filter(checked).map((x) => x.n);
   const total = spec.items.length;
 
+  function sendAll() {
+    if (inert || locked || !allAnswered || !msgId) return;
+    const text = specs.map((s, i) => {
+      const nums = getGroup(msgId).sel[i] ?? preNums(s);
+      return `Gekozen bij "${s.title}": ${s.items.filter((x) => nums.includes(x.n)).map((x) => `${x.n} ${x.label}`).join(', ')}`;
+    }).join('\n');
+    putGroup(msgId, { ...getGroup(msgId), sent: true });
+    window.dispatchEvent(new CustomEvent(CHOICE_EVENT, { detail: { text, choice: true } }));
+  }
+
   function send(nums: number[]) {
+    if (multi) return;
     if (inert || locked) return;
     setSent({ kind: 'chosen', nums: new Set(nums), labels: [] });
-    window.dispatchEvent(new CustomEvent(CHOICE_EVENT, { detail: { text: buildChoiceMessage(spec, nums) } }));
+    window.dispatchEvent(new CustomEvent(CHOICE_EVENT, { detail: { text: buildChoiceMessage(spec, nums), choice: true } }));
   }
 
   if (!spec.items.length && !open) return <pre className="!mt-2 !mb-2"><code>{src}</code></pre>;
 
   const isLocked = !!locked;
   const lockedNums = locked?.kind === 'chosen' ? locked.nums : null;
-  const on = (it: ChoiceItem) => (lockedNums ? lockedNums.has(it.n) : quick ? false : single ? sel.includes(it.n) : checked(it));
+  const on = (it: ChoiceItem) => (lockedNums ? lockedNums.has(it.n) : multi ? msel.includes(it.n) : quick ? false : single ? sel.includes(it.n) : checked(it));
   const multiGroups = spec.groups.length > 1;
   const groupKeys = multiGroups ? spec.groups : [''];
   const noteText = locked?.kind === 'text' ? 'Beantwoord in tekst' : locked?.kind === 'chosen' ? `Verstuurd: ${lockedNums!.size} van ${total}` : '';
   const sentLabel = locked?.kind === 'chosen' && single ? spec.items.find((x) => lockedNums!.has(x.n))?.label : '';
 
   function setGroup(g: string, v: boolean) {
+    if (multi) {
+      const ns = spec.items.filter((it) => !multiGroups || it.group === g).map((it) => it.n);
+      pick(v ? Array.from(new Set([...msel, ...ns])) : msel.filter((x) => !ns.includes(x)));
+      return;
+    }
     setOver((o) => {
       const n = { ...o };
       for (const it of spec.items) if (!multiGroups || it.group === g) n[it.n] = v;
@@ -149,7 +244,7 @@ export default function ChoiceList({ src }: { src: string }) {
           {quick ? (
             <button type="button" role="radio" aria-checked={chosen} disabled={inert || isLocked}
               className={clsx('kz-quick', chosen && 'kz-on')}
-              onClick={() => send([it.n])}
+              onClick={() => (multi ? pick([it.n]) : send([it.n]))}
               onKeyDown={(e) => {
                 if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
                 e.preventDefault();
@@ -166,7 +261,7 @@ export default function ChoiceList({ src }: { src: string }) {
               <span className={clsx('kz-box', single && 'kz-round')}>
                 <input type={single ? 'radio' : 'checkbox'} name={single ? `kz-${msgId}-${spec.title}` : undefined}
                   checked={dim ? false : chosen} disabled={inert || isLocked}
-                  onChange={(e) => (single ? setRadio(it.n) : setOver((o) => ({ ...o, [it.n]: e.target.checked })))} />
+                  onChange={(e) => (multi ? (single ? pick([it.n]) : toggle(it.n, e.target.checked)) : single ? setRadio(it.n) : setOver((o) => ({ ...o, [it.n]: e.target.checked })))} />
                 {!single && <Tick />}
               </span>
               <span className="kz-txt"><span className="kz-label">{it.label}</span>{it.hint && <span className="kz-hint">{it.hint}</span>}</span>
@@ -200,10 +295,10 @@ export default function ChoiceList({ src }: { src: string }) {
     );
   });
 
-  const showFoot = !quick && !isLocked;
+  const showFoot = !isLocked && (multi ? idx === bodies.length - 1 : !quick);
   return (
     <div className={clsx('kz-card', isLocked && 'kz-locked')}
-      onKeyDown={(e) => { if (showFoot && (e.metaKey || e.ctrlKey) && e.key === 'Enter' && sel.length) { e.preventDefault(); send(sel); } }}>
+      onKeyDown={(e) => { if (showFoot && (e.metaKey || e.ctrlKey) && e.key === 'Enter' && (multi ? allAnswered : sel.length)) { e.preventDefault(); if (multi) sendAll(); else send(sel); } }}>
       <div className="kz-head">
         <span className="kz-title">{spec.title || 'Maak een keuze'}</span>
         {(noteText || sentLabel) && <span className="kz-note">{single && sentLabel ? `Gekozen: ${sentLabel}` : noteText}</span>}
@@ -218,11 +313,11 @@ export default function ChoiceList({ src }: { src: string }) {
       <div className={clsx('kz-footw', !showFoot && 'kz-collapsed')}>
         <div className="kz-rw-in">
           <div className="kz-foot">
-            <span className="kz-count" role="status" aria-live="polite">{sel.length ? `${sel.length} van ${total} gekozen` : 'Niets gekozen'}</span>
-            {!single && !sel.length && !inert && (
+            <span className="kz-count" role="status" aria-live="polite">{multi ? `${answered} van ${specs.length} vragen beantwoord` : sel.length ? `${sel.length} van ${total} gekozen` : ''}</span>
+            {!multi && !single && !sel.length && !inert && (
               <button type="button" className="kz-link kz-none" onClick={() => send([])}>Geen van deze</button>
             )}
-            <button type="button" className="kz-send" disabled={inert || !sel.length} aria-disabled={inert || !sel.length} onClick={() => send(sel)}>Verstuur keuze</button>
+            <button type="button" className="kz-send" disabled={inert || (multi ? !allAnswered : !sel.length)} aria-disabled={inert || (multi ? !allAnswered : !sel.length)} onClick={() => (multi ? sendAll() : send(sel))}>{multi ? 'Verstuur alle antwoorden' : 'Verstuur keuze'}</button>
           </div>
         </div>
       </div>

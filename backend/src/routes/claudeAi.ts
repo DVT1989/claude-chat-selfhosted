@@ -15,7 +15,7 @@ claudeAiRouter.get('/events', (req: Request, res: Response) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  const remove = addSseClient(res);
+  const remove = addSseClient(res, req.user?.userId);
   res.write(`event: hello\ndata: ${JSON.stringify({ bootId: BOOT_ID })}\n\n`);
   const notice = currentRestartNotice();
   if (notice) res.write(`event: server-restart\ndata: ${JSON.stringify(notice)}\n\n`);

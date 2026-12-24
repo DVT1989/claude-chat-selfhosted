@@ -70,6 +70,9 @@ async function runPgDump(dumpPath: string): Promise<void> {
 
 function archiveVolume(volumeName: string, outPath: string): void {
 
+// Package caches and dependency folders are regenerated on demand; leave them out of backups.
+const BACKUP_EXCLUDES = ['.npm', '.cache', 'pnpm', 'node_modules'].map((p) => `--exclude='${p}'`).join(' ');
+
 // Use a throwaway alpine container to stream a tarball of the volume contents.
 
 // -v ${volumeName}:/data:ro mounts the named volume read-only so backup is consistent.
@@ -81,7 +84,7 @@ function archiveVolume(volumeName: string, outPath: string): void {
       '-v', `${volumeName}:/data:ro`,
       '-v', `${HOST_BACKUP_ROOT}:/out`,
       'alpine:3',
-      'sh', '-c', `cd /data && tar -czf /out/${outPath} . 2>/dev/null || true`,
+      'sh', '-c', `cd /data && tar -czf /out/${outPath} ${BACKUP_EXCLUDES} . 2>/dev/null || true`,
     ]);
   } catch (err) {
     console.error(`[backup] archiveVolume(${volumeName}) failed:`, (err as Error).message);
@@ -273,4 +276,22 @@ export async function restoreBackup(name: string): Promise<void> {
   await restoreVolume('claude-chat_home_data', `${name}/homes.tar.gz`);
   // Caller restarts the backend (this process) after responding: see routes/admin.ts.
   console.log(`[backup] Restore complete: ${name}`);
+}
+
+// Weekly disk cleanup: every selfupdate leaves the previous build behind as an untagged
+// (dangling) image of several GB. Only claude-chat images (compose label) are pruned; tagged images (:latest, :last-good, :prev) are never touched,
+// so rollback keeps working. Build cache older than 7 days goes as well.
+export function pruneDocker(): void {
+  for (const args of [
+    ['image', 'prune', '-f', '--filter', 'label=com.docker.compose.project=claude-chat'],
+    ['builder', 'prune', '-f', '--filter', 'until=168h'],
+  ]) {
+    try {
+      const out = execFileSync('docker', args, { encoding: 'utf8', timeout: 10 * 60_000 });
+      const line = out.trim().split('\n').pop() || '';
+      console.log(`[prune] docker ${args.slice(0, 2).join(' ')}: ${line}`);
+    } catch (err) {
+      console.error(`[prune] docker ${args.slice(0, 2).join(' ')} failed:`, (err as Error).message);
+    }
+  }
 }

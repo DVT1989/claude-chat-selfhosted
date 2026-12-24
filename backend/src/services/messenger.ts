@@ -105,34 +105,63 @@ const flag = (s: MessengerSettings, kind: 'claude' | 'relay' | 'mirror', c: Chan
 
 export interface ChannelState { channel: Channel; ready: boolean; reason: string | null }
 
-/** The user's own Telegram chat: the bot with the WhatsApp link (opt_messenger) and the owner's chat on it. */
-async function telegramTarget(userId: string): Promise<{ enabled: boolean; bot_token_enc: string | null; chat_id: string | null } | undefined> {
-  return (await query<{ enabled: boolean; bot_token_enc: string | null; chat_id: string | null }>(
-    `SELECT b.enabled, b.bot_token_enc, c.chat_id FROM telegram_agent_bots b
+export type TelegramTarget = { id: string; name: string; enabled: boolean; bot_token_enc: string | null; chat_id: string | null };
+
+/**
+ * The user's own Telegram chat on one of his bots. A chosen bot (id or name) wins; otherwise the bot with
+ * "Meldingen en taken" (opt_messenger); if that is on for no bot, the first active bot with a linked owner.
+ */
+async function telegramTarget(userId: string, bot?: string | null): Promise<TelegramTarget | undefined> {
+  const ref = (bot ?? '').trim();
+  const isId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref);
+  return (await query<TelegramTarget>(
+    `SELECT b.id, b.name, b.enabled, b.bot_token_enc, c.chat_id FROM telegram_agent_bots b
        LEFT JOIN LATERAL (SELECT chat_id FROM telegram_agent_chatters
-                           WHERE bot_id = b.id AND is_owner AND status = 'approved' ORDER BY decided_at DESC NULLS LAST LIMIT 1) c ON TRUE
-      WHERE b.user_id = $1 AND b.opt_messenger LIMIT 1`, [userId])).rows[0];
+                           WHERE bot_id = b.id AND is_owner AND status = 'approved' AND kind = 'private' ORDER BY decided_at DESC NULLS LAST LIMIT 1) c ON TRUE
+      WHERE b.user_id = $1 AND ($2 = '' OR ($3 AND b.id = $2::uuid) OR (NOT $3 AND lower(b.name) = lower($2)))
+      ORDER BY (c.chat_id IS NOT NULL AND b.enabled) DESC, b.opt_messenger DESC, b.created_at LIMIT 1`, [userId, ref, isId])).rows[0];
 }
 
-export async function channelState(userId: string, c: Channel): Promise<ChannelState> {
+/** Bots the user can send through (an owner chat is linked), for the choice per task and the channel list. */
+export async function telegramBots(userId: string): Promise<Array<{ id: string; name: string; ready: boolean; default: boolean }>> {
+  const def = await telegramTarget(userId);
+  const rows = (await query<{ id: string; name: string; enabled: boolean; chat_id: string | null }>(
+    `SELECT b.id, b.name, b.enabled, c.chat_id FROM telegram_agent_bots b
+       LEFT JOIN LATERAL (SELECT chat_id FROM telegram_agent_chatters WHERE bot_id = b.id AND is_owner AND status = 'approved' AND kind = 'private' LIMIT 1) c ON TRUE
+      WHERE b.user_id = $1 ORDER BY b.created_at`, [userId])).rows;
+  return rows.map((r) => ({ id: r.id, name: r.name, ready: r.enabled && r.chat_id != null, default: def?.id === r.id }));
+}
+
+export async function channelState(userId: string, c: Channel, bot?: string | null): Promise<ChannelState> {
   if (c === 'telegram') {
-    const row = await telegramTarget(userId);
+    const row = await telegramTarget(userId, bot);
     const reason = !row?.bot_token_enc ? 'niet ingesteld' : !row.enabled ? 'uitgeschakeld' : row.chat_id == null ? 'niet gekoppeld' : null;
     return { channel: c, ready: reason === null, reason };
   }
   const { whatsappConnected } = await import('./whatsapp/manager');
-  const r = await query<{ enabled: boolean; phone_jid: string | null }>('SELECT enabled, phone_jid FROM whatsapp_links WHERE user_id = $1', [userId]);
+  const r = await query<{ enabled: boolean; phone_jid: string | null }>('SELECT enabled, phone_jid FROM whatsapp_numbers WHERE user_id = $1 AND is_primary', [userId]);
   const row = r.rows[0];
   const reason = !row?.phone_jid ? 'niet gekoppeld' : !row.enabled ? 'uitgeschakeld' : !whatsappConnected(userId) ? 'geen verbinding' : null;
   return { channel: c, ready: reason === null, reason };
 }
 
 /** Delivers markdown text to the user's own chat on a channel. Throws with a readable reason. */
-export async function deliver(userId: string, c: Channel, text: string): Promise<void> {
-  const st = await channelState(userId, c);
+export async function deliver(userId: string, c: Channel, text: string, bot?: string | null, viaAgentRoute = false): Promise<void> {
+  const t0 = Date.now();
+  try { await deliverInner(userId, c, text, bot); }
+  catch (e) { if (!viaAgentRoute) auditDeliver(userId, c, text, bot, t0, e); throw e; }
+  if (!viaAgentRoute) auditDeliver(userId, c, text, bot, t0, null);
+}
+/** Audit: automatic messages of the app (forwards, task results, notifications); messages sent by an agent are logged by the route middleware. */
+function auditDeliver(userId: string, c: Channel, text: string, bot: string | null | undefined, t0: number, err: unknown): void {
+  void import('./agentAuditHooks').then((m) => m.auditBotAction({ userId, systemType: 'messenger', action: 'messenger.send', target: bot ? `${c}:${bot}` : c, systemName: c, input: { channel: c, text }, method: 'POST',
+    status: err ? 'fout' : 'ok', error: err ? String((err as Error)?.message ?? err).slice(0, 300) : null, durationMs: Date.now() - t0, trigger: 'api' })).catch(() => undefined);
+}
+async function deliverInner(userId: string, c: Channel, text: string, bot?: string | null): Promise<void> {
+  const st = await channelState(userId, c, bot);
   if (!st.ready) throw new Error(`${LABEL[c]} ${st.reason}`);
   if (c === 'telegram') {
-    const row = (await telegramTarget(userId))!;
+    const row = (await telegramTarget(userId, bot))!;
     const { depsFor } = await import('./telegram/manager');
     const { toTelegramChunks } = await import('./telegram/format');
     const deps = depsFor(decrypt(row.bot_token_enc!));
@@ -144,10 +173,10 @@ export async function deliver(userId: string, c: Channel, text: string): Promise
 }
 
 /** Sent by Claude from a conversation. */
-export async function claudeSend(userId: string, c: Channel, text: string): Promise<void> {
+export async function claudeSend(userId: string, c: Channel, text: string, bot?: string | null): Promise<void> {
   const s = await getSettings(userId);
   if (!flag(s, 'claude', c)) throw new Error(`Claude mag niet via ${LABEL[c]} sturen (Instellingen, ${LABEL[c]})`);
-  await deliver(userId, c, text);
+  await deliver(userId, c, text, bot, true);
 }
 
 // ── WhatsApp to other people ─────────────────────────────────
@@ -164,6 +193,43 @@ export function normalizeNumber(input: string): string | null {
   return /^[1-9]\d{7,14}$/.test(d) ? d : null;
 }
 
+async function countRecipient(userId: string, limit: number, number: string): Promise<void> {
+  const key = `messenger:recipients:${userId}:${Math.floor(Date.now() / 3_600_000)}`;
+  // atomic: add first, then check the size; concurrent sends can no longer slip past the limit together
+  if (await redis.sadd(key, number)) {
+    await redis.expire(key, 3700);
+    if (limit > 0 && (await redis.scard(key)) > limit) {
+      await redis.srem(key, number);
+      throw new Error(`Dit uur al naar ${limit} verschillende mensen gestuurd (instelbaar in Instellingen, WhatsApp); naar hen kan nog wel, een nieuwe ontvanger pas volgend uur`);
+    }
+  }
+}
+
+export const MAX_SEND_FILE = 50 * 1024 * 1024;
+
+/** File or photo with caption from Claude to the own WhatsApp chat (to empty) or to someone else; same access rules as text. Returns the number used or null. */
+export async function claudeSendFile(userId: string, to: string, f: { data: Buffer; mimetype: string; fileName: string; caption?: string }): Promise<string | null> {
+  if (f.data.length > MAX_SEND_FILE) throw new Error(`Bestand is te groot (max ${MAX_SEND_FILE / 1024 / 1024} MB)`);
+  const s = await getSettings(userId);
+  if (!s.claudeWhatsapp) throw new Error('Claude mag niet via WhatsApp sturen (Instellingen, WhatsApp)');
+  const st = await channelState(userId, 'whatsapp');
+  if (!st.ready) throw new Error(`WhatsApp ${st.reason}`);
+  let number: string | null = null;
+  if (to) {
+    if (!s.contactsWhatsapp) throw new Error('Versturen naar andere contacten staat uit; de gebruiker kan dit aanzetten in Instellingen, WhatsApp');
+    number = normalizeNumber(to);
+    if (!number) throw new Error(`Ongeldig nummer: ${to}. Gebruik het internationale formaat, bijvoorbeeld 31612345678`);
+    await countRecipient(userId, s.recipientsPerHour, number);
+  }
+  const { whatsappSendFile } = await import('./whatsapp/manager');
+  await whatsappSendFile(userId, number, f);
+  if (number) {
+    const { auditLog } = await import('../middleware/auth');
+    await auditLog(userId, 'whatsapp.send_file', 'whatsapp', null, 'claude', { to: number, file: f.fileName, bytes: f.data.length });
+  }
+  return number;
+}
+
 /** Sent by Claude to someone else's WhatsApp; returns the number used. */
 export async function claudeSendContact(userId: string, to: string, text: string): Promise<string> {
   const s = await getSettings(userId);
@@ -173,15 +239,7 @@ export async function claudeSendContact(userId: string, to: string, text: string
   if (!number) throw new Error(`Ongeldig nummer: ${to}. Gebruik het internationale formaat, bijvoorbeeld 31612345678`);
   const st = await channelState(userId, 'whatsapp');
   if (!st.ready) throw new Error(`WhatsApp ${st.reason}`);
-  const limit = s.recipientsPerHour;
-  const key = `messenger:recipients:${userId}:${Math.floor(Date.now() / 3_600_000)}`;
-  if (!(await redis.sismember(key, number))) {
-    if (limit > 0 && (await redis.scard(key)) >= limit) {
-      throw new Error(`Dit uur al naar ${limit} verschillende mensen gestuurd (instelbaar in Instellingen, WhatsApp); naar hen kan nog wel, een nieuwe ontvanger pas volgend uur`);
-    }
-    await redis.sadd(key, number);
-    await redis.expire(key, 3700);
-  }
+  await countRecipient(userId, s.recipientsPerHour, number);
   const { whatsappSendTo } = await import('./whatsapp/manager');
   await whatsappSendTo(userId, number, text);
   const { auditLog } = await import('../middleware/auth');
@@ -218,20 +276,21 @@ export async function mirror(userId: string, from: Channel, conversationId: stri
   }
 }
 
-const TABLE: Record<Channel, string> = { telegram: 'telegram_links', whatsapp: 'whatsapp_links' };
+const TABLE: Record<Channel, string> = { telegram: 'telegram_links', whatsapp: 'whatsapp_numbers' };
+const PRIMARY: Record<Channel, string> = { telegram: '', whatsapp: ' AND is_primary' };
 
 /** Saves the active conversation of a channel; with syncActive also of the other channel. */
 export async function setActive(userId: string, c: Channel, id: string | null): Promise<void> {
   await query('INSERT INTO telegram_links (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING', [userId]); // holds the active Telegram conversation
-  await query(`UPDATE ${TABLE[c]} SET active_conversation_id = $2, updated_at = now() WHERE user_id = $1`, [userId, id]);
+  await query(`UPDATE ${TABLE[c]} SET active_conversation_id = $2, updated_at = now() WHERE user_id = $1${PRIMARY[c]}`, [userId, id]);
   if ((await getSettings(userId)).syncActive) {
-    await query(`UPDATE ${TABLE[other(c)]} SET active_conversation_id = $2, updated_at = now() WHERE user_id = $1`, [userId, id]);
+    await query(`UPDATE ${TABLE[other(c)]} SET active_conversation_id = $2, updated_at = now() WHERE user_id = $1${PRIMARY[other(c)]}`, [userId, id]);
   }
 }
 
 /** Current active conversation as saved (with syncActive the other channel may have changed it). */
 export async function getActive(userId: string, c: Channel): Promise<string | null> {
-  const r = await query<{ active_conversation_id: string | null }>(`SELECT active_conversation_id FROM ${TABLE[c]} WHERE user_id = $1`, [userId]);
+  const r = await query<{ active_conversation_id: string | null }>(`SELECT active_conversation_id FROM ${TABLE[c]} WHERE user_id = $1${PRIMARY[c]}`, [userId]);
   return r.rows[0]?.active_conversation_id ?? null;
 }
 
@@ -254,7 +313,7 @@ const TOKEN_TTL_SEC = 6 * 3600;
 const tokenKey = (t: string) => `messenger:token:${hashToken(t)}`;
 
 /** Returns null when Claude may not send via any channel that is set up. */
-export async function issueClaudeToken(userId: string): Promise<{ token: string; channels: Channel[]; contacts: boolean; recipientsPerHour: number; botName: string | null } | null> {
+export async function issueClaudeToken(userId: string, botId?: string, opts: { history?: boolean; taskConversationId?: string } = {}): Promise<{ token: string; channels: Channel[]; contacts: boolean; history: boolean; recipientsPerHour: number; botName: string | null } | null> {
   const s = await getSettings(userId);
   const states = await Promise.all(CHANNELS.map((c) => channelState(userId, c)));
   // offered when allowed and set up; a temporarily lost WhatsApp connection still counts
@@ -262,7 +321,45 @@ export async function issueClaudeToken(userId: string): Promise<{ token: string;
   if (!channels.length) return null;
   const token = randomBytes(24).toString('base64url');
   await redis.set(tokenKey(token), userId, 'EX', TOKEN_TTL_SEC);
-  return { token, channels, contacts: s.contactsWhatsapp && channels.includes('whatsapp'), recipientsPerHour: s.recipientsPerHour, botName: (await (await import('./telegram/manager')).botIdentity(userId)).name };
+  // the bot chosen for this run (a task with a bot): default for /agent/send without a bot
+  if (botId) await redis.set(`${tokenKey(token)}:bot`, botId, 'EX', TOKEN_TTL_SEC);
+  // a task run: a Telegram message from it makes the task conversation active, so a reply continues there
+  if (opts.taskConversationId) await redis.set(`${tokenKey(token)}:conv`, opts.taskConversationId, 'EX', TOKEN_TTL_SEC);
+  // WhatsApp history only for the user's own chats (not agents, workplaces, tasks)
+  const history = !!opts.history && !botId && channels.includes('whatsapp');
+  if (history) await redis.set(`${tokenKey(token)}:hist`, '1', 'EX', TOKEN_TTL_SEC);
+  return { token, channels, contacts: s.contactsWhatsapp && channels.includes('whatsapp'), history, recipientsPerHour: s.recipientsPerHour, botName: (botId && (await telegramTarget(userId, botId))?.name) || (await (await import('./telegram/manager')).botIdentity(userId)).name };
+}
+
+export async function botForToken(token: string): Promise<string | null> {
+  return token ? redis.get(`${tokenKey(token)}:bot`) : null;
+}
+
+export async function taskConvForToken(token: string): Promise<string | null> {
+  return token ? redis.get(`${tokenKey(token)}:conv`) : null;
+}
+
+/**
+ * After a task sent a message to the owner's Telegram chat: make the task conversation the active one of that bot,
+ * so the next message of the owner is a follow-up in the task conversation. Never throws.
+ */
+export async function focusTaskConversation(userId: string, bot: string | null, convId: string): Promise<void> {
+  try {
+    const target = await telegramTarget(userId, bot);
+    if (!target?.chat_id) return;
+    const ok = await query("SELECT 1 FROM conversations WHERE id = $1 AND user_id = $2 AND status != 'deleted'", [convId, userId]);
+    if (!ok.rowCount) return;
+    await query(`UPDATE telegram_agent_chatters SET conversation_id = $3
+      WHERE bot_id = $1 AND chat_id = $2 AND is_owner AND status = 'approved' AND kind = 'private'`, [target.id, target.chat_id, convId]);
+    const b = (await query<{ opt_messenger: boolean }>('SELECT opt_messenger FROM telegram_agent_bots WHERE id = $1', [target.id])).rows[0];
+    if (b?.opt_messenger) await setActive(userId, 'telegram', convId);
+  } catch (err) {
+    console.error('[messenger] focus task conversation failed:', err);
+  }
+}
+
+export async function historyForToken(token: string): Promise<boolean> {
+  return !!token && (await redis.get(`${tokenKey(token)}:hist`)) === '1';
 }
 
 export async function userForToken(token: string): Promise<string | null> {

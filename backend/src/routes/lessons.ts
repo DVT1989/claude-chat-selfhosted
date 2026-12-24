@@ -23,6 +23,23 @@ lessonsRouter.post('/claude', async (req: Request, res: Response, next: NextFunc
   } catch (err) { next(err); }
 });
 
+// Claude Code searches the shared lessons (they are no longer listed in CLAUDE.md, so it does not change per run)
+lessonsRouter.get('/claude', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const addr = req.socket.remoteAddress ?? '';
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(addr)) throw new AppError(403, 'Alleen lokaal bereikbaar');
+    const userId = await lessons.userForLessonToken(String(req.headers['x-lessons-token'] ?? ''));
+    if (!userId) throw new AppError(401, 'Token ongeldig of verlopen');
+    const topic = req.query.topic ? String(req.query.topic).toLowerCase() : null;
+    const terms = String(req.query.q ?? '').toLowerCase().split(/\s+/).filter((t) => t.length > 1);
+    const limit = Math.min(Math.max(Number(req.query.limit) || 15, 1), 60);
+    const all = (await lessons.listLessons()).filter((l) => !topic || l.topic === topic);
+    const scored = all.map((l) => { const t = `${l.topic} ${l.lesson}`.toLowerCase(); return { l, s: terms.reduce((n, w) => n + (t.includes(w) ? 1 : 0), 0) }; })
+      .filter((x) => !terms.length || x.s > 0).sort((a, b) => b.s - a.s);
+    res.json({ total: all.length, results: scored.slice(0, limit).map(({ l }) => ({ topic: l.topic, lesson: l.lesson })) });
+  } catch (err) { next(err); }
+});
+
 // Admin: view and remove
 lessonsRouter.use(requireAuth);
 lessonsRouter.use((req: Request, _res: Response, next: NextFunction) => {

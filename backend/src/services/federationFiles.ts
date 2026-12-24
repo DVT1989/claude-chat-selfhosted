@@ -186,7 +186,7 @@ export const profileKind: Kind = {
     if (owner) { params.push(owner); w += ' AND lower(u.email) = lower($4)'; }
     const r = await query(`SELECT u.id::text AS id, to_char(u.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS ts, u.email, u.name, u.avatar
       FROM users u WHERE ${w} ORDER BY u.updated_at, u.id LIMIT $3`, params);
-    return r.rows.filter((u) => !u.avatar || String(u.avatar).length < 2_000_000)
+    return r.rows.filter((u) => !u.avatar || String(u.avatar).length < 3_000_000)
       .map((u) => ({ id: u.id, ts: u.ts, owner_email: u.email, data: { name: u.name ?? '', avatar: u.avatar ?? null } }));
   },
   async one(localId) {
@@ -207,7 +207,7 @@ export const profileKind: Kind = {
 };
 
 async function applyProfile(userId: string, d: { name?: string; avatar?: string | null }): Promise<void> {
-  const avatar = typeof d.avatar === 'string' && /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(d.avatar) && d.avatar.length < 2_000_000 ? d.avatar : null;
+  const avatar = typeof d.avatar === 'string' && /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(d.avatar) && d.avatar.length < 3_000_000 ? d.avatar : null;
   const name = String(d.name ?? '').trim().slice(0, 100);
   await query('UPDATE users SET name = COALESCE(NULLIF($2, \'\'), name), avatar = $3, updated_at = now() WHERE id = $1', [userId, name, avatar]);
 }

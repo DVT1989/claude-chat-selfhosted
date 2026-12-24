@@ -2,24 +2,35 @@
 
 import PushBell from './PushBell';
 import ChromePanelButton from './ChromePanelButton';
+import ChatRenameForm from '../ChatRenameForm';
 import { Fragment, useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, KeyboardEvent } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { useChatStore, useAuthStore } from '@/lib/store';
-import { conversations as convApi, type QueuedMessage } from '@/lib/api';
+import { conversations as convApi, teamsApi, claudeAuth, type QueuedMessage, type AgentDef, type ClaudeAccountInfo } from '@/lib/api';
+import { ReauthCard, ReauthBanner, ReauthDone } from './ReauthCards';
+import ClaudeLogo from '@/components/ClaudeLogo';
 import { ComposerQuote, type ReplyQuote } from './ReplySupport';
-import { ChoiceCtx } from './ChoiceList';
+import { ChoiceCtx, isChoiceReply } from './ChoiceList';
 import MessageBubble, { SmoothHeight, StreamingBubble, ToolCallBlock, linkResumes } from './MessageBubble';
+import { AgentHead, AgentEmpty } from './AgentChat';
+import { CodePanelProvider } from './CodePanel';
+import { ImagePanelButton } from './ImagePanelButton';
+import SecretsButton from './SecretsButton';
 import { AgentBubble, type AgentStep, type AgentWait, useAgents, findAgent, deriveChain } from './AgentBubble';
 import { DelegationCard, type DelegationEvent } from './DelegationCard';
 import MentionMenu, { MENTION_LISTBOX_ID, mentionOptionId, mentionAt, matchAgents, splitMentions } from './MentionMenu';
 import ConvAvatar from '@/components/ConvAvatar';
-import { useBusyConversations } from '@/lib/useBusyConversations';
+import { NavIcons } from '@/components/navItems';
+import { useBusyConversations, useBusyWho } from '@/lib/useBusyConversations';
 import UsageMeter, { USAGE_REFRESH_EVENT } from '@/components/UsageMeter';
 import LiveStatus from './LiveStatus';
 import TokenMeter from './TokenMeter';
 import { LimitNotice, type LimitStatus } from './LimitNotice';
 import type { Message, ProjectMember } from '@/types';
-import { attachments as attachmentsApi, models as modelsApi, projectsApi } from '@/lib/api';
+import { attachments as attachmentsApi, models as modelsApi, projectsApi, secretsApi } from '@/lib/api';
+import { PasswordDialog, ShieldIcon, findPasswordInText } from './PasswordCard';
 import type { Attachment, ModelOption } from '@/types';
+import { createPortal } from 'react-dom';
 import clsx from 'clsx';
 import { useTranslations } from '@/lib/i18n';
 
@@ -61,11 +72,19 @@ interface ToolCall {
 interface Props {
   conversationId: string;
   initialMessages: Message[];
+  /** older messages exist on the server (only the last page was loaded) */
+  initialHasMore?: boolean;
   /** Embedded elsewhere (admin prompt): fixed title, no sidebar toggle, extra header controls. */
   titleOverride?: string;
   headerExtra?: React.ReactNode;
+  /** id of an element elsewhere in the page (desktop): the own header is dropped and its actions are portalled there */
+  headSlotId?: string;
   /** Rendered left of the bell (admin chat: deploy button). */
   headerLead?: React.ReactNode;
+  /** direct chat with this agent (conversation metadata) */
+  agentId?: string | null;
+  /** an empty conversation (never a message) is deleted for good when the user leaves it */
+  discardWhenEmpty?: boolean;
 }
 
 // ── Activity panel shown during streaming ────────────────────
@@ -218,8 +237,12 @@ function textareaInset(cs: CSSStyleDeclaration): number {
   return inset;
 }
 
-export default function ChatWindow({ conversationId, initialMessages, titleOverride, headerExtra, headerLead }: Props) {
+export default function ChatWindow({ conversationId, initialMessages, initialHasMore = false, titleOverride, headerExtra, headerLead, headSlotId, agentId, discardWhenEmpty = false }: Props) {
+  const [headSlot, setHeadSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => { setHeadSlot(headSlotId ? document.getElementById(headSlotId) : null); }, [headSlotId]);
   const tr = useTranslations('chat');
+  const tc = useTranslations('conversations');
+  const [renaming, setRenaming] = useState(false);
   // Use a stable selector to avoid re-renders when unrelated store slices change
   // (e.g. conversations list updating from sidebar poll)
   const messages_map    = useChatStore(s => s.messages);
@@ -231,6 +254,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   // header avatar: own avatar of this chat and the spinning ring while Claude or an agent works in it
   const headAvatar = useChatStore(s => s.conversations.find((c) => c.id === conversationId)?.avatar ?? null);
   const busyIds = useBusyConversations();
+  const busyWho = useBusyWho();
   const setStreaming    = (on: boolean) => useChatStore.getState().setStream(conversationId, { on });
   const clearStreamingMessage = () => useChatStore.getState().setStream(conversationId, { text: '' });
   const liveOf = () => useChatStore.getState().streams[conversationId] ?? { on: false, text: '' };
@@ -241,6 +265,9 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   const refreshConversationId = useChatStore(s => s.refreshConversationId);
   // shared project: members of this chat (empty for a private chat), and who is typing right now
   const [members, setMembers] = useState<ProjectMember[]>([]);
+  // team chats: members talk among themselves; Claude answers on @Claude or 'Vraag Claude' (mode 'mention')
+  const [claudeMode, setClaudeMode] = useState<'mention' | 'always' | null>(null);
+  const tTeams = useTranslations('teams');
   const [typers, setTypers] = useState<Record<string, { name: string; at: number }>>({});
   const viewerId = useAuthStore(s => s.user?.id ?? '');
   const lastTypingSent = useRef(0);
@@ -272,13 +299,51 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   useEffect(() => {
     try { setInputRaw(localStorage.getItem(draftKey) ?? ''); } catch { setInputRaw(''); }
   }, [draftKey]);
+  // Sending empties the field but keeps the stored draft until the server has the message
+  function dropDraftIf(text: string) {
+    try { if ((localStorage.getItem(draftKey) ?? '').trim() === text) localStorage.removeItem(draftKey); } catch { /* blocked */ }
+  }
+  // No network: send button off (iOS can report online while requests fail; that case is caught in sendMessage)
+  const [online, setOnline] = useState(true);
+  useEffect(() => {
+    const upd = () => setOnline(navigator.onLine !== false);
+    upd();
+    window.addEventListener('online', upd); window.addEventListener('offline', upd);
+    return () => { window.removeEventListener('online', upd); window.removeEventListener('offline', upd); };
+  }, []);
+  // Something that looks like a password in the draft: hint with "Veilig invullen" (not blocking; sending stays possible)
+  const [pwFound, setPwFound] = useState<string | null>(null);
+  const [pwHidden, setPwHidden] = useState(false);
+  const [pwDlg, setPwDlg] = useState<string | null>(null);
+  useEffect(() => {
+    if (!input) { setPwFound(null); setPwHidden(false); return; }
+    const t = setTimeout(() => setPwFound(findPasswordInText(input)?.value ?? null), 600);
+    return () => clearTimeout(t);
+  }, [input]);
+  async function savePwFromDraft(value: string) {
+    const used = new Set((await secretsApi.list(conversationId).catch(() => ({ secrets: [] }))).secrets.map((x) => x.label));
+    let label = 'wachtwoord';
+    for (let n = 2; used.has(label); n++) label = `wachtwoord-${n}`;
+    await secretsApi.put(conversationId, label, value);
+    setInput(input.split(value).join(`[[secret:${label}]]`));
+    setPwFound(null);
+  }
   // @agent suggestions: follow the caret, filter while typing
   const agentList = useAgents();
+  const directAgent = agentId ? findAgent(agentList, agentId) : undefined;
+  const tAgent = useTranslations('agentChat');
   const [caret, setCaret] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [mentionClosed, setMentionClosed] = useState<number | null>(null);
   const mentionTok = mentionAt(input, caret);
-  const mentionList = mentionTok ? matchAgents(agentList, mentionTok.q) : [];
+  const meId = useAuthStore((s) => s.user?.id);
+  const teamMentionable = useMemo<AgentDef[]>(() => {
+    if (!claudeMode || members.length < 2) return [];
+    const mk = (id: string, name: string, description: string, avatar: string | null, color: string): AgentDef => ({ id, name, slug: id, description, prompt: '', model: '', avatar, color, is_active: true, created_at: '' });
+    return [mk('team-claude', 'Claude', tTeams('mentionClaude'), null, '#D97757'),
+      ...members.filter((m) => m.id !== meId).map((m) => mk(`team-${m.id}`, m.name.split(/\s+/)[0] || m.name, tTeams('mentionMember'), m.avatar, 'var(--accent)'))];
+  }, [claudeMode, members, meId, tTeams]);
+  const mentionList = mentionTok ? matchAgents([...teamMentionable, ...agentList], mentionTok.q) : [];
   const mentionOpen = !!mentionTok && mentionList.length > 0 && mentionClosed !== mentionTok.start;
   // chosen @names glow in the composer: a mirror of the text sits behind the (transparent) textarea
   const agentNames = agentList.filter((a) => a.is_active).map((a) => a.name);
@@ -303,6 +368,9 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   }, [input]);
   const [convAttachments, setConvAttachments] = useState<Attachment[]>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
+  /** running chunked upload: name, 0..1 and a cancel handle (video and big files) */
+  const [uploadProg, setUploadProg] = useState<{ name: string; frac: number; big: boolean } | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
   const [systemDefaultModel, setSystemDefaultModel] = useState<string>('sonnet');
@@ -327,6 +395,11 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   const [tokenUse, setTokenUse] = useState<{ context: number; first: number; output: number; calls: number; live: boolean; agents?: { name: string; output: number; context: number; calls: number }[] } | null>(null);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const [rateLimitBanner, setRateLimitBanner] = useState<RateLimitBanner | null>(null);
+  // expired Claude login: the failed run (card), accounts that need linking again (banner), back from the settings (resend)
+  const [reauth, setReauth] = useState<{ slot: number; email: string | null } | null>(null);
+  const [reauthAccs, setReauthAccs] = useState<ClaudeAccountInfo[]>([]);
+  const [reauthWorking, setReauthWorking] = useState(1); // accounts in use that still work
+  const [reauthResend, setReauthResend] = useState<string | null>(null);
   const [scheduleLoading, setScheduleLoading] = useState(false);
   const lastMessageRef = useRef<string>('');
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -341,12 +414,14 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   useLayoutEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const measure = () => setSbw(Math.max(0, el.offsetWidth - el.clientWidth));
+    // also on <html>: the admin tab strip sits outside this component and follows the same column
+    const measure = () => { const w = Math.max(0, el.offsetWidth - el.clientWidth); setSbw(w); document.documentElement.style.setProperty('--sbw-chat', `${w}px`); };
     measure();
-    if (typeof ResizeObserver === 'undefined') return;
+    const done = () => document.documentElement.style.removeProperty('--sbw-chat');
+    if (typeof ResizeObserver === 'undefined') return done;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => { ro.disconnect(); done(); };
   }, []);
   // Follow new output only while the user is at the bottom; scrolling up to read stops it
   const stickRef = useRef(true);
@@ -404,11 +479,32 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
 
   const messages = allMessages[conversationId] ?? initialMessages;
   const msgCount = messages.length;
+  // Read state (server, per user): open chat + visible tab for 800 ms = read; a new answer in the open chat is read at once
+  const readFor = useRef<string | null>(null);
   useEffect(() => {
-    if (members.length < 2 || document.visibilityState !== 'visible') return;
-    const h = setTimeout(() => { void projectsApi.markRead(conversationId).then(() => window.dispatchEvent(new Event('cc:read'))).catch(() => {}); }, 400);
-    return () => clearTimeout(h);
-  }, [members.length, msgCount, conversationId]);
+    let h: ReturnType<typeof setTimeout> | undefined;
+    const run = (delay: number) => {
+      clearTimeout(h);
+      if (document.visibilityState !== 'visible') return;
+      h = setTimeout(() => {
+        readFor.current = conversationId;
+        const st = useChatStore.getState();
+        const c = st.conversations.find((x) => x.id === conversationId);
+        if (c?.action_needed) st.updateConversation(conversationId, { action_needed: false, action_kind: null });
+        if (c?.is_unread) { // optimistic: the SSE refresh that follows corrects it
+          st.updateConversation(conversationId, { is_unread: false, unread_messages: 0 });
+          const up = { ...st.unreadProjects };
+          if (c.project_id && up[c.project_id]) up[c.project_id] -= 1;
+          st.setUnread(Math.max(0, st.unreadTotal - 1), up, c.list_kind === 'auto' && !c.action_needed ? Math.max(0, st.unreadAuto - 1) : st.unreadAuto, c.unread_team ? Math.max(0, st.unreadTeams - 1) : st.unreadTeams);
+        }
+        void convApi.read(conversationId).then(() => window.dispatchEvent(new Event('cc:read'))).catch(() => {});
+      }, delay);
+    };
+    run(readFor.current === conversationId ? 250 : 800);
+    const onVis = () => run(800);
+    document.addEventListener('visibilitychange', onVis);
+    return () => { clearTimeout(h); document.removeEventListener('visibilitychange', onVis); };
+  }, [msgCount, conversationId, isStreaming]);
 
   useEffect(() => {
     setMessages(conversationId, initialMessages);
@@ -427,6 +523,32 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   // Opening a conversation lands at the bottom at once (no scroll ride from the top, and the
   // existing messages do not animate in); after that new messages glide into view.
   const landed = useRef(false);
+  // Older messages: loaded 15 at a time at the top; the scroll position stays on the same message
+  const [hasMore, setHasMore] = useState(initialHasMore);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const prependRef = useRef<{ h: number; top: number } | null>(null);
+  async function loadOlder() {
+    const el = scrollerRef.current;
+    const first = messages.find(m => !m.id.startsWith('temp-'));
+    if (!el || !first || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const r = await convApi.get(conversationId, { before: first.id });
+      const older = r.messages ?? [];
+      prependRef.current = { h: el.scrollHeight, top: el.scrollTop };
+      stickRef.current = false;
+      const have = new Set(messages.map(m => m.id));
+      setMessages(conversationId, [...older.filter(m => !have.has(m.id)), ...(useChatStore.getState().messages[conversationId] ?? messages)]);
+      setHasMore(!!r.has_more);
+    } catch { /* stays; try again */ }
+    setLoadingOlder(false);
+  }
+  useLayoutEffect(() => {
+    const p = prependRef.current, el = scrollerRef.current;
+    if (!p || !el) return;
+    prependRef.current = null;
+    el.scrollTop = p.top + (el.scrollHeight - p.h);
+  }, [messages]);
   const [settled, setSettled] = useState(false);
   useEffect(() => {
     landed.current = false;
@@ -435,6 +557,23 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     const t = setTimeout(() => setSettled(true), 600);
     return () => clearTimeout(t);
   }, [conversationId]);
+  // A push opens ?m=<message id>: scroll to that message (inside the list only) and let it flash once; the param is removed afterwards
+  const wantedMsg = useSearchParams().get('m');
+  useEffect(() => {
+    if (!wantedMsg) return;
+    const el = scrollerRef.current;
+    const target = el?.querySelector<HTMLElement>(`[data-mid="${CSS.escape(wantedMsg)}"]`);
+    if (!el || !target) return; // messages not loaded yet: runs again when they arrive
+    const t = setTimeout(() => {
+      const u = new URL(window.location.href);
+      u.searchParams.delete('m');
+      window.history.replaceState(window.history.state, '', u.pathname + u.search + u.hash);
+      const top = target.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 16;
+      stickRef.current = false;
+      el.scrollTo({ top: Math.max(0, top), behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    }, 700); // after the chat has landed at the bottom
+    return () => clearTimeout(t);
+  }, [wantedMsg, messages.length, conversationId]);
   // Scrolls only the message list (scrollIntoView also moved the page on iOS, pushing the composer away)
   // Glide only when a new message arrives; text that streams in and refreshes stay pinned to the
   // bottom without an animation (a smooth scroll per chunk looked like the chat kept reloading).
@@ -459,6 +598,18 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     el.scrollTo({ top: el.scrollHeight, behavior: landed.current && grew ? 'smooth' : 'auto' });
     if (messages.length) landed.current = true;
   }, [messages, streamingMessage, activeTools, queued.length]);
+  // banners float over the bottom of the list: the list gets that height as padding, so the last message can scroll above them
+  const floatRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const f = floatRef.current, el = scrollerRef.current;
+    if (!f || !el) return;
+    const ro = new ResizeObserver(() => {
+      el.style.paddingBottom = `${f.offsetHeight}px`;
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(f);
+    return () => { ro.disconnect(); el.style.paddingBottom = ''; };
+  }, []);
   function onScroll() {
     const el = scrollerRef.current;
     if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
@@ -517,7 +668,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
 
   // "Verder" on an interrupted agent bubble: send the follow-up as a normal message
   const choiceCtx = useMemo(() => ({ messages }), [messages]);
-  const sendRef = useRef<(t: string) => void>(() => {});
+  const sendRef = useRef<(t: string, choice?: boolean) => void>(() => {});
   // reply to an earlier message: quote above the composer, id goes along with the next send
   const [replyQuote, setReplyQuote] = useState<ReplyQuote | null>(null);
   useEffect(() => { setReplyQuote(null); }, [conversationId]);
@@ -525,15 +676,28 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     setReplyQuote(q);
     requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
   }, []);
-  sendRef.current = (t: string) => { void sendMessage(t); };
+  sendRef.current = (t: string, choice?: boolean) => { void sendMessage(t, !!choice, !!choice); };
   useEffect(() => {
     const onContinue = (e: Event) => {
-      const text = (e as CustomEvent<{ text?: string }>).detail?.text;
-      if (text) sendRef.current(text);
+      const d = (e as CustomEvent<{ text?: string; choice?: boolean }>).detail;
+      if (d?.text) sendRef.current(d.text, d.choice);
     };
     window.addEventListener('agent-continue', onContinue);
     return () => window.removeEventListener('agent-continue', onContinue);
   }, []);
+
+  // ticket rows: put text in the composer without sending
+  useEffect(() => {
+    const onPrefill = (e: Event) => {
+      const text = (e as CustomEvent<{ text?: string }>).detail?.text;
+      if (!text) return;
+      setInput(text);
+      requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
+    };
+    window.addEventListener('composer-prefill', onPrefill);
+    return () => window.removeEventListener('composer-prefill', onPrefill);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]);
 
   // Auto-resize textarea. A layout effect, before the send flight below measures: the composer must
   // already be back to one line, or the landing spot moves down mid-flight.
@@ -611,6 +775,26 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId]);
 
+  // Leaving a conversation nobody wrote in: delete it for good (the server re-checks and answers 409 if it is not empty).
+  // Not on a refresh of the same chat (the page keeps the component), not while an upload, stream or queued message exists.
+  const leaveState = useRef({ msgs: 0, queued: 0, uploading: false, attachments: 0 });
+  leaveState.current = { msgs: msgCount, queued: queued.length, uploading: uploadingFile, attachments: convAttachments.length };
+  useEffect(() => {
+    if (!discardWhenEmpty) return;
+    const id = conversationId;
+    return () => {
+      const l = leaveState.current;
+      const st = useChatStore.getState();
+      if (l.msgs || l.queued || l.uploading || l.attachments || st.streams[id]?.on || (st.messages[id]?.length ?? 0)) return;
+      window.setTimeout(() => {
+        if (window.location.pathname.includes(id)) return; // same chat is open again
+        convApi.deleteIfEmpty(id)
+          .then(() => window.dispatchEvent(new CustomEvent('cc:conv-discarded', { detail: { id } })))
+          .catch(() => { /* 409 or network: the hourly sweep decides */ });
+      }, 300);
+    };
+  }, [conversationId, discardWhenEmpty]);
+
   // Load attachments when conversation changes
   useEffect(() => {
     setConvAttachments([]);
@@ -630,6 +814,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     convApi.get(conversationId).then((res) => {
       const { conversation } = res;
       setMembers((res as unknown as { members?: ProjectMember[] | null }).members ?? []);
+      setClaudeMode(conversation?.project_id ? (conversation.claude_mode ?? 'always') : null);
       const m = conversation?.model ?? '';
       // Treat legacy default 'claude-opus-4-5' as unset → use user/system default
       setConvModel(m && m !== 'claude-opus-4-5' ? m : '');
@@ -906,7 +1091,12 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
 
       case 'error': {
         const msg = typeof data.message === 'string' ? data.message : tr('unknownError');
-        if (isRateLimitError(msg)) {
+        if (data.code === 'auth_expired') {
+          const text = lastMessageRef.current;
+          setReauth({ slot: Number(data.slot) || 0, email: typeof data.email === 'string' ? data.email : null });
+          // the text stays in the field, so nothing is lost
+          if (text) setInputRaw((cur) => cur.trim() ? cur : text);
+        } else if (isRateLimitError(msg)) {
           setRateLimitBanner({
             resetAt: null,
             message: msg,
@@ -1105,22 +1295,59 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [flyId]);
 
-  async function sendMessage(retryText?: string) {
+  // @Claude in the text (as parseMentions does on the server)
+  const namesClaude = (t: string) => /(^|[^\p{L}\p{N}])@claude(?![\p{L}\p{N}])/iu.test(t.normalize('NFC'));
+  const reauthKey = `reauth-resend:${conversationId}`;
+  const loadReauth = useCallback(() => {
+    claudeAuth.accounts().then((r) => {
+      const bad = r.accounts.filter((a) => a.needsReauth && a.inUse !== false);
+      setReauthAccs(bad);
+      setReauthWorking(r.accounts.filter((a) => !a.needsReauth && a.inUse !== false).length);
+      if (!bad.length) {
+        setReauth(null);
+        // back from the settings with a working login: offer to send the text again
+        try { const t = sessionStorage.getItem(reauthKey); if (t) setReauthResend(t); } catch { /* optional */ }
+      }
+    }).catch(() => { /* optional */ });
+  }, [reauthKey]);
+  useEffect(() => {
+    loadReauth();
+    const on = () => { if (document.visibilityState === 'visible') loadReauth(); };
+    document.addEventListener('visibilitychange', on);
+    return () => document.removeEventListener('visibilitychange', on);
+  }, [loadReauth]);
+  const rememberReauth = () => { try { sessionStorage.setItem(reauthKey, lastMessageRef.current || input); } catch { /* optional */ } };
+  const clearReauthResend = () => { try { sessionStorage.removeItem(reauthKey); } catch { /* optional */ } setReauthResend(null); };
+
+  async function sendMessage(retryText?: string, askClaude = false, choice = false) {
     const typed = (retryText ?? input).trim();
     // an image without text is fine: give Claude a short prompt
     const text = typed || (!retryText && convAttachments.length ? 'Zie bijlage.' : '');
     if (!text) return;
     if (text.length > MAX_INPUT_CHARS) return;
+    if (!online) { setError({ title: tr('offline'), detail: tr('offlineDetail') }); return; }
     stickRef.current = true;
+
+    // team chat in 'mention' mode: without @Claude or 'Vraag Claude' the message only goes to the members
+    if (claudeMode === 'mention' && !retryText && !askClaude && !namesClaude(text) && convAttachments.length === 0) {
+      setInputRaw(''); setReplyQuote(null);
+      try {
+        const r = await teamsApi.postMessage(conversationId, text);
+        dropDraftIf(text);
+        addMessage(conversationId, { id: r.id, conversation_id: conversationId, role: 'user', content: text, token_count: 0, created_at: new Date().toISOString(), metadata: { member_only: true } as Message['metadata'] });
+      } catch (err) { setError(classifyError(err)); setInput(text); }
+      return;
+    }
 
     // Claude is busy: queue it on the server, it runs after the current answer (also with the app closed)
     if (isStreaming) {
-      if (!retryText) setInput('');
+      if (!retryText) setInputRaw('');
       setReplyQuote(null);
       const queuedAtts = [...convAttachments];
       setConvAttachments([]);
       try {
         const r = await convApi.enqueue(conversationId, text, queuedAtts.map(a => a.id));
+        if (!retryText) dropDraftIf(text);
         setQueued(r.items);
       } catch (err) {
         setError(classifyError(err));
@@ -1131,8 +1358,8 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     }
 
     // where the text sat in the composer: the sent bubble flies up from there (like iMessage)
-    const fromRect = !retryText ? textareaRef.current?.getBoundingClientRect() ?? null : null;
-    if (!retryText) setInput('');
+    const fromRect = !retryText && !choice ? textareaRef.current?.getBoundingClientRect() ?? null : null;
+    if (!retryText) setInputRaw('');
     lastMessageRef.current = text;
     setError(null);
     setRateLimitBanner(null);
@@ -1157,10 +1384,15 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
       token_count: 0,
       created_at: new Date().toISOString(),
       attachments: sentAtts.length > 0 ? sentAtts : undefined,
-      metadata: sentReply ? { reply_to: sentReply } : undefined,
+      metadata: choice ? { choice: true } : sentReply ? { reply_to: sentReply } : undefined,
     };
     addMessage(conversationId, tempUserMsg);
-    setSentId(tempUserMsg.id);
+    // the chat jumps to the top of the list as soon as it is sent (the server confirms it via SSE)
+    useChatStore.setState((s) => {
+      const c = s.conversations.find((x) => x.id === conversationId);
+      return c ? { conversations: [{ ...c, updated_at: tempUserMsg.created_at }, ...s.conversations.filter((x) => x.id !== conversationId)] } : {};
+    });
+    if (!choice) setSentId(tempUserMsg.id);
     if (fromRect && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       flyFrom.current = fromRect;
       setFlyId(tempUserMsg.id);
@@ -1171,6 +1403,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     abortRef.current = ctrl;
     let refused = false; // the server did not accept the message (e.g. Claude not linked)
     let stillRunning = false; // connection lost (app in background) but the server keeps going
+    let gotResponse = false; // false = the request never got an answer, so the server most likely never saw it
 
     try {
       const url = `/api/conversations/${conversationId}/stream`;
@@ -1179,9 +1412,10 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         credentials: 'include',
         signal: ctrl.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text, attachments: sentAtts.map(a => a.id), ...(sentReply ? { reply_to: sentReply.id } : {}) }),
+        body: JSON.stringify({ message: text, attachments: sentAtts.map(a => a.id), ...(sentReply ? { reply_to: sentReply.id } : {}), ...(choice ? { choice: true } : {}) }),
       });
 
+      gotResponse = true;
       if (!res.ok) {
         refused = true;
         let detail = `HTTP ${res.status}`;
@@ -1189,6 +1423,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         throw new Error(detail);
       }
 
+      if (!retryText) dropDraftIf(text);
       const reader = res.body!.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -1224,9 +1459,10 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        if (refused) {
-          // The server did not take the message: show why, give the text back, offer a retry
-          setError({ ...classifyError(err), retry: true });
+        if (refused || !gotResponse) {
+          // The server did not take the message (or never got it: network gone before any answer):
+          // show why, give the text back, offer a retry
+          setError(gotResponse ? { ...classifyError(err), retry: true } : { title: tr('notSent'), detail: tr('notSentDetail'), retry: true });
           if (!retryText) setInput(text);
           setConvAttachments(sentAtts);
         } else {
@@ -1248,6 +1484,14 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     }
   }
 
+  // video that is still being converted: refresh the list until it is ready
+  const anyProcessing = convAttachments.some(a => a.status === 'processing');
+  useEffect(() => {
+    if (!anyProcessing) return;
+    const t = setInterval(() => { attachmentsApi.list(conversationId).then(setConvAttachments).catch(() => {}); }, 4000);
+    return () => clearInterval(t);
+  }, [anyProcessing, conversationId]);
+
   /** Upload one or more files (picker, paste, drop); also while Claude is busy. */
   async function uploadFiles(files: File[]) {
     if (!files.length) return;
@@ -1258,8 +1502,17 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         const named = /^image\.(png|jpe?g|gif|webp)$/i.test(f.name)
           ? new File([f], `afbeelding-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.${f.name.split('.').pop()}`, { type: f.type })
           : f;
-        const att = await attachmentsApi.upload(conversationId, named);
-        setConvAttachments(prev => [...prev, att]);
+        const big = named.size > 20 * 1024 * 1024 || /^video\//i.test(named.type) || /\.(mp4|m4v|mov|mkv|avi|webm|wmv|mpe?g|3gp|mts|m2ts|flv)$/i.test(named.name);
+        const ac = new AbortController();
+        uploadAbortRef.current = ac;
+        if (big) setUploadProg({ name: named.name, frac: 0, big });
+        try {
+          const att = await attachmentsApi.upload(conversationId, named, { signal: ac.signal, onProgress: big ? (frac) => setUploadProg({ name: named.name, frac, big }) : undefined });
+          setConvAttachments(prev => [...prev, att]);
+        } catch (err) {
+          if ((err as Error).name === 'AbortError') break; // cancelled by the user: no error
+          throw err;
+        } finally { uploadAbortRef.current = null; setUploadProg(null); }
       }
     } catch (err) {
       setError(classifyError(err));
@@ -1367,7 +1620,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
     if (e.key === 'Escape' && replyQuote && !input) { e.preventDefault(); setReplyQuote(null); return; }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (input.length <= MAX_INPUT_CHARS) sendMessage();
+      if (input.length <= MAX_INPUT_CHARS && online) sendMessage();
     }
   }
 
@@ -1441,24 +1694,45 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
   })();
 
   return (
+    <CodePanelProvider conversationId={conversationId} messages={messages}>
     <div className="flex flex-col h-full relative" style={{ '--sbw': `${sbw}px` } as React.CSSProperties}>
       {/* Title bar, like the Claude app (desktop; mobile has its own top bar) */}
       {/* UI #19: header, bubbles and composer share one column (1000px, centred), so their left edges line up */}
-      <div className={clsx('hidden md:flex', 'wa-chat-head shrink-0 h-14 items-center px-6 md:pr-[calc(1.5rem+var(--sbw,0px))]')}>
-        <div className="w-full max-w-[1000px] mx-auto flex items-center gap-3 min-w-0">
-          <ConvAvatar id={conversationId} title={titleOverride ?? (title || tr('untitled'))} avatar={headAvatar} busy={isStreaming || busyIds.has(conversationId)} className="w-9 h-9 text-[13px]" />
-          <span className="flex-1 truncate text-[15px] font-medium text-(--text)" title={titleOverride ?? title}>{titleOverride ?? (title || tr('untitled'))}</span>
+      {headSlotId ? (headSlot && createPortal(<>{headerLead}<ImagePanelButton /><SecretsButton conversationId={conversationId} streaming={isStreaming} /><PushBell conversationId={conversationId} />{headerExtra}</>, headSlot)) : <div className={clsx('hidden md:flex', 'wa-chat-head relative shrink-0 items-center', directAgent && 'ag-bar')} style={directAgent ? ({ '--ag': directAgent.color } as React.CSSProperties) : undefined}>
+        <div className="w-full max-w-[var(--chat-col,1000px)] mx-auto flex items-center gap-2 min-w-0">
+          {directAgent ? <AgentHead agent={directAgent} conversationId={conversationId} empty={messages.length === 0} streaming={isStreaming} /> : <>
+          <ConvAvatar id={conversationId} title={titleOverride ?? (title || tr('untitled'))} avatar={headAvatar} icon={titleOverride ? NavIcons.terminal('w-[55%] h-[55%]') : undefined} busy={isStreaming || busyIds.has(conversationId)} who={busyWho[conversationId]} className="w-10 h-10 text-[14px]" />
+          {renaming && !titleOverride
+            ? <ChatRenameForm id={conversationId} title={title} onDone={() => setRenaming(false)} className="flex-1 min-w-0 ml-1.5" />
+            : titleOverride
+              ? <span className="flex-1 truncate ml-1.5 text-[16px] leading-[22px] font-semibold text-(--text)" title={titleOverride}>{titleOverride}</span>
+              : <button type="button" onClick={() => setRenaming(true)} className="flex-1 min-w-0 truncate ml-1.5 text-left text-[16px] leading-[22px] font-semibold text-(--text)" title={`${title} — ${tc('renameChat')}`}>{title || tr('untitled')}</button>}</>}
           {headerLead}
+          <ImagePanelButton />
+          <SecretsButton conversationId={conversationId} streaming={isStreaming} />
           <PushBell conversationId={conversationId} />
           {headerExtra}
         </div>
-      </div>
+      </div>}
 
       {/* Messages — flex-1 fills space between header and input; only this div scrolls */}
       <div ref={scrollerRef} onScroll={onScroll} className="flex-1 overflow-y-auto overflow-x-hidden [scrollbar-gutter:stable]" style={{ WebkitOverflowScrolling: 'touch' }}>
         {/* rows carry their own px-6 side padding (1.5rem), so the column is 1000px + 3rem wide */}
-        <div role="log" aria-live="polite" aria-label={tr('messages')} className={clsx('w-full max-w-[calc(1000px+3rem)] mx-auto py-3', !settled && 'msgs-static')}>
-        {messages.length === 0 && !isStreaming && (
+        <div role="log" aria-live="polite" aria-label={tr('messages')} className={clsx('w-full max-w-[calc(var(--chat-col,1000px)+3rem)] mx-auto py-3', (!settled || loadingOlder) && 'msgs-static')}>
+        {hasMore && (
+          <div className="flex justify-center pb-2">
+            <button type="button" onClick={() => void loadOlder()} disabled={loadingOlder}
+              className="ghost-in rounded-full border border-(--border) px-3 py-1 text-[12px] text-(--muted) hover:text-(--text) transition-colors disabled:opacity-60">
+              {loadingOlder ? tr('loadingMore') : tr('loadMore')}
+            </button>
+          </div>
+        )}
+        {messages.length === 0 && !isStreaming && directAgent && (
+          <div className="flex flex-col items-center justify-center h-full min-h-[60vh] px-4">
+            <AgentEmpty agent={directAgent} onStarter={(s) => { setInput(s); requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true })); }} />
+          </div>
+        )}
+        {messages.length === 0 && !isStreaming && !directAgent && (
           <div className="flex flex-col items-center justify-center h-full min-h-[60vh] gap-4 px-4">
             <h1 className="text-3xl md:text-4xl font-semibold text-(--text) text-center">
               {tr('welcome')}
@@ -1472,6 +1746,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         <ChoiceCtx.Provider value={choiceCtx}>
         {messages
           .filter(msg => msg !== livePartial(messages))
+          .filter((msg) => !isChoiceReply(messages, msg))
           .map((msg) => (
             <MessageBubble key={msg.clientKey ?? msg.id} message={msg} still={msg.id === swapId} sent={msg.id === sentId || (!!msg.clientKey && msg.clientKey === sentId)} flying={!!flyId && (msg.id === flyId || msg.clientKey === flyId)}
               agentLinks={agentLinks.links} calm={!isStreaming} onReply={startReply} members={members} viewerId={viewerId} />
@@ -1554,6 +1829,9 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
           />
         )}
 
+        <ReauthCard show={!!reauth} slot={reauth?.slot ?? 0} email={reauth?.email ?? null} conversationId={conversationId}
+          onGo={rememberReauth} onLater={() => setReauth(null)} />
+
         {error && (
           <div className="mx-4 my-2 bg-red-500/10 border border-red-500/30 rounded-xl text-sm overflow-hidden">
             <div className="flex items-start gap-3 px-4 py-3">
@@ -1565,7 +1843,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
               <div className="flex-1 min-w-0">
                 <p className="font-medium text-red-400">{error.title}</p>
                 {error.detail && (
-                  <p className="text-xs mt-0.5 wrap-break-word text-red-400/70">{error.detail}</p>
+                  <p className="text-xs mt-0.5 wrap-break-word text-[#8F1D2A] dark:text-red-300">{error.detail}</p>
                 )}
               </div>
               <button
@@ -1581,7 +1859,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
             {error.retry && lastMessageRef.current && (
               <div className="px-4 pb-3">
                 <button
-                  onClick={() => { setError(null); sendMessage(lastMessageRef.current); }}
+                  onClick={() => { setError(null); if (input.trim() === lastMessageRef.current) setInput(''); sendMessage(lastMessageRef.current); }}
                   className="flex items-center gap-1.5 text-xs bg-red-500/20 hover:bg-red-500/30
                              text-red-400 px-3 py-1.5 rounded-lg transition-colors"
                 >
@@ -1602,7 +1880,13 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
 
       {/* Input — shrink-0 keeps this always visible; pb-safe clears the iOS home indicator */}
       <div className="composer-wrap relative z-20 shrink-0 px-4 pt-3 pb-3 md:px-6 md:pt-4 md:pb-4 pr-[calc(1rem+var(--sbw,0px))] md:pr-[calc(1.5rem+var(--sbw,0px))]">
-        <div className="w-full max-w-[1000px] mx-auto">
+        <div className="w-full max-w-[var(--chat-col,1000px)] mx-auto relative">
+        <div ref={floatRef} className="composer-float">
+        <ReauthBanner show={reauthAccs.length > 0 && !reauth && reauthWorking === 0} slot={reauthAccs[0]?.slot ?? 0} email={reauthAccs[0]?.email ?? null} conversationId={conversationId} onGo={rememberReauth} />
+        <ReauthDone show={!!reauthResend && reauthAccs.length === 0}
+          onResend={() => { const t = reauthResend; clearReauthResend(); if (t) { setInputRaw((cur) => (cur.trim() === t ? '' : cur)); void sendMessage(t); } }}
+          onClose={clearReauthResend} />
+        </div>
         {queued.length > 0 && (
           <div className="mb-2 space-y-1.5">
             {queued.map((q, i) => (
@@ -1624,8 +1908,20 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
             ))}
           </div>
         )}
-        {convAttachments.length > 0 && (
+        {(convAttachments.length > 0 || uploadProg) && (
           <div className="flex flex-wrap gap-2 mb-2 pt-1.5">
+            {uploadProg && (
+              <div className="att-chip flex items-center gap-2 bg-(--input) border border-(--border) rounded-lg px-2 py-1 text-xs text-(--text) self-center" role="progressbar" aria-label={`${uploadProg.name} uploaden`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(uploadProg.frac * 100)}>
+                <span className="max-w-[140px] truncate">{uploadProg.name}</span>
+                <span className="relative w-20 h-1.5 rounded-full bg-(--border) overflow-hidden shrink-0">
+                  <span className="upl-bar absolute inset-y-0 left-0 rounded-full bg-(--accent)" style={{ width: `${Math.round(uploadProg.frac * 100)}%` }} />
+                </span>
+                <span className="tabular-nums text-(--muted) w-8 text-right">{Math.round(uploadProg.frac * 100)}%</span>
+                <button onClick={() => uploadAbortRef.current?.abort()} className="relative text-(--muted) hover:text-(--bad) transition-colors shrink-0 before:content-[''] before:absolute before:-inset-3" title="Annuleren" aria-label="Upload annuleren">
+                  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+                </button>
+              </div>
+            )}
             {convAttachments.map(att => att.mime_type.startsWith('image/') ? (
               <div key={att.id} className={clsx('relative group/att att-chip', leavingAtts.has(att.id) && 'is-leaving')}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1642,6 +1938,8 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
                 </svg>
                 <span className="max-w-[120px] truncate">{att.original_name}</span>
+                {att.status === 'processing' && <span className="text-(--muted) upl-pulse">Verwerken…</span>}
+                {att.status === 'failed' && <span className="text-(--bad)">Verwerking mislukt</span>}
                 <button onClick={() => removeAttachment(att.id)} className="relative text-(--muted) hover:text-(--bad) transition-colors ml-0.5 shrink-0 before:content-[''] before:absolute before:-inset-3" title="Verwijderen" aria-label={`Bijlage ${att.original_name} verwijderen`}>
                   <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
@@ -1661,8 +1959,25 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
             ? 'border-red-400/40 focus-within:border-red-400/60'
             : 'border-(--border) focus-within:border-(--accent)',
         )}>
+          {pwFound && !pwHidden && input.includes(pwFound) && (
+            <div className="pw-hint" role="status">
+              <ShieldIcon />
+              <span><b>Dit lijkt een wachtwoord.</b> Vul het veilig in, dan staat het niet in de chat.</span>
+              <button type="button" className="pw-btn" onClick={() => setPwDlg(pwFound)}>Veilig invullen</button>
+              <button type="button" className="pw-btn pw-x" aria-label="Verberg tip" onClick={() => setPwHidden(true)}>✕</button>
+            </div>
+          )}
+          {pwDlg && <PasswordDialog title="Wachtwoord" initial={pwDlg} onSave={savePwFromDraft} onDone={() => { setPwDlg(null); textareaRef.current?.focus({ preventScroll: true }); }} onCancel={() => setPwDlg(null)} />}
           <MentionMenu open={mentionOpen} list={mentionList} q={mentionTok?.q ?? ''} active={Math.min(mentionIdx, Math.max(0, mentionList.length - 1))}
             onPick={pickMention} onHover={setMentionIdx} />
+          {claudeMode && members.length > 1 && (
+            <div className="mb-2 flex">
+              <button type="button" className="tm-mode" aria-label={tTeams('modeLabel')} title={claudeMode === 'mention' ? tTeams('modeMentionHint') : tTeams('modeAlwaysHint')}
+                onClick={async () => { const next = claudeMode === 'mention' ? 'always' : 'mention'; try { await teamsApi.setClaudeMode(conversationId, next); setClaudeMode(next); } catch { /* not allowed */ } }}>
+                <ClaudeLogo className="w-3.5 h-3.5" />{claudeMode === 'mention' ? tTeams('modeMention') : tTeams('modeAlways')}
+              </button>
+            </div>
+          )}
           <ComposerQuote quote={replyQuote} onClear={() => { setReplyQuote(null); textareaRef.current?.focus({ preventScroll: true }); }} />
           {suggestOn && !isStreaming && suggestion && !input && (
             <button type="button" key={suggestion} onClick={acceptSuggestion} title="Suggestie overnemen"
@@ -1700,7 +2015,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
             onKeyDown={handleKeyDown}
             onScroll={(e) => { if (mirrorRef.current) mirrorRef.current.scrollTop = e.currentTarget.scrollTop; }}
             onPaste={handlePaste}
-            placeholder={isStreaming ? tr('placeholderQueue') : tr('placeholder')}
+            placeholder={!online ? tr('offline') : isStreaming ? tr('placeholderQueue') : directAgent ? tAgent('messageTo', { name: directAgent.name }) : tr('placeholder')}
             rows={1}
             spellCheck={spellOn}
             lang={spellOn ? spellLang : undefined}
@@ -1733,7 +2048,7 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
             type="file"
             multiple
             className="hidden"
-            accept="image/*,.pdf,.txt,.md,.csv,.json,.xml,.js,.ts,.py,.html,.css,.log,.ps1,.sh,.yml,.yaml"
+            accept="image/*,video/*,.mov,.mkv,.avi,.mp4,.m4v,.webm,.pdf,.txt,.md,.csv,.json,.xml,.js,.ts,.py,.html,.css,.log,.ps1,.sh,.yml,.yaml"
             onChange={handleFileUpload}
           />
             <div className="flex-1" />
@@ -1754,6 +2069,13 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
               <svg className="w-2.5 h-2.5" fill="currentColor" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3" /></svg>
             </button>
           )}
+          {claudeMode === 'mention' && input.trim() && !isStreaming && (
+            <button type="button" className="tm-ask" title={tTeams('askClaudeHint')} aria-label={tTeams('askClaude')}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { void sendMessage(undefined, true); textareaRef.current?.focus({ preventScroll: true }); }}>
+              <ClaudeLogo className="w-6 h-6" />
+            </button>
+          )}
           {(!isStreaming || input.trim() || convAttachments.length > 0) && (
             <button
               // keep the keyboard up while sending (like iMessage): closing it mid-flight resized the
@@ -1761,14 +2083,14 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
               onPointerDown={() => { kbUp.current = document.activeElement === textareaRef.current; }}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => { void sendMessage(); if (kbUp.current) textareaRef.current?.focus({ preventScroll: true }); }}
-              disabled={(!input.trim() && !convAttachments.length) || input.length > MAX_INPUT_CHARS}
+              disabled={!online || (!input.trim() && !convAttachments.length) || input.length > MAX_INPUT_CHARS}
               className={clsx(
                 'hit-44 w-8 h-8 flex items-center justify-center rounded-full transition-[filter,transform,background-color] duration-150 shrink-0 active:scale-95',
-                (input.trim() || convAttachments.length > 0) && input.length <= MAX_INPUT_CHARS
+                online && (input.trim() || convAttachments.length > 0) && input.length <= MAX_INPUT_CHARS
                   ? 'bg-(--accent-strong) text-white hover:brightness-95'
                   : 'bg-(--border) text-(--muted) cursor-not-allowed',
               )}
-              title={input.length > MAX_INPUT_CHARS ? tr('tooLong') : isStreaming ? tr('queue') : tr('send')}
+              title={!online ? tr('offline') : input.length > MAX_INPUT_CHARS ? tr('tooLong') : isStreaming ? tr('queue') : tr('send')}
               aria-label={isStreaming ? tr('queue') : tr('send')}
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1851,5 +2173,6 @@ export default function ChatWindow({ conversationId, initialMessages, titleOverr
         </div>{/* end max-w-3xl */}
       </div>
     </div>
+    </CodePanelProvider>
   );
 }

@@ -9,9 +9,15 @@ import { decrypt } from '../services/crypto';
 import * as dev from '../services/devices';
 import { getNas, VIEW_W, VIEW_H } from '../services/nasBrowser';
 import * as pwStore from '../services/nasPasswords';
-import { actBody, claudeAct, claudeScreen, endDeviceSessions } from './remote';
+import { actBody, claudeAct, claudeScreen, claudeDisplays, endDeviceSessions } from './remote';
 import * as xf from '../services/fileTransfers';
 import { broadcastSse } from '../services/sseEvents';
+import { resolveUserFile, type ResolvedFile } from '../services/sendFiles';
+import { randomUUID } from 'crypto';
+import fsp from 'fs/promises';
+import { createReadStream } from 'fs';
+import { tmpdir } from 'os';
+import { basename } from 'path';
 import { buildExtensionZip, extensionVersion, EXT_DIR } from '../services/browserExtension';
 
 export const devicesRouter = Router();
@@ -301,6 +307,19 @@ agent.post('/result', (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+// One-time download of a file that Claude wants to put in a file input of a browser extension (POST /claude/:dev/upload).
+const pendingUploads = new Map<string, { deviceId: string; file: ResolvedFile; exp: number }>();
+agent.get('/upload/:id', (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id);
+    const u = pendingUploads.get(id);
+    if (!u || u.exp < Date.now() || u.deviceId !== (res.locals.device as dev.AgentDevice).id) throw new AppError(404, 'Upload verlopen of onbekend');
+    pendingUploads.delete(id);
+    res.set({ 'Content-Type': 'application/octet-stream', 'Content-Length': String(u.file.size), 'Cache-Control': 'no-store' });
+    createReadStream(u.file.abs).on('error', () => res.destroy()).pipe(res);
+  } catch (err) { next(err); }
+});
+
 // ── Large file transfers (agent side): upload in blocks, download with Range, progress, completion ──
 
 agent.get('/xfer/:id/up-status', async (req: Request, res: Response, next: NextFunction) => {
@@ -525,6 +544,26 @@ async function nasFor(req: Request, res: Response): Promise<{ d: NonNullable<Awa
   try { return { d, nas: await getNas(userId) }; }
   catch (err) { throw new AppError(502, `${dev.NAS_NAME} starten mislukt: ${String((err as Error).message).split('\n')[0].slice(0, 200)}`); }
 }
+const noTab = (err: unknown): never => { throw err instanceof Error && err.name === 'NoTabError' ? new AppError(409, `${dev.NAS_NAME}: ${err.message}. Open een tabblad met browser open, of probeer het zo opnieuw.`) : err; };
+
+/** Run a navigation command; the result must leave at least one tab. When the browser is dead or tab-less it is restarted once. */
+async function nasNav(userId: string, nas: Awaited<ReturnType<typeof getNas>>, run: (n: Awaited<ReturnType<typeof getNas>>) => Promise<void>): Promise<{ nas: Awaited<ReturnType<typeof getNas>>; tabs: Awaited<ReturnType<Awaited<ReturnType<typeof getNas>>['state']>>['tabs'] }> {
+  let cur = nas;
+  for (let attempt = 0; ; attempt++) {
+    let failed: unknown = null;
+    try { await run(cur); } catch (err) { failed = err; }
+    const tabs = failed && !(await cur.alive()) ? [] : (await cur.state()).tabs;
+    if (!failed && tabs.length) return { nas: cur, tabs };
+    const dead = tabs.length === 0 || (failed instanceof Error && failed.name === 'NoTabError');
+    if (attempt === 0 && dead) {
+      await cur.close('browser herstart na lege tabs').catch(() => undefined);
+      try { cur = await getNas(userId); } catch (err) { throw new AppError(502, `${dev.NAS_NAME} starten mislukt: ${String((err as Error).message).split('\n')[0].slice(0, 200)}`); }
+      continue;
+    }
+    if (failed) return noTab(failed);
+    throw new AppError(409, `${dev.NAS_NAME}: geen tabblad beschikbaar na het openen. Probeer het opnieuw.`);
+  }
+}
 const nasAudit = (res: Response, d: { id: string; name: string }, cmd: string, extra: Record<string, unknown> = {}) =>
   auditLog(res.locals.userId as string, `device.browser.${cmd}`, 'device', d.id, '', { device: d.name, nas: true, ...extra }).catch(() => undefined);
 
@@ -543,7 +582,7 @@ claude.get('/:dev/read', async (req: Request, res: Response, next: NextFunction)
       const tab = optTab(req.query.tab);
       if (tab !== undefined) await n.nas.command({ cmd: 'tab-focus', id: tab });
       const max = Number(req.query.max) || 20000;
-      const r = await n.nas.read();
+      const r = await n.nas.read().catch(noTab);
       await nasAudit(res, n.d, 'read', { url: r.url.slice(0, 300) });
       res.json({ ok: true, ...r, text: r.text.slice(0, max), width: VIEW_W, height: VIEW_H });
       return;
@@ -596,14 +635,17 @@ claude.post('/:dev/browser', async (req: Request, res: Response, next: NextFunct
     if (n) {
       const { cmd, ...a } = browserNavBody.parse(req.body);
       if ((cmd === 'open' || cmd === 'navigate') && !a.url) throw new AppError(400, 'url ontbreekt');
-      if (a.tab !== undefined && cmd !== 'open') await n.nas.command({ cmd: 'tab-focus', id: a.tab });
-      if (cmd === 'open') await n.nas.command({ cmd: 'tab-new', url: a.url });
-      else if (cmd === 'navigate') await n.nas.command({ cmd: 'navigate', url: a.url! });
-      else if (cmd === 'history') await n.nas.command({ cmd: a.dir === 'forward' ? 'forward' : a.dir === 'reload' ? 'reload' : 'back' });
-      else if (cmd === 'close') { const t = a.tab ?? (await n.nas.state()).tabs.find((x) => x.active)?.id; if (t !== undefined) await n.nas.command({ cmd: 'tab-close', id: t }); }
+      const userId = res.locals.userId as string;
+      const run = async (nas: typeof n.nas) => {
+        if (a.tab !== undefined && cmd !== 'open') await nas.command({ cmd: 'tab-focus', id: a.tab });
+        if (cmd === 'open') await nas.command({ cmd: 'tab-new', url: a.url });
+        else if (cmd === 'navigate') await nas.command({ cmd: 'navigate', url: a.url! });
+        else if (cmd === 'history') await nas.command({ cmd: a.dir === 'forward' ? 'forward' : a.dir === 'reload' ? 'reload' : 'back' });
+        else if (cmd === 'close') { const t = a.tab ?? (await nas.state()).tabs.find((x) => x.active)?.id; if (t !== undefined) await nas.command({ cmd: 'tab-close', id: t }); }
+      };
+      const out = await (cmd === 'close' || cmd === 'history' ? (async () => { await run(n.nas).catch(noTab); return { tabs: (await n.nas.state()).tabs }; })() : nasNav(userId, n.nas, run));
       await nasAudit(res, n.d, cmd, a.url ? { url: a.url.slice(0, 300) } : {});
-      const st = await n.nas.state();
-      res.json({ ok: true, tabs: st.tabs });
+      res.json({ ok: true, tabs: out.tabs });
       return;
     }
     const d = await browserFor(req, res);
@@ -631,8 +673,19 @@ claude.get('/:dev/screen', async (req: Request, res: Response, next: NextFunctio
         .send(Buffer.from(r.dataB64 ?? '', 'base64'));
       return;
     }
-    const shot = await claudeScreen(d, res.locals.userId as string);
-    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'X-Screen-Width': String(shot.w), 'X-Screen-Height': String(shot.h) }).send(shot.jpeg);
+    const display = req.query.display === undefined || req.query.display === 'all' ? 0 : Number(req.query.display);
+    if (!Number.isInteger(display) || display < 0 || display > 16) throw new AppError(400, 'display moet een getal van 1 t/m 16 zijn (of weglaten voor alle schermen)');
+    const shot = await claudeScreen(d, res.locals.userId as string, display);
+    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'X-Screen-Width': String(shot.w), 'X-Screen-Height': String(shot.h), 'X-Screen-Display': String(shot.display) }).send(shot.jpeg);
+  } catch (err) { next(err); }
+});
+
+claude.get('/:dev/displays', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const d = await dev.getDevice(res.locals.scope as dev.Scope, String(req.params.dev));
+    if (!d) throw new AppError(404, 'Apparaat niet gevonden');
+    if (d.os === dev.NAS_OS || d.os === 'browser') throw new AppError(409, `${d.name} is een browser: schermen bestaan hier niet (gebruik tabs en screen)`);
+    res.json(await claudeDisplays(d, res.locals.userId as string));
   } catch (err) { next(err); }
 });
 
@@ -654,6 +707,61 @@ claude.post('/:dev/act', async (req: Request, res: Response, next: NextFunction)
     }
     const b = actBody.parse(req.body);
     res.json({ ok: true, ...(await claudeAct(d, res.locals.userId as string, b.actions)) });
+  } catch (err) { next(err); }
+});
+
+// Upload: puts a file from the workspace or a chat attachment in a file input of the browser (NAS: CDP via Playwright; Chrome extension: File from the bytes via DataTransfer).
+const UPLOAD_MAX_NAS = 2 * 1024 * 1024 * 1024;
+const UPLOAD_MAX_EXT = 100 * 1024 * 1024;
+const uploadBody = z.object({
+  files: z.array(z.object({ path: z.string().max(1000).optional(), attachmentId: z.string().max(100).optional(), fileName: z.string().max(200).optional() })).min(1).max(10).optional(),
+  path: z.string().max(1000).optional(), attachmentId: z.string().max(100).optional(), fileName: z.string().max(200).optional(),
+  selector: z.string().max(500).optional(), ref: z.number().int().min(0).optional(), click: pair2.optional(), tab: z.number().int().min(0).optional(),
+});
+claude.post('/:dev/upload', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = res.locals.userId as string;
+    const b = uploadBody.parse(req.body ?? {});
+    const items = b.files ?? [{ path: b.path, attachmentId: b.attachmentId, fileName: b.fileName }];
+    for (const it of items) if (!it.path === !it.attachmentId) throw new AppError(400, 'Elk bestand heeft precies een van path of attachmentId nodig');
+    const d0 = await dev.getDevice(res.locals.scope as dev.Scope, String(req.params.dev));
+    if (!d0) throw new AppError(404, 'Apparaat niet gevonden');
+    if (d0.os !== dev.NAS_OS && d0.os !== 'browser') throw new AppError(409, `${d0.name} is geen browser: gebruik POST /file om een bestand naar een computer te sturen`);
+    const max = d0.os === dev.NAS_OS ? UPLOAD_MAX_NAS : UPLOAD_MAX_EXT;
+    const files = await Promise.all(items.map((it) => resolveUserFile(userId, it.path ?? '', it.attachmentId ?? '', it.fileName ?? '', max)));
+    const audit = files.map((f) => ({ name: f.fileName, bytes: f.size }));
+    const n = await nasFor(req, res);
+    if (n) {
+      // a different file name for the page: symlink under that name (kept a while: the page reads the file later, on submit)
+      const paths: string[] = [];
+      for (const f of files) {
+        if (f.fileName === basename(f.abs)) { paths.push(f.abs); continue; }
+        const dir = await fsp.mkdtemp(join(tmpdir(), 'upl-'));
+        const link = join(dir, f.fileName);
+        await fsp.symlink(f.abs, link);
+        setTimeout(() => { void fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined); }, 60 * 60_000).unref();
+        paths.push(link);
+      }
+      if (b.tab !== undefined) await n.nas.command({ cmd: 'tab-focus', id: b.tab });
+      const r = await n.nas.uploadFiles(paths, { selector: b.selector, click: b.click }).catch((err) => { if (err instanceof AppError) throw err; return noTab(err); });
+      await nasAudit(res, n.d, 'upload', { files: audit, via: r.via });
+      res.json({ ok: true, ...r, files: audit });
+      return;
+    }
+    const d = await browserFor(req, res);
+    if (b.click) throw new AppError(400, 'click (bestandskiezer) werkt alleen op de Browser (NAS); geef bij de Chrome-extensie een selector of ref van het bestandsveld, of laat het weg voor het eerste bestandsveld');
+    const ids: string[] = [];
+    const jobFiles = files.map((f) => {
+      const id = randomUUID();
+      pendingUploads.set(id, { deviceId: d.id, file: f, exp: Date.now() + 5 * 60_000 });
+      ids.push(id);
+      return { id, name: f.fileName, mime: f.mimetype, size: f.size };
+    });
+    try {
+      const r = await browserJob(res, d, 'upload', { tab: b.tab ?? undefined, selector: b.selector, ref: b.ref, files: jobFiles }, 300);
+      await auditLog(userId, 'device.browser.upload.files', 'device', d.id, '', { device: d.name, files: audit }).catch(() => undefined);
+      res.json({ ok: true, files: audit, ...(r.data ?? {}) });
+    } finally { for (const id of ids) pendingUploads.delete(id); }
   } catch (err) { next(err); }
 });
 

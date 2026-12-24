@@ -28,8 +28,6 @@ const loginSchema = z.object({
   remember: z.boolean().optional(),
 });
 
-/** "Onthouden" on the login screen: stay signed in for 90 days on that device. */
-const REMEMBER_MS = 90 * 24 * 60 * 60 * 1000;
 
 function issueToken(user: { id: string; email: string; role: string; language: string; theme: string }, ttlMs: number = config.sessionMaxAgeMs): string {
   const payload: JwtPayload = { userId: user.id, email: user.email, role: user.role, language: user.language, theme: user.theme };
@@ -138,7 +136,8 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response, next)
       }
     }
 
-    const ttlMs = body.remember ? REMEMBER_MS : config.sessionMaxAgeMs;
+    // "remember" (oude clients) wordt genegeerd: altijd maximaal config.sessionMaxAgeMs (8 uur).
+    const ttlMs = config.sessionMaxAgeMs;
     const token = issueToken(user, ttlMs);
     const tokenHash = hashToken(token);
     await sessions.set(tokenHash, user.id, ttlMs);
@@ -208,7 +207,7 @@ authRouter.put('/me', requireAuth, async (req: Request, res: Response, next) => 
       password: z.string().min(8).max(128).optional(),
       currentPassword: z.string().optional(),
       language: z.string().regex(/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/).optional(),
-      avatar: z.string().max(150_000).optional().nullable(),
+      avatar: z.string().max(2_900_000).optional().nullable(),
       theme: z.enum(['dark', 'dark-blue', 'light', 'light-blue']).optional(),
       default_model: z.string().max(64).nullable().optional(),
       theme_mode: z.enum(['light', 'dark', 'system']).optional(),
@@ -218,10 +217,18 @@ authRouter.put('/me', requireAuth, async (req: Request, res: Response, next) => 
         spellcheck: z.boolean().optional(),
         spell_lang: z.enum(['nl', 'en', 'auto']).optional(),
         bg_motion: z.boolean().optional(),
+        // chat list: archive conversations after N days without activity (0 = never)
+        archive_after_days: z.union([z.literal(0), z.literal(7), z.literal(14), z.literal(30), z.literal(60), z.literal(90)]).optional(),
         remote_notice: z.boolean().optional(),
+        own_tools_in_teams: z.boolean().optional(),
         prompt_suggestions: z.boolean().optional(),
         token_meter: z.boolean().optional(),
         render_hosts: z.string().max(4000).optional(),
+        // layout per user (follows to another workplace); null = back to default
+        cl_col_w: z.number().int().min(100).max(1200).nullable().optional(),
+        tm_col_w: z.number().int().min(100).max(1200).nullable().optional(),
+        tm_side_pin: z.boolean().nullable().optional(),
+        cp_w: z.number().int().min(30).max(50).nullable().optional(),
       }).optional(),
     });
     const body = schema.parse(req.body);
@@ -249,6 +256,10 @@ authRouter.put('/me', requireAuth, async (req: Request, res: Response, next) => 
     if (body.avatar !== undefined) {
       if (body.avatar !== null && !body.avatar.startsWith('data:image/')) {
         throw new AppError(400, 'Invalid avatar format');
+      }
+      // GIF (animated, stored unchanged): max 2 MB; other images are resized in the browser and stay small
+      if (body.avatar !== null && body.avatar.length > (body.avatar.startsWith('data:image/gif;') ? 2_900_000 : 150_000)) {
+        throw new AppError(400, 'Avatar too large');
       }
       updates.push(`avatar = $${idx++}`); values.push(body.avatar);
     }
@@ -291,8 +302,8 @@ authRouter.put('/me', requireAuth, async (req: Request, res: Response, next) => 
       await sessions.set(newHash, u.id, config.sessionMaxAgeMs);
       await query(
         `INSERT INTO sessions (user_id, token_hash, ip_address, user_agent, expires_at)
-         VALUES ($1, $2, $3, $4, NOW() + INTERVAL '7 days')`,
-        [u.id, newHash, req.ip, req.headers['user-agent'] ?? null],
+         VALUES ($1, $2, $3, $4, NOW() + make_interval(secs => $5))`,
+        [u.id, newHash, req.ip, req.headers['user-agent'] ?? null, Math.floor(config.sessionMaxAgeMs / 1000)],
       ).catch(() => {});
       res.cookie('auth_token', newToken, {
         httpOnly: true,

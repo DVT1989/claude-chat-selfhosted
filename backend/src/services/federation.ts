@@ -8,6 +8,7 @@
  * - Never exported: passwords, tokens, credentials_enc of connectors, sessions, settings, Claude accounts.
  *   Message tool output and conversation metadata (session ids, device ids) are left out as well.
  */
+import { auditFederation } from './agentAuditHooks';
 import { createHash, randomBytes, randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, lstatSync, rmSync, chownSync } from 'fs';
 import { join, dirname, normalize, sep } from 'path';
@@ -564,6 +565,7 @@ function stagedAttachment(installId: string, rid: string): Buffer | null {
 
 export type ApplyResult = 'created' | 'updated' | 'unchanged' | 'conflict' | 'error';
 export interface IncomingOpts {
+  keyId?: string; // key (id) the item came in with; for the audit log
   install: { id: string; name: string };
   kind: string;
   item: Item;
@@ -598,7 +600,17 @@ async function setOrigin(installId: string, kind: string, remoteId: string, loca
     [installId, kind, remoteId, localId, remoteHash, cur ? hashData(cur.data) : '', pushed]);
 }
 
+/** Audit log: every incoming item that created, changed, conflicted or failed (unchanged ones are not logged). */
 export async function applyIncoming(o: IncomingOpts): Promise<{ result: ApplyResult; local_id: string | null; error?: string }> {
+  const r = await applyIncomingInner(o);
+  if (r.result !== 'unchanged') {
+    let name = ''; try { name = kindOf(o.kind).name(o.item.data); } catch { /* name optional */ }
+    auditFederation({ direction: 'in', via: o.peerId ? 'sync' : 'sleutel', installation: o.install.name, installationId: o.install.id, keyName: o.keyId ?? null, kind: o.kind, count: 1, changed: [{ name: name || o.item.id, result: r.result }], result: r.result, error: r.error ?? null, userId: o.fallbackAdmin });
+  }
+  return r;
+}
+
+async function applyIncomingInner(o: IncomingOpts): Promise<{ result: ApplyResult; local_id: string | null; error?: string }> {
   const k = kindOf(o.kind);
   const { item } = o;
   try {
@@ -843,6 +855,7 @@ export async function syncPeer(idOrName: string, opts: SyncOpts = {}): Promise<R
     await query(
       `UPDATE federation_peers SET status = $2, status_message = $3, last_sync_at = now(), last_result = $4, cursors = $5, push_cursors = $6 WHERE id = $1`,
       [p.id, failed ? 'error' : conflicts ? 'conflicts' : 'ok', failed || null, JSON.stringify(result), JSON.stringify(cursors), JSON.stringify(pushCursors)]);
+    for (const [kind, st] of Object.entries(result)) if (failed || Object.values(st as Record<string, number>).some((n) => n > 0)) auditFederation({ direction: 'in', via: 'sync', installation: p.name, installationId: p.remote_install_id as string, kind: `samenvatting.${kind}`, count: Object.values(st as Record<string, number>).filter((n) => typeof n === 'number').reduce((a, b) => a + b, 0), result: failed ? 'error' : 'ok', error: failed || null, changed: Object.entries(st as Record<string, number>).filter(([, n]) => typeof n === 'number' && n > 0).map(([k2, n]) => ({ name: `${k2}`, result: String(n) })), userId: p.created_by as string | null });
     return result;
   } catch (e) {
     await query(`UPDATE federation_peers SET status = 'error', status_message = $2 WHERE id = $1`, [p.id, (e as Error).message.slice(0, 300)]);
@@ -883,6 +896,7 @@ async function pushKind(p: Peer, me: { id: string; name: string }, kind: string,
       const r = res.results[0];
       if (!r) continue;
       if (r.result === 'error') throw new Error(r.error ?? 'fout bij de andere installatie');
+      auditFederation({ direction: 'uit', via: 'push', installation: p.name, installationId: p.remote_install_id as string, kind, count: 1, changed: [{ name: k.name(item.data) || item.id, result: r.result }], result: r.result, userId: p.created_by as string | null });
       count(st, r.result === 'created' || r.result === 'updated' ? 'unchanged' : r.result);
       if (r.result === 'created' || r.result === 'updated') st.pushed++;
       if (r.local_id && r.result !== 'conflict') await setOrigin(p.remote_install_id as string, kind, r.local_id, item.id, item.hash, true);

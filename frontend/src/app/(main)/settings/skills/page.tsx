@@ -447,7 +447,7 @@ function SkillSharePanel({ name, share, busy, onSave }: {
   useEffect(() => { if (open && !targets) agentsApi.shareTargets().then(setTargets).catch(() => undefined); }, [open, targets]);
   const flip = (arr: string[], id: string) => (arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]);
   const seg = (on: boolean) => clsx('flex-1 px-3 py-1.5 min-h-[32px] pointer-coarse:min-h-[44px] rounded-lg text-sm transition-colors duration-200 disabled:opacity-60',
-    on ? 'bg-(--accent-strong) text-white shadow-sm' : 'text-(--muted) hover:text-(--text)');
+    on ? 'sel-on shadow-sm' : 'text-(--muted) hover:text-(--text)');
   const chip = (on: boolean) => clsx('min-h-11 rounded-xl border px-3 py-2 cursor-pointer transition-colors duration-200 flex items-center gap-2 text-sm text-(--text)',
     on ? 'border-(--accent) bg-(--accent)/10' : 'border-(--border) bg-(--bg) hover:border-(--accent)/50');
   return (

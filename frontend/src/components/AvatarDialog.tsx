@@ -6,6 +6,7 @@ import clsx from 'clsx';
 import { useTranslations } from '@/lib/i18n';
 import { conversations as convApi } from '@/lib/api';
 import ConvAvatar from '@/components/ConvAvatar';
+import { gifAvatar } from '@/lib/avatarFile';
 import type { Conversation, ConvAvatarSetting } from '@/types';
 
 const EMOJI = ['💬', '📧', '🖥️', '💻', '🛠️', '🔒', '🌐', '☁️', '📦', '📅', '⏱️', '💰', '🎨', '📊', '🧪', '🚀',
@@ -13,6 +14,8 @@ const EMOJI = ['💬', '📧', '🖥️', '💻', '🛠️', '🔒', '🌐', '�
 
 /** Resize to a 160 px square (centre crop) so the stored image stays small. */
 function toSquare(file: File): Promise<string> {
+  const gif = gifAvatar(file);
+  if (gif) return gif;
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -39,6 +42,7 @@ export default function AvatarDialog({ conv, onClose, onSaved }: {
   const [tab, setTab] = useState<'initials' | 'emoji' | 'image'>(cur?.type ?? 'emoji');
   const [choice, setChoice] = useState<Choice | null>(null);
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
   useEffect(() => {
     requestAnimationFrame(() => setShown(true));
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
@@ -98,9 +102,10 @@ export default function AvatarDialog({ conv, onClose, onSaved }: {
           {tab === 'image' && (
             <label className="av-drop">
               <input type="file" accept="image/*" className="sr-only"
-                onChange={async (e) => { const f = e.target.files?.[0]; if (f) { try { setChoice({ type: 'image', value: await toSquare(f) }); } catch { /* not an image */ } } }} />
+                onChange={async (e) => { const f = e.target.files?.[0]; if (f) { setErr(''); try { setChoice({ type: 'image', value: await toSquare(f) }); } catch (err) { setErr((err as Error).message === 'image' ? '' : (err as Error).message); } } }} />
               <span className="block text-[14px] text-(--text)">📷 {t('avatarUpload')}</span>
               <span className="block mt-1 text-xs text-(--muted)">{t('avatarUploadHint')}</span>
+              {err && <span role="alert" className="block mt-1 text-xs text-red-500">{err}</span>}
             </label>
           )}
           {tab === 'initials' && <p className="text-[13px] text-(--muted) text-center pt-6">{t('avatarDefault')}</p>}

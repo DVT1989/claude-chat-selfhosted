@@ -25,6 +25,7 @@ import { sendPushToUser } from './pushNotifications';
 import { listAgents, type Agent } from './agents';
 import * as broker from './streamBroker';
 import { getScheduledResumeAt } from './scheduler';
+import { reportError } from './appErrors';
 
 export type DelegationStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted' | 'stopped';
 export const MAX_RUNNING = 3;
@@ -36,9 +37,21 @@ export interface Delegation {
   title: string; status: DelegationStatus; result_summary: string | null; prompt: string;
   parent_message_id: string | null; privileged: boolean; error: string | null;
   created_at: string; started_at: string | null; finished_at: string | null; reported_at: string | null;
+  open_points: string[]; open_resolved_at: string | null; nudges: number; status_at: string | null;
 }
 const COLS = `id, user_id, agent_id, parent_conversation_id, conversation_id, title, status, result_summary, prompt,
-  parent_message_id, privileged, error, created_at, started_at, finished_at, reported_at`;
+  parent_message_id, privileged, error, created_at, started_at, finished_at, reported_at, open_points, open_resolved_at, nudges, status_at`;
+/** A workplace that stopped before its task was done is sent back this many times, then it counts as not finished. */
+export const MAX_NUDGES = 2;
+/** At most this many automatic wake-ups of one parent conversation per hour (no endless ping-pong). */
+export const MAX_WAKES_PER_HOUR = 5;
+/** A run that ended without its finish being handled (crash, lost event) is picked up after this long. */
+const STALE_RUNNING_MS = 3 * 60_000;
+/** An interrupted workplace without a planned resume is sent back after this long. */
+const STALE_INTERRUPTED_MS = 15 * 60_000;
+/** Open points of a workplace stay in front of Claude in the parent this long, unless resolved. */
+const OPEN_POINTS_DAYS = 14;
+const BOOT_AT = Date.now();
 
 export async function ensureDelegationsSchema(): Promise<void> {
   await query(`
@@ -69,9 +82,14 @@ export async function ensureDelegationsSchema(): Promise<void> {
     await query('ALTER TABLE agent_delegations DROP CONSTRAINT agent_delegations_status_check');
     await query("ALTER TABLE agent_delegations ADD CONSTRAINT agent_delegations_status_check CHECK (status IN ('queued', 'running', 'done', 'failed', 'interrupted', 'stopped'))");
   }
+  // open points of the report, how often a stopped workplace was sent back, and when the status last changed
+  await query(`ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS open_points JSONB NOT NULL DEFAULT '[]'::jsonb`);
+  await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS open_resolved_at TIMESTAMPTZ');
+  await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS nudges INT NOT NULL DEFAULT 0');
+  await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ');
   // Claude runs are children of the backend: a run still 'running' at boot died with the previous process.
   // resumeInterrupted continues it in its own conversation; that run start sets it to 'running' again.
-  await query(`UPDATE agent_delegations SET status = 'interrupted', error = 'Onderbroken door een herstart' WHERE status = 'running'`);
+  await query(`UPDATE agent_delegations SET status = 'interrupted', error = 'Onderbroken door een herstart', status_at = now() WHERE status = 'running'`);
 }
 
 // ── Run tokens: which run (user + conversation) calls the API ──
@@ -167,7 +185,7 @@ async function findAgent(userId: string, name: string): Promise<Agent> {
  * Hand a task to an agent in its own conversation. `runConv` is the conversation of the calling run
  * (from its run token); without a token the parent must be named and belong to the user.
  */
-export async function createDelegation(userId: string, b: DelegateInput, runConv: string | null): Promise<Delegation> {
+export async function createDelegation(userId: string, b: DelegateInput, runConv: string | null, opts: { asAdmin?: boolean } = {}): Promise<Delegation> {
   const agent = await findAgent(userId, b.agent);
   const parentId = runConv ?? b.parentConversationId ?? null;
   if (b.parentConversationId && runConv && b.parentConversationId !== runConv) throw new AppError(400, 'parentConversationId hoort niet bij deze run');
@@ -183,7 +201,9 @@ export async function createDelegation(userId: string, b: DelegateInput, runConv
   if (Number(open?.n ?? 0) >= 20) throw new AppError(429, 'Er staan al 20 delegaties open');
   const role = (await query<{ role: string }>('SELECT role FROM users WHERE id = $1', [userId])).rows[0]?.role;
   // a delegation from the admin chat works in the admin workspace too (only with the run token of that chat)
-  const privileged = !!runConv && parent?.metadata?.isSystem === true && role === 'admin';
+  // asAdmin: set by trusted server code only (Coach build proposals), never from a request body. Without it the workplace of
+  // an admin has the normal SAFETY_RULES: no project dir, no selfupdate ("Wijzigingen aan deze container kunnen alleen via de Admin Console").
+  const privileged = role === 'admin' && ((!!runConv && parent?.metadata?.isSystem === true) || opts.asAdmin === true);
   const title = b.task.trim().replace(/\s+/g, ' ').slice(0, 80);
   const u = (await query<{ default_model: string | null }>('SELECT default_model FROM users WHERE id = $1', [userId])).rows[0];
   const id = (await query<{ id: string }>('SELECT gen_random_uuid() AS id')).rows[0].id;
@@ -202,12 +222,31 @@ export async function createDelegation(userId: string, b: DelegateInput, runConv
   return { ...d, parent_message_id: msgId };
 }
 
+/**
+ * A follow-up from the run of the parent chat: show the live card again at the bottom of the answer being written,
+ * so it is visible that the agent is busy again (the first card is far up). Never twice in the same answer.
+ * The card then follows the status in place (parent_message_id); the older card keeps polling by itself.
+ */
+export async function showCardAgain(userId: string, id: string, runConv: string): Promise<'added' | 'same' | 'none'> {
+  const d = (await query<Delegation>(`SELECT ${COLS} FROM agent_delegations WHERE id = $1 AND user_id = $2`, [id, userId])).rows[0];
+  if (!d || !d.parent_conversation_id || d.parent_conversation_id !== runConv) return 'none';
+  const live = liveRuns.get(runConv);
+  if (live && live.assistantMsgId === d.parent_message_id) return 'same'; // the card is already in this answer
+  const agent = d.agent_id ? (await listAgents(userId)).find((a) => a.id === d.agent_id) ?? null : null;
+  if (!agent) return 'none';
+  const msgId = await placeCard(d, agent);
+  if (msgId) await query('UPDATE agent_delegations SET parent_message_id = $2 WHERE id = $1', [d.id, msgId]);
+  return msgId ? 'added' : 'none';
+}
+
+
 // ── Starting (queue) ────────────────────────────────────────
 function prefixFor(d: Delegation, agent: Agent, parentTitle: string | null): string {
   return [
     `[Werkplek van ${agent.name}: deze opdracht is gedelegeerd${parentTitle ? ` vanuit het gesprek "${parentTitle}"` : ''}. De gebruiker kijkt niet live mee; vraag dus niets tussendoor, maar maak de taak zo goed mogelijk af. Is er voor iets ingrijpends een akkoord nodig, doe dat dan niet en zet het onder "Open punten" aan het eind.]`,
     `Geef deze taak met de Agent-tool aan ${agent.name} (subagent_type "${agent.slug}"), op de voorgrond: gebruik geen run_in_background, wacht op het antwoord. Samenwerken met collega's (Vraag aan / Overdracht aan) handel je hier af zoals gewoonlijk, met de Agent-tool en SendMessage. Delegeer niet opnieuw via /agents/claude/delegate.`,
-    `Vat het antwoord van ${agent.name} daarna niet opnieuw samen; sluit hooguit af met wat er nog open staat.`,
+    `Sluit je beurt pas af als het eindverslag van ${agent.name} binnen is; een beurt die eindigt terwijl ${agent.name} nog werkt, telt als niet afgerond en komt terug.`,
+    `Vat het antwoord van ${agent.name} daarna niet opnieuw samen; sluit af met een kopje "Open punten" (wat nog een akkoord, keuze of uitrol vraagt), of "Open punten: geen".`,
   ].join('\n');
 }
 
@@ -231,7 +270,7 @@ async function startOne(d: Delegation): Promise<boolean> {
     const parentTitle = d.parent_conversation_id
       ? (await query<{ title: string | null }>('SELECT title FROM conversations WHERE id = $1', [d.parent_conversation_id])).rows[0]?.title ?? null : null;
     // claim it first, so a second pump does not start it too
-    const claimed = await query("UPDATE agent_delegations SET status = 'running', started_at = COALESCE(started_at, now()) WHERE id = $1 AND status = 'queued'", [d.id]);
+    const claimed = await query("UPDATE agent_delegations SET status = 'running', started_at = COALESCE(started_at, now()), status_at = now() WHERE id = $1 AND status = 'queued'", [d.id]);
     if (!claimed.rowCount) return false;
     const { startConversationRun } = await import('../routes/stream');
     const started = await startConversationRun({
@@ -246,6 +285,7 @@ async function startOne(d: Delegation): Promise<boolean> {
     return true;
   } catch (e) {
     console.error(`[delegations] start ${d.id} failed:`, (e as Error).message);
+    void reportError('agent', e, { where: 'delegations.start', delegationId: d.id });
     await finish(d.id, 'failed', `Mislukt bij het starten: ${shortText((e as Error).message, 140)}`, (e as Error).message.slice(0, 500)).catch(() => {});
     return false;
   } finally {
@@ -291,7 +331,7 @@ export async function onRunStarted(conversationId: string, metadata: Record<stri
   if (!metadata?.delegation_id) return;
   // also after done/failed: a steering message from the card starts a new round, the card shows it live again
   const d = (await query<Delegation>(`UPDATE agent_delegations SET status = 'running', error = NULL, finished_at = NULL, reported_at = NULL,
-      started_at = COALESCE(started_at, now())
+      started_at = COALESCE(started_at, now()), status_at = now()
     WHERE id = $1 AND status IN ('queued', 'interrupted', 'done', 'failed', 'stopped') RETURNING ${COLS}`, [metadata.delegation_id]).catch(() => null))?.rows[0];
   // the card in the parent shows the new round live again instead of "Klaar"
   // not awaited: updateCard may wait for a streaming parent, the run must not wait for that
@@ -300,8 +340,33 @@ export async function onRunStarted(conversationId: string, metadata: Record<stri
 
 const SUMMARY_SYSTEM = `Je vat het resultaat samen van werk dat een agent in een eigen werkplek deed, voor een kaartje en een pushmelding.
 Schrijf in het Nederlands, in de ik-vorm namens de agent, zonder opmaak, emoji of aanhef.
-summary: maximaal twee korte zinnen (samen hooguit 200 tekens) met de kern: wat er gedaan of gevonden is, met de belangrijkste getallen, en of er iets open staat.`;
-const SUMMARY_SCHEMA = { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' } } };
+summary: maximaal twee korte zinnen (samen hooguit 200 tekens) met de kern: wat er gedaan of gevonden is, met de belangrijkste getallen, en of er iets open staat.
+finished: false als de taak niet af is: de agent werkt nog (ook op de achtergrond), het verslag van de agent ontbreekt of wordt nog verwacht ("ze werkt nog", "nog geen verslag ontvangen", "ik wacht op"), of het antwoord breekt halverwege af. true als er een eindverslag is, ook als er open punten zijn of iets mislukte en dat netjes gemeld is.
+open_points: wat nog open staat en een actie, akkoord, keuze of uitrol vraagt, elk punt kort en op zichzelf leesbaar (hooguit 120 tekens), hooguit 5. Leeg als er niets open staat.`;
+const SUMMARY_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['summary', 'finished', 'open_points'],
+  properties: { summary: { type: 'string' }, finished: { type: 'boolean' }, open_points: { type: 'array', items: { type: 'string' } } },
+};
+
+/** Pure (tested): the report itself says the work is not done (agent still busy, report missing). Fallback when the summary model fails. */
+export function looksUnfinished(text: string): boolean {
+  const t = text.replace(/\s+/g, ' ');
+  if (!t.trim()) return true;
+  return /\b(ze|hij|het|de agent|\w+) (werkt|is) (nog|nog steeds) (bezig|door|aan het werk)\b|\b(werkt|draait) nog\b(?! niet)|\bnog geen (inhoudelijk |eind)?verslag\b|\bverslag (ontbreekt|komt nog|volgt nog)\b|\bik wacht (nog )?op (het|haar|zijn) (verslag|antwoord|resultaat)\b|\bop de achtergrond (bezig|gestart|verder)\b/i.test(t);
+}
+
+/** Pure (tested): open points as short clean lines (max 5, max 120 chars, no duplicates). */
+export function cleanOpenPoints(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const x of list) {
+    let p = String(x ?? '').replace(/[*_`]+/g, '').replace(/\s+/g, ' ').replace(/^(?:[-•]|\d+[.)])\s+/, '').trim();
+    if (p.length > 120) p = p.slice(0, 119).trimEnd() + '…';
+    if (p && !/^(geen|niets|n\.?v\.?t\.?)\.?$/i.test(p) && !out.some((o) => o.toLowerCase() === p.toLowerCase())) out.push(p);
+    if (out.length >= 5) break;
+  }
+  return out;
+}
 
 function answerText(content: string): string {
   if (!content.startsWith('[')) return content;
@@ -333,7 +398,7 @@ export function hasCutOffAgent(content: string): boolean {
 
 async function finish(id: string, status: DelegationStatus, summary: string | null, error: string | null): Promise<Delegation | null> {
   const d = (await query<Delegation>(
-    `UPDATE agent_delegations SET status = $2, result_summary = COALESCE($3, result_summary), error = $4,
+    `UPDATE agent_delegations SET status = $2, result_summary = COALESCE($3, result_summary), error = $4, status_at = now(),
        finished_at = CASE WHEN $2 IN ('done', 'failed', 'stopped') THEN now() ELSE finished_at END
      WHERE id = $1 RETURNING ${COLS}`, [id, status, summary, error])).rows[0] ?? null;
   if (d) await updateCard(d).catch((e) => console.error('[delegations] card update failed:', e));
@@ -368,6 +433,16 @@ async function newerRoundPending(convId: string, assistantMsgId: string): Promis
   return Number(r?.rows[0]?.n ?? 0) > 0;
 }
 
+/**
+ * Did a build assignment deliver? Builder's report starts with "Live: ja", or "Live: nee, uitrol nodig: wachtrij #N" / "klaargezet voor uitrol (wachtrij #N)".
+ * A refusal ("kunnen alleen via de Admin Console"), "niet in de wachtrij" or a report without either is not a delivery.
+ */
+export function deliveredSomething(text: string): boolean {
+  if (!text.trim()) return false;
+  if (/kunnen alleen via de Admin Console|niet in de wachtrij/i.test(text)) return false;
+  return /Live:\s*ja\b/i.test(text) || /wachtrij\s*#\s*\d+/i.test(text);
+}
+
 export async function onRunFinished(f: FinishedRun): Promise<void> {
   try {
     const d = (await query<Delegation>(`SELECT ${COLS} FROM agent_delegations WHERE conversation_id = $1 AND status IN ('running', 'interrupted')`, [f.convId])).rows[0];
@@ -381,26 +456,46 @@ export async function onRunFinished(f: FinishedRun): Promise<void> {
       await finish(d.id, 'interrupted', null, f.limitHit ? 'Gebruikslimiet' : f.aborted ? 'Gestopt' : 'Agent onderbroken');
     } else if (f.failed) {
       const done = await finish(d.id, 'failed', `Mislukt: ${shortText(f.error || 'onbekende fout', 160)}`, f.error.slice(0, 500));
-      if (done) await notify(done, true);
+      if (done) { await notify(done, true); await wakeParent(done, 'mislukt'); }
     } else {
       const text = answerText(content).trim();
-      let summary = text ? shortText(text) : 'Klaar, maar zonder antwoord.';
+      let summary = text ? shortText(text) : 'Gestopt zonder antwoord.';
+      let finished = !looksUnfinished(text);
+      let openPoints: string[] = [];
       if (text) {
         try {
           const agent = d.agent_id ? (await listAgents(d.user_id)).find((a) => a.id === d.agent_id) : undefined;
-          const out = await runStructured<{ summary: string }>(d.user_id, {
+          const out = await runStructured<{ summary: string; finished: boolean; open_points: string[] }>(d.user_id, {
             system: SUMMARY_SYSTEM, schema: SUMMARY_SCHEMA, model: 'haiku', timeoutMs: 90_000, action: 'delegation_summary',
             prompt: `Agent: ${agent?.name ?? 'agent'}\nTaak: ${d.title}\n\nAntwoord:\n${text.slice(-12_000)}`,
           });
           if (out.summary?.trim()) summary = shortText(out.summary);
+          if (typeof out.finished === 'boolean') finished = out.finished;
+          openPoints = cleanOpenPoints(out.open_points);
         } catch (e) { console.error('[delegations] summary failed:', (e as Error).message); }
       }
       // the summary takes seconds: a new round may have started meanwhile
       if (await newerRoundPending(f.convId, f.assistantMsgId)) return;
+      if (!finished) {
+        // stopped while the agent was still busy or without its report: send the workplace back, a few times
+        if (d.nudges < MAX_NUDGES) { await nudgeWorkplace(d, summary); return; }
+        const failed = await finish(d.id, 'failed', `Niet afgerond: ${shortText(summary, 170)}`, 'Niet afgerond na ' + d.nudges + ' keer terugsturen');
+        if (failed) {
+          await saveOpenPoints(failed.id, openPoints.length ? openPoints : [`${shortText(d.title, 80)}: niet afgerond, kijk in de werkplek wat er nog moet`]);
+          await notify(failed, true);
+          await wakeParent({ ...failed, open_points: openPoints }, 'niet afgerond');
+        }
+        return;
+      }
       const done = await finish(d.id, 'done', summary, null);
+      if (done) { await saveOpenPoints(done.id, openPoints); done.open_points = openPoints; }
       // a Coach proposal of kind 'other' that was handed to this delegation is now carried out
-      if (done) await query(`UPDATE agent_proposals SET status = 'applied', applied_at = now() WHERE delegation_id = $1 AND status IN ('open', 'reverted')`, [d.id]).catch(() => {});
-      if (done) await notify(done, false);
+      // only when the report shows something was delivered: not on a refusal, nor on "Live: nee" without a queue number
+      if (done) {
+        if (deliveredSomething(text)) await query(`UPDATE agent_proposals SET status = 'applied', applied_at = now() WHERE delegation_id = $1 AND status IN ('open', 'reverted')`, [d.id]).catch(() => {});
+        else console.log(`[delegations] ${d.id}: pit proposal stays open (report shows no delivery)`);
+      }
+      if (done) { await notify(done, false); await wakeParent(done, 'klaar'); }
     }
   } catch (e) {
     console.error('[delegations] finish failed:', e);
@@ -408,6 +503,140 @@ export async function onRunFinished(f: FinishedRun): Promise<void> {
     // a slot came free (or the account was the limit): try the queue
     void pump(f.userId).catch(() => {});
   }
+}
+
+async function saveOpenPoints(id: string, points: string[]): Promise<void> {
+  await query('UPDATE agent_delegations SET open_points = $2::jsonb, open_resolved_at = NULL WHERE id = $1', [id, JSON.stringify(points)]).catch(() => {});
+}
+
+async function agentName(d: Pick<Delegation, 'user_id' | 'agent_id'>): Promise<string> {
+  return (d.agent_id ? (await listAgents(d.user_id)).find((a) => a.id === d.agent_id)?.name : undefined) ?? 'De agent';
+}
+
+/** Pure (tested): the auto message that wakes the parent when a workplace finished. Its first line is parsed by the chat (MessageBubble). */
+export function parentWakeText(o: { agent: string; title: string; outcome: 'klaar' | 'niet afgerond' | 'mislukt'; summary: string; openPoints: string[]; conversationId: string }): string {
+  return [
+    `[Automatisch bericht van de app] De werkplek van ${o.agent} is ${o.outcome}: ${o.title}`,
+    `Samenvatting: ${o.summary || '(geen)'}`,
+    o.openPoints.length ? `Open punten:\n${o.openPoints.map((p) => `- ${p}`).join('\n')}` : 'Open punten: geen',
+    `Het volledige verslag staat in gesprek ${o.conversationId} (GET /history/claude/conversation/<id>); haal het alleen op als je het nodig hebt.`,
+    '',
+    'Dit bericht komt niet van de gebruiker: het gesprek gaat vanzelf verder. Pak de draad op waar je in dit gesprek gebleven was:',
+    '- doe zelf de vervolgstap die binnen je akkoordniveau valt (controleren, klaarzetten, de volgende stap van het plan);',
+    '- leg wat een keuze of akkoord van de gebruiker vraagt kort voor (keuzeblok bij een echte keuze);',
+    o.outcome === 'klaar' ? '- herhaal het verslag niet; meld kort het resultaat en wat er open staat.' : `- zoek uit waarom het ${o.outcome} is en stel de volgende stap voor (opnieuw, anders aanpakken, of zelf afmaken).`,
+  ].join('\n');
+}
+
+/**
+ * The workplace finished, failed or stopped unfinished: wake its parent so the conversation goes on by itself
+ * (also with the app closed). Skipped when the parent was just stopped by the user or woke too often this hour;
+ * then reportForParent tells it at the next turn. Never throws.
+ */
+async function wakeParent(d: Delegation, outcome: 'klaar' | 'niet afgerond' | 'mislukt'): Promise<void> {
+  try {
+    if (!d.parent_conversation_id || d.reported_at) return;
+    const p = (await query<{ id: string; model: string; metadata: Record<string, unknown>; wakes: string }>(
+      `SELECT c.id, c.model, c.metadata,
+              (SELECT count(*) FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user' AND m.metadata->>'auto' = 'report'
+                 AND m.created_at > now() - interval '1 hour') AS wakes
+         FROM conversations c WHERE c.id = $1 AND c.user_id = $2 AND c.status != 'deleted'`, [d.parent_conversation_id, d.user_id])).rows[0];
+    if (!p) return;
+    if (Number(p.wakes) >= MAX_WAKES_PER_HOUR) { console.log(`[delegations] ${d.id.slice(0, 8)}: parent woke ${p.wakes}x this hour, report waits for the next turn`); return; }
+    const text = parentWakeText({ agent: await agentName(d), title: d.title, outcome, summary: d.result_summary ?? '', openPoints: d.open_points ?? [], conversationId: d.conversation_id });
+    // claim the report first, so the next user turn does not tell it a second time
+    const claimed = await query('UPDATE agent_delegations SET reported_at = now() WHERE id = $1 AND reported_at IS NULL', [d.id]);
+    if (!claimed.rowCount) return;
+    const { wakeConversation } = await import('../routes/stream');
+    const woke = await wakeConversation(p.id, d.user_id, text, 'report');
+    if (!woke) await query('UPDATE agent_delegations SET reported_at = NULL WHERE id = $1', [d.id]).catch(() => {});
+    else console.log(`[delegations] ${d.id.slice(0, 8)}: parent ${p.id.slice(0, 8)} woken (${outcome})`);
+  } catch (e) { console.error('[delegations] wake parent failed:', (e as Error).message); }
+}
+
+/** Pure (tested): the auto message that sends a workplace back to finish its task. */
+export function nudgeText(agent: string, round: number, max: number, why: string): string {
+  return [
+    `[Automatisch bericht van de app] Je beurt eindigde, maar de taak is nog niet af (terugsturen ${round} van ${max}). ${why ? `Wat ik zag: ${why}` : ''}`.trim(),
+    `Maak de taak nu af. Werkt ${agent} nog of ontbreekt het verslag: vraag het met SendMessage op of geef de taak opnieuw met de Agent-tool, op de voorgrond (geen run_in_background), en sluit je beurt pas af als het eindverslag binnen is.`,
+    'Kan het echt niet verder (akkoord nodig, iets kapot, geen toegang), schrijf dan een eindverslag met precies wat er ontbreekt onder "Open punten".',
+  ].join('\n');
+}
+
+/** Send a workplace that stopped before its task was done back to work (auto 'nudge'). */
+async function nudgeWorkplace(d: Delegation, why: string): Promise<void> {
+  const r = await query<Delegation>(`UPDATE agent_delegations SET status = 'interrupted', error = 'Niet afgerond, gaat verder', nudges = nudges + 1, status_at = now()
+    WHERE id = $1 AND status IN ('running', 'interrupted') RETURNING ${COLS}`, [d.id]);
+  const n = r.rows[0];
+  if (!n) return;
+  await updateCard(n).catch(() => {});
+  const { wakeConversation } = await import('../routes/stream');
+  await wakeConversation(n.conversation_id, n.user_id, nudgeText(await agentName(n), n.nudges, MAX_NUDGES, shortText(why, 200)), 'nudge');
+  console.log(`[delegations] ${d.id.slice(0, 8)}: not finished, sent back (${n.nudges}/${MAX_NUDGES})`);
+}
+
+/**
+ * Watchdog (every pump): a workplace that hangs is noticed instead of staying "bezig" forever.
+ * - 'running' while no run is active and nothing waits in its queue: the run ended without its finish being
+ *   handled (crash, lost event). Judge the last answer like a normal finish (done, sent back or not finished).
+ * - 'interrupted' by a cut-off agent or a restart, with no run, no queue and no planned resume for a while: send it back.
+ * Limits and a user stop are left alone (the limit resume and the user decide).
+ */
+export async function watchStuck(): Promise<void> {
+  if (Date.now() - BOOT_AT < 5 * 60_000) return; // after a boot the restart resume goes first
+  const rows = (await query<Delegation>(`SELECT ${COLS} FROM agent_delegations
+     WHERE (status = 'running' AND COALESCE(status_at, started_at) < now() - make_interval(secs => $1))
+        OR (status = 'interrupted' AND COALESCE(error, '') NOT IN ('Gebruikslimiet', 'Gestopt') AND COALESCE(status_at, started_at) < now() - make_interval(secs => $2))
+     ORDER BY created_at LIMIT 20`, [STALE_RUNNING_MS / 1000, STALE_INTERRUPTED_MS / 1000])).rows;
+  for (const d of rows) {
+    try {
+      if (starting.has(d.id) || broker.getActiveTask(d.conversation_id)) continue;
+      const queued = Number((await query<{ n: string }>('SELECT count(*) AS n FROM message_queue WHERE conversation_id = $1', [d.conversation_id])).rows[0]?.n ?? 0);
+      if (queued) continue;
+      if (await getScheduledResumeAt(d.conversation_id).catch(() => null)) continue;
+      const last = (await query<{ id: string }>(`SELECT id FROM messages WHERE conversation_id = $1 AND role = 'assistant' ORDER BY created_at DESC LIMIT 1`, [d.conversation_id])).rows[0];
+      if (d.status === 'running' && last) {
+        console.log(`[delegations] ${d.id.slice(0, 8)}: running without a run, judging the last answer`);
+        await onRunFinished({ convId: d.conversation_id, userId: d.user_id, assistantMsgId: last.id, failed: false, limitHit: false, aborted: false, error: '' });
+      } else if (d.nudges < MAX_NUDGES) {
+        await nudgeWorkplace(d, d.error ?? 'onderbroken');
+      } else {
+        const failed = await finish(d.id, 'failed', `Niet afgerond: bleef hangen (${d.error ?? 'onderbroken'})`, 'Bleef hangen na ' + d.nudges + ' keer terugsturen');
+        if (failed) {
+          await saveOpenPoints(failed.id, [`${shortText(d.title, 80)}: bleef hangen, kijk in de werkplek wat er nog moet`]);
+          failed.open_points = [`${shortText(d.title, 80)}: bleef hangen, kijk in de werkplek wat er nog moet`];
+          await notify(failed, true);
+          await wakeParent(failed, 'niet afgerond');
+        }
+      }
+    } catch (e) { console.error(`[delegations] watchdog ${d.id} failed:`, (e as Error).message); }
+  }
+}
+
+/**
+ * Open points of finished workplaces of this conversation that are not resolved yet (last 14 days),
+ * for every turn of Claude in the parent, so they keep being named until they are handled.
+ */
+export async function openPointsBlock(conversationId: string): Promise<string | null> {
+  const rows = (await query<{ id: string; title: string; open_points: string[]; agent_name: string | null; finished_at: string }>(
+    `SELECT d.id, d.title, d.open_points, d.finished_at, (SELECT name FROM agents a WHERE a.id = d.agent_id) AS agent_name
+       FROM agent_delegations d
+      WHERE d.parent_conversation_id = $1 AND d.status IN ('done', 'failed') AND d.open_resolved_at IS NULL
+        AND jsonb_array_length(d.open_points) > 0 AND d.finished_at > now() - make_interval(days => $2)
+      ORDER BY d.finished_at LIMIT 8`, [conversationId, OPEN_POINTS_DAYS])).rows;
+  if (!rows.length) return null;
+  return [
+    '[Open punten uit werkplekken van dit gesprek (nog niet afgehandeld):',
+    ...rows.map((r) => `- ${r.agent_name ?? 'Agent'}: ${r.title} (delegatie ${r.id}):\n${r.open_points.map((p) => `    - ${p}`).join('\n')}`),
+    'Houd ze actief in beeld: pak op wat je zelf kunt doen, en noem wat nog een keuze, akkoord of uitrol van de gebruiker vraagt kort aan het eind van je antwoord (één regel per punt; niet als je ze in je vorige antwoord al noemde en er niets veranderde).',
+    'Is een delegatie helemaal afgehandeld (gedaan, of de gebruiker zegt dat het niet hoeft), sluit hem dan af: curl -s -X POST -H "x-memory-token: $(cat ~/.memory.token 2>/dev/null || cat .memory.token)" http://127.0.0.1:4000/agents/claude/delegations/<id>/resolve]',
+  ].join('\n');
+}
+
+/** Mark the open points of a delegation as handled; null when not found. */
+export async function resolveOpenPoints(userId: string, id: string): Promise<boolean> {
+  const r = await query('UPDATE agent_delegations SET open_resolved_at = now() WHERE id = $1 AND user_id = $2', [id, userId]);
+  return (r.rowCount ?? 0) > 0;
 }
 
 /** Where a push for a delegation opens: the parent conversation with the card open (?delegation=<id>), not the workplace. */
@@ -445,10 +674,11 @@ export async function reportForParent(conversationId: string): Promise<string | 
      WHERE d.id = x.id
      RETURNING d.id, d.title, d.status, d.result_summary, d.conversation_id, (SELECT name FROM agents a WHERE a.id = d.agent_id) AS agent_name`,
     [conversationId])).rows;
-  if (!rows.length) return null;
-  return ['[Afgeronde delegaties sinds je vorige antwoord (de gebruiker ziet ze als kaart in dit gesprek):',
+  const open = await openPointsBlock(conversationId).catch(() => null);
+  if (!rows.length) return open;
+  return [['[Afgeronde delegaties sinds je vorige antwoord (de gebruiker ziet ze als kaart in dit gesprek):',
     ...rows.map((r) => `- ${r.agent_name ?? 'Agent'}: ${r.title} (${r.status === 'done' ? 'klaar' : 'mislukt'}, gesprek ${r.conversation_id}): ${r.result_summary ?? ''}`),
-    'Het volledige verslag staat in dat gesprek; haal het op met GET /history/claude/conversation/<id> als je het nodig hebt.]'].join('\n');
+    'Het volledige verslag staat in dat gesprek; haal het op met GET /history/claude/conversation/<id> als je het nodig hebt.]'].join('\n'), open].filter(Boolean).join('\n\n');
 }
 
 // ── Reading ─────────────────────────────────────────────────
@@ -600,6 +830,6 @@ export async function getDelegation(userId: string, id: string): Promise<Delegat
 
 export function startDelegations(): void {
   setTimeout(() => void pump().catch(() => {}), 15_000).unref();
-  setInterval(() => void pump().catch(() => {}), PUMP_MS).unref();
+  setInterval(() => { void pump().catch(() => {}); void watchStuck().catch((e) => console.error('[delegations] watchdog failed:', e)); }, PUMP_MS).unref();
   console.log('✓ Delegaties gestart (30s)');
 }

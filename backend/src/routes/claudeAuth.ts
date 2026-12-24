@@ -3,17 +3,20 @@ import { z } from 'zod';
 import { requireAuth, auditLog } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import { startAuthLogin, exchangeOAuthCode, getAuthStatus } from '../services/claudeCode';
+import { kickResumes } from '../services/scheduler';
 import { accountsOverview, nextSlot, removeAccount, getAccountSwitch, saveAccountSwitch, listAccounts } from '../services/claudeAccounts';
 
 export const claudeAuthRouter = Router();
 claudeAuthRouter.use(requireAuth);
 
 // Start OAuth login — generates PKCE URL (no process spawn needed).
-// Body { newAccount: true } links an extra Claude subscription instead of (re)linking account 1.
+// Body { newAccount: true } links an extra Claude subscription instead of (re)linking account 1;
+// { slot } links that existing account again (expired login): position and choice stay.
 claudeAuthRouter.post('/start', async (req: Request, res: Response, next) => {
   try {
-    const { newAccount } = z.object({ newAccount: z.boolean().optional() }).parse(req.body ?? {});
-    const slot = newAccount ? nextSlot(req.user!.userId) : 0;
+    const { newAccount, slot: reSlot } = z.object({ newAccount: z.boolean().optional(), slot: z.number().int().min(0).optional() }).parse(req.body ?? {});
+    if (reSlot !== undefined && reSlot !== 0 && !listAccounts(req.user!.userId).some((a) => a.slot === reSlot)) throw new AppError(404, 'Dit account is niet gekoppeld');
+    const slot = reSlot !== undefined ? reSlot : newAccount ? nextSlot(req.user!.userId) : 0;
     const { url } = await startAuthLogin(req.user!.userId, slot);
     if (!url) throw new AppError(500, 'Kon geen authenticatie URL ophalen');
     res.json({ url, slot });
@@ -63,6 +66,7 @@ claudeAuthRouter.put('/switching', async (req: Request, res: Response, next) => 
     if (order.length && order.every((s) => excluded.includes(s))) excluded = excluded.filter((s) => s !== order[0]);
     const v = { auto: b.auto, order, excluded };
     await saveAccountSwitch(userId, v);
+    kickResumes(userId, 'accountkeuze gewijzigd');
     res.json(v);
   } catch (err) { next(err); }
 });
@@ -75,6 +79,7 @@ claudeAuthRouter.post('/submit-code', async (req: Request, res: Response, next) 
     await exchangeOAuthCode(userId, code);
     // a newly linked account joins at the end of the list (sortByOrder puts slots missing from the order last)
     await auditLog(req.user!.userId, 'claude.oauth.grant', 'user', req.user!.userId, req.ip ?? '', {});
+    kickResumes(userId, 'account gekoppeld');
     res.json({ ok: true });
   } catch (err) {
     next(err);

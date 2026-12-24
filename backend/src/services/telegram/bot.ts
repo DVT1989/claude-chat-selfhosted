@@ -10,7 +10,10 @@ export interface TgUpdate<C = number> {
   message?: {
     chat: { id: C; type?: string; title?: string; first_name?: string; last_name?: string; username?: string };
     text?: string;
+    from?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
+    reply_to_message?: { from?: { id?: number; is_bot?: boolean; username?: string } };
   };
+  my_chat_member?: { chat: { id: C; type?: string; title?: string }; new_chat_member?: { status?: string } };
   callback_query?: { id: string; data?: string; message?: { chat: { id: C } } };
 }
 
@@ -46,6 +49,8 @@ export interface BotDeps<C = number> {
   relayTo?: { command: string; send(userId: string, text: string): Promise<string> };
   /** Called after an answer was delivered (mirroring to the other channel). Must not throw. */
   afterReply?(userId: string, conversationId: string, question: string, answer: string): Promise<void>;
+  /** "/eigenaus": switches off "eigen nummer" of every WhatsApp number at once; returns how many were on. */
+  ownOff?(userId: string): Promise<number>;
   /** Extra lines for /status (the other channel). */
   statusExtra?(userId: string): Promise<string>;
 }
@@ -54,7 +59,7 @@ export interface BotDeps<C = number> {
 export function welcomeText(name: string | null): string {
   return `Gekoppeld! Goedendag, ik ben ${name ?? 'je assistent'}, tot je dienst. Via mij praat je met Claude op de NAS.\n\n`
     + '/resume — je recente gesprekken\n/resume <nr> — verder in een gesprek\n/nieuw — nieuw gesprek\n'
-    + '/status — welk gesprek actief is\n\nTyp gewoon je bericht.';
+    + '/status — welk gesprek actief is\n/eigenaus — Eigen nummer van WhatsApp meteen uit\n\nTyp gewoon je bericht.';
 }
 export function pairFirstText(name: string | null): string {
   return `Goedendag, ik ben ${name ?? 'je assistent'}. Koppelen kan alleen met de link of code uit claude-chat (Koppelingen → Telegram-bot).`;
@@ -220,6 +225,11 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
       case 'gesprekken':
         await refreshActive(link);
         return listConversations(link, chatId);
+      case 'eigenaus': {
+        if (!deps.ownOff) break;
+        const n = await deps.ownOff(link.userId);
+        return send(chatId, n ? `Eigen nummer staat uit voor ${n} WhatsApp-nummer${n === 1 ? '' : 's'}. Wachtende antwoorden zijn geannuleerd.` : 'Eigen nummer stond al uit.');
+      }
       case 'nieuw':
         await deps.setActive(link.userId, null);
         link.activeConversationId = null;

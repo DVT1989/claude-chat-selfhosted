@@ -10,14 +10,45 @@ import rehypeHighlight from 'rehype-highlight';
 import { useState, memo, useLayoutEffect, useRef } from 'react';
 import type { Message } from '@/types';
 import clsx from 'clsx';
+
+const VIDEO_NAME = /\.(mp4|m4v|mov|mkv|avi|webm|wmv|mpe?g|3gp|mts|m2ts|flv)$/i;
+const isVideoAtt = (a: { mime_type: string; original_name: string }) => a.mime_type.startsWith('video/') || VIDEO_NAME.test(a.original_name);
+
+/** Video in the chat: native player with HTTP Range (seeking) and the poster made by the files service. */
+function VideoAttachment({ conversationId, att }: { conversationId: string; att: NonNullable<Message['attachments']>[number] }) {
+  const [failed, setFailed] = useState(false);
+  const base = `/api/conversations/${conversationId}/attachments/${att.id}`;
+  if (failed) {
+    return (
+      <div className="chat-video-gone flex items-center gap-1.5 bg-(--border) rounded-lg px-2 py-1.5 text-xs text-(--muted)">
+        <svg className="w-3 h-3 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.55-2.28A1 1 0 0121 8.62v6.76a1 1 0 01-1.45.9L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
+        <span className="max-w-[160px] truncate">{att.original_name}</span>
+        <a href={`${base}/content?download=1`} className="underline hover:text-(--text)">Downloaden</a>
+      </div>
+    );
+  }
+  return (
+    // eslint-disable-next-line jsx-a11y/media-has-caption
+    <video className="chat-video" src={`${base}/content`} poster={`${base}/poster`} controls playsInline preload="metadata"
+      aria-label={att.original_name} onError={() => setFailed(true)} />
+  );
+}
 import { format } from 'date-fns';
 
 import { AgentBubble, useAgents, findAgent, deriveChain, type AgentStep, type AgentWait } from './AgentBubble';
 import { splitMentions } from './MentionMenu';
-import { tasksApi } from '@/lib/api';
+import { tasksApi, appErrorsApi } from '@/lib/api';
 import { LimitEventLine, LimitLine, limitTime, type LimitEvent } from './LimitNotice';
 import { LightboxThumb } from './ImageLightbox';
+import { useCodePanel } from './CodePanel';
+import { FileCard, LiveFileCard } from './FileCard';
+import PlanningCard from './PlanningCard';
+import WerkblokCard from './WerkblokCard';
 import ChoiceList, { ChoiceMsgCtx, ChoiceLiveCtx } from './ChoiceList';
+import TicketList from './TicketList';
+import DeviceLoginCard from './DeviceLoginCard';
+import M365LoginCard from './M365LoginCard';
+import PasswordCard, { SecretChip, remarkSecret } from './PasswordCard';
 import { DelegationCard, delegationEvents } from './DelegationCard';
 import { ReplyRow, ReplyIcon, QuoteInBubble, makeQuote, type ReplyQuote } from './ReplySupport';
 
@@ -170,28 +201,37 @@ function MessageActions({ text, onReply }: { text: string; onReply?: () => void 
 }
 
 const mdComponents = {
+  // [[secret:label]] from the clean-up (remarkSecret): a chip instead of the password
+  span: ({ node: _n, ...props }: React.HTMLAttributes<HTMLSpanElement> & { node?: unknown; 'data-secret'?: string }) => (props['data-secret'] !== undefined ? <SecretChip label={props['data-secret'] as string} /> : <span {...props} />),
   pre: ({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) => {
     const code = children as React.ReactElement<{ className?: string; children?: unknown }> | undefined;
     if (/\blanguage-keuze\b/.test(code?.props?.className ?? '')) {
       return <ChoiceList src={String(code?.props?.children ?? '')} />;
+    }
+    if (/\blanguage-planning\b/.test(code?.props?.className ?? '')) return <PlanningCard src={String(code?.props?.children ?? '')} />;
+    if (/\blanguage-werkblok\b/.test(code?.props?.className ?? '')) return <WerkblokCard src={String(code?.props?.children ?? '')} />;
+    if (/\blanguage-tickets\b/.test(code?.props?.className ?? '')) {
+      return <TicketList src={String(code?.props?.children ?? '')} />;
+    }
+    if (/\blanguage-m365login\b/.test(code?.props?.className ?? '')) {
+      return <M365LoginCard src={String(code?.props?.children ?? '')} />;
+    }
+    if (/\blanguage-devicelogin-status\b/.test(code?.props?.className ?? '')) return null;
+    if (/\blanguage-wachtwoord(?![-\w])/.test(code?.props?.className ?? '')) {
+      return <PasswordCard src={String(code?.props?.children ?? '')} />;
+    }
+    if (/\blanguage-devicelogin(?![-\w])/.test(code?.props?.className ?? '')) {
+      return <DeviceLoginCard src={String(code?.props?.children ?? '')} />;
     }
     return plainPre(children, props);
   },
   // files shared via /render/claude/file: a download button instead of a plain link
   a: ({ href, children, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => {
     if (href && /^\/api\/conversations\/[\w-]+\/attachments\/[\w-]+\/content$/.test(href)) {
-      return (
-        <a
-          href={href}
-          download
-          className="my-1 inline-flex items-center gap-2 rounded-xl border border-(--border) bg-white/[.04] px-3 h-9 text-sm no-underline hover:bg-white/10 transition-[background-color,transform] duration-150 active:scale-[.98]"
-        >
-          <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14" /></svg>
-          <span className="truncate">{children}</span>
-          <span className="text-[11px] text-[#a7a1b8] shrink-0">Downloaden</span>
-        </a>
-      );
+      return <FileCard href={href} name={typeof children === 'string' ? children : ''} />;
     }
+    const live = href?.match(/^\/api\/teams\/([0-9a-f-]{36})\/files\/download\?driveId=([^&]+)&itemId=([^&]+)$/i);
+    if (live) return <LiveFileCard teamId={live[1]} driveId={decodeURIComponent(live[2])} itemId={decodeURIComponent(live[3])} href={href!} name={typeof children === 'string' ? children : ''} />;
     return <a href={href} {...props} target="_blank" rel="noreferrer">{children}</a>;
   },
   // screenshots from /render/claude (and other images): open in the lightbox on click
@@ -265,7 +305,7 @@ export function MarkdownBlock({ text }: { text: string }) {
   return (
     <div className="prose prose-sm prose-invert max-w-none leading-relaxed">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkSecret]}
         rehypePlugins={[rehypeHighlight]}
         components={mdComponents}
       >
@@ -605,6 +645,32 @@ function TaskAction({ taskId }: { taskId: string }) {
   );
 }
 
+/** "Laat Builder fixen" under an error announcement of the error collector (services/appErrors.ts): hands the error to Builder. */
+function AppErrorAction({ errorId }: { errorId: string }) {
+  const [state, setState] = useState<'idle' | 'busy' | 'sent'>('idle');
+  const [msg, setMsg] = useState('');
+  const run = async () => {
+    setState('busy'); setMsg('');
+    try { await appErrorsApi.fix(errorId); setState('sent'); setMsg('Builder is ermee aan de slag'); }
+    catch (e) { setState('idle'); setMsg((e as Error).message); }
+  };
+  return (
+    <div className="task-action flex flex-wrap items-center gap-2 px-4 md:px-6 pb-1.5 pl-6 md:pl-8">
+      {state === 'sent' ? (
+        <span className="text-xs text-(--muted)">{msg}</span>
+      ) : (
+        <>
+          <button type="button" disabled={state === 'busy'} onClick={() => void run()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-(--accent-strong) text-white text-sm font-medium disabled:opacity-60 transition-transform active:scale-95">
+            {state === 'busy' ? 'Bezig…' : 'Laat Builder fixen'}
+          </button>
+          {msg && <span className="text-xs text-(--muted)">{msg}</span>}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** Claude's avatar in a group chat: the real Claude mark on a neutral disc, 30 px (28 on mobile) like everybody's. */
 function ClaudeAv() {
   return <span className="shared-av shared-av-claude" aria-hidden="true"><ClaudeLogo className="w-[62%] h-[62%]" /></span>;
@@ -612,6 +678,7 @@ function ClaudeAv() {
 
 const MessageBubble = memo(function MessageBubble({ message, still, sent, flying, agentLinks, calm = true, agentLive, onReply, members, viewerId }: Props) {
   const tShared = useTranslations('chat');
+  const tTeam = useTranslations('teams');
   const agentNames = useAgents().map((a) => a.name);
   const isUser = message.role === 'user';
   // shared project: a question of another member sits on the left in the "other" tint, with avatar and name
@@ -622,8 +689,20 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
   const me = shared && isUser && !sender ? (members!.find((m) => m.id === viewerId) ?? null) : null;
   const senderColor = sender ? (sender as { color?: string | null }).color ?? undefined : undefined;
   const askedBy = !isUser ? (message.metadata?.asked_by as { id: string; name: string } | undefined) : undefined;
-  const otherAccount = members && members.length > 1 && askedBy && askedBy.id !== viewerId ? askedBy.name : null;
+  // team chats: who asked Claude (the answer runs on that person's account)
+  const askedLabel = members && members.length > 1 && askedBy ? (askedBy.id === viewerId ? tTeam('you') : askedBy.name) : null;
+  // own agents/connectors of the asker used in this team answer: "via Bragi · Microsoft 365 van Wouter"
+  const ownToolsMeta = !isUser && members && members.length > 1 ? (message.metadata?.own_tools as { agents?: string[]; connectors?: Array<{ name: string; type: string }> } | undefined) : undefined;
+  const ownToolsLine = ownToolsMeta && askedBy ? (() => {
+    const who = askedBy.id === viewerId ? 'jou' : askedBy.name;
+    const agents = ownToolsMeta.agents ?? [];
+    const conns = (ownToolsMeta.connectors ?? []).map((c) => (c.type === 'm365' ? 'Microsoft 365' : c.name));
+    const connText = conns.length > 2 ? `${conns.length} koppelingen van ${who}` : conns.length ? `${conns.join(', ')} van ${who}` : '';
+    const text = agents.length ? [`via ${agents.join(', ')}`, connText].filter(Boolean).join(' · ') : connText ? `via ${connText}` : '';
+    return text ? { text, agent: agents.length > 0, title: [...agents, ...conns].join(', ') } : null;
+  })() : null;
   // live messages carry attachments; from the database they come via metadata
+  const panel = useCodePanel();
   const atts = (message.attachments ?? (message.metadata?.attachments as Message['attachments']) ?? []);
   const parsedAll = !isUser ? parseStructured(message.content) : null;
   // a delegation (agent in its own workplace) is no part of the bubble: its card comes under it
@@ -653,6 +732,30 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
     const who = names.length ? names.join(' en ') : 'De agent';
     return <LimitLine icon="check">{t ? `${who} hervat om ${t}` : `${who} gaat verder`}</LimitLine>;
   }
+  // the app continued the chat by itself: a workplace finished or was sent back, or a login succeeded
+  if (isUser && (message.metadata?.auto === 'report' || message.metadata?.auto === 'login' || message.metadata?.auto === 'nudge')) {
+    const kind = message.metadata.auto;
+    const m = kind === 'report' ? /De werkplek van (.+?) is (klaar|niet afgerond|mislukt)/.exec(message.content) : null;
+    const label = kind === 'login' ? message.content.split('\n')[0]
+      : kind === 'nudge' ? 'Taak nog niet af: automatisch verder'
+      : m ? `${m[1]} is ${m[2]}: ik ga verder` : 'Werkplek afgerond: ik ga verder';
+    return (
+      <div className="flex justify-center px-3 py-1.5">
+        <span className="text-xs text-(--muted) px-3 py-1 rounded-full border border-(--border)" style={{ background: 'color-mix(in srgb, var(--g-bg-base) 80%, transparent)' }}>
+          {label}
+        </span>
+      </div>
+    );
+  }
+  if (isUser && message.metadata?.auto === 'takeover') {
+    return (
+      <div className="flex justify-center px-3 py-1.5">
+        <span className="text-xs text-(--muted) px-3 py-1 rounded-full border border-(--border)" style={{ background: 'color-mix(in srgb, var(--g-bg-base) 80%, transparent)' }}>
+          {message.content}
+        </span>
+      </div>
+    );
+  }
   if (isUser && (message.metadata?.auto === 'resume' || message.content.startsWith('De backend is herstart tijdens je vorige antwoord.'))) {
     return (
       <div className="flex justify-center px-3 py-1.5">
@@ -669,8 +772,17 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
   }
 
   // an answer stopped before anything was written: no empty bubble with only a time
-  if (!isUser && !message.content.trim() && !atts.length && !message.metadata?.streaming && !message.metadata?.error
-    && !(Array.isArray(message.metadata?.tools) && (message.metadata!.tools as unknown[]).length)) return null;
+  if (!isUser && !message.content.trim() && !atts.length && !message.metadata?.streaming
+    && !(Array.isArray(message.metadata?.tools) && (message.metadata!.tools as unknown[]).length)) {
+    // auth_expired is covered by the reauth card/banner; any other error or abort gets a status line
+    if (message.metadata?.error_code === 'auth_expired' || !(message.metadata?.error || message.metadata?.aborted)) return null;
+    return (
+      <div className="msg-abort" role="status" data-mid={message.id}>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+        <span>{tShared('responseInterrupted')}</span>
+      </div>
+    );
+  }
 
   const canReply = !!onReply && !message.id.startsWith('temp-') && !message.metadata?.streaming && !message.metadata?.auto && message.role !== 'system';
   const reply = canReply ? () => { const q = makeQuote(message); if (q) onReply!(q); } : undefined;
@@ -678,7 +790,9 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
   const replyTo = rt && typeof rt.id === 'string' && typeof rt.text === 'string' ? rt : undefined;
   // a scheduled task ended with a proposal: one tap approves it (gone once used)
   const taskAction = !isUser ? (message.metadata?.task_action as { task_id?: string; used?: boolean } | undefined) : undefined;
-  const actionEl = taskAction?.task_id && !taskAction.used ? <TaskAction taskId={taskAction.task_id} /> : null;
+  const appError = !isUser ? (message.metadata?.app_error as { id?: string; used?: boolean } | undefined) : undefined;
+  const actionEl = taskAction?.task_id && !taskAction.used ? <TaskAction taskId={taskAction.task_id} />
+    : appError?.id && !appError.used ? <AppErrorAction errorId={appError.id} /> : null;
 
   // an answer in which the user's own agents took part: their turns as separate bubbles
   const segments = structured && structured.some((e) => e.type === 'agent_start') ? splitAgents(structured) : null;
@@ -717,7 +831,8 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
               <div className={clsx('wa-bubble wa-in min-w-0 max-w-[92%] md:max-w-[80%]', i === lastMain && 'wa-foot')}>
                 <div className="wa-body">
                   {shared && i === segments.findIndex((x) => x.kind === 'main') && <p className="shared-name shared-name-claude">Claude</p>}
-                  <StructuredMessage events={sg.events} />
+                  {/* keuze cards need the message id, also when agents split the answer into segments */}
+                  <ChoiceMsgCtx.Provider value={message.id}><StructuredMessage events={sg.events} /></ChoiceMsgCtx.Provider>
                   {i === lastMain && (
                     <div className="wa-foot-row">
                       <MessageActions text={copyText} onReply={reply} />
@@ -768,8 +883,14 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
             {atts.length > 0 && (
               <div className="flex flex-wrap gap-2 mt-2">
                 {atts.map(att =>
-                  att.mime_type.startsWith('image/') ? (
-                    <a key={att.id} href={`/api/conversations/${message.conversation_id}/attachments/${att.id}/content`} target="_blank" rel="noreferrer">
+                  isVideoAtt(att) ? (
+                    <VideoAttachment key={att.id} conversationId={message.conversation_id} att={att} />
+                  ) : att.mime_type.startsWith('image/') ? (
+                    <a key={att.id} href={`/api/conversations/${message.conversation_id}/attachments/${att.id}/content`} target="_blank" rel="noreferrer"
+                      onClick={e => {
+                        if (!panel || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                        e.preventDefault(); panel.openImage(`/api/conversations/${message.conversation_id}/attachments/${att.id}/content`, att.original_name);
+                      }}>
                       <img
                         src={`/api/conversations/${message.conversation_id}/attachments/${att.id}/content`}
                         alt={att.original_name}
@@ -806,7 +927,8 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
               />
               <BubbleTime iso={message.created_at} />
             </div>
-            {otherAccount && <p className="shared-acc">{tShared('onAccountOf', { name: otherAccount })}</p>}
+            {askedLabel && <p className="shared-acc">{tTeam('askedBy', { name: askedLabel })}</p>}
+            {ownToolsLine && <p className="shared-acc own-tools" title={ownToolsLine.title}>{ownToolsLine.agent ? <AtIcon /> : <PlugIcon />}<span>{ownToolsLine.text}</span></p>}
           </div>
         )}
       </div>
@@ -851,7 +973,7 @@ export function StreamingBubble({ text, typing }: { text: string; typing?: boole
           {has ? (
             <div className="prose prose-sm prose-invert max-w-none stream-prose">
               <ChoiceLiveCtx.Provider value={text}>
-                <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]} rehypePlugins={[rehypeHighlight]} components={mdComponents}>
+                <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks, remarkSecret]} rehypePlugins={[rehypeHighlight]} components={mdComponents}>
                   {text}
                 </ReactMarkdown>
               </ChoiceLiveCtx.Provider>
@@ -864,3 +986,7 @@ export function StreamingBubble({ text, typing }: { text: string; typing?: boole
     </div>
   );
 }
+
+const ownIconProps = { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true } as const;
+function PlugIcon() { return <svg {...ownIconProps}><path d="M12 22v-5" /><path d="M9 8V2" /><path d="M15 8V2" /><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" /></svg>; }
+function AtIcon() { return <svg {...ownIconProps}><circle cx="12" cy="12" r="4" /><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" /></svg>; }

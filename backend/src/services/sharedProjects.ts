@@ -131,22 +131,27 @@ export async function setMemberColor(projectId: string, userId: string, color: s
   else await query('UPDATE project_members SET color = $3 WHERE project_id = $1 AND user_id = $2', [projectId, userId, color]);
 }
 
-export interface ConvAccess { conversationId: string; ownerId: string; projectId: string | null; projectOwnerId: string | null; shared: boolean }
+/** Teams v3: a chat in a restricted team project exists only for the selected members (not in lists, search, API). SQL for conversation alias `c` and a user parameter. */
+export const tpVisibleSql = (c: string, user: string) =>
+  `(${c}.team_project_id IS NULL OR NOT EXISTS (SELECT 1 FROM team_projects tp WHERE tp.id = ${c}.team_project_id AND tp.restricted AND NOT EXISTS (SELECT 1 FROM team_project_members tpm WHERE tpm.tp_id = tp.id AND tpm.user_id = ${user}::uuid)))`;
+
+export interface ConvAccess { conversationId: string; ownerId: string; projectId: string | null; teamProjectId: string | null; projectOwnerId: string | null; shared: boolean }
 
 /** Rights on a conversation: own loose chat, or any chat of a project the user owns or is a member of. null = no access. */
 export async function convAccess(convId: string, userId: string): Promise<ConvAccess | null> {
-  const r = await query<{ id: string; user_id: string; project_id: string | null; powner: string | null; members: number; gid: number | null }>(
-    `SELECT c.id, c.user_id, c.project_id, p.user_id AS powner, p.gid,
+  const r = await query<{ id: string; user_id: string; project_id: string | null; powner: string | null; members: number; gid: number | null; team_project_id: string | null }>(
+    `SELECT c.id, c.user_id, c.project_id, c.team_project_id, p.user_id AS powner, p.gid,
             (SELECT count(*)::int FROM project_members pm WHERE pm.project_id = p.id) AS members
      FROM conversations c LEFT JOIN projects p ON p.id = c.project_id
      WHERE c.id = $1 AND c.status != 'deleted'
        AND ((c.project_id IS NULL AND c.user_id = $2)
          OR p.user_id = $2
-         OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = c.project_id AND pm.user_id = $2))`,
+         OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = c.project_id AND pm.user_id = $2))
+       AND ${tpVisibleSql('c', '$2')}`,
     [convId, userId]);
   const x = r.rows[0];
   if (!x) return null;
-  return { conversationId: x.id, ownerId: x.user_id, projectId: x.project_id, projectOwnerId: x.powner, shared: (x.members ?? 0) > 0 || x.gid != null };
+  return { conversationId: x.id, ownerId: x.user_id, projectId: x.project_id, teamProjectId: x.team_project_id, projectOwnerId: x.powner, shared: (x.members ?? 0) > 0 || x.gid != null };
 }
 
 export interface ProjectAccess { id: string; name: string; instructions: string; ownerId: string; gid: number | null; shared: boolean; isOwner: boolean }
@@ -191,9 +196,33 @@ export async function ensureProjectGid(projectId: string): Promise<number> {
 }
 
 /** Tell the open apps of every member (the client filters on memberIds). */
+/** The members who may see a team project (everyone of the team when it is not restricted). */
+export async function tpMemberIds(projectId: string, tpId: string | null | undefined): Promise<string[]> {
+  const all = await projectMemberIds(projectId);
+  if (!tpId) return all;
+  const tp = (await query<{ restricted: boolean }>('SELECT restricted FROM team_projects WHERE id = $1', [tpId])).rows[0];
+  if (!tp?.restricted) return all;
+  const sel = new Set((await query<{ user_id: string }>('SELECT user_id FROM team_project_members WHERE tp_id = $1', [tpId])).rows.map((x) => x.user_id));
+  return all.filter((id) => sel.has(id));
+}
+
+/** The team project a request refers to (?tp=): null = the team itself. Returns false when it does not exist or the user may not see it (restricted). */
+export async function resolveTp(teamId: string, tp: unknown, userId: string): Promise<{ ok: boolean; tp: string | null }> {
+  if (tp == null || tp === '') return { ok: true, tp: null };
+  if (typeof tp !== 'string' || !/^[0-9a-f-]{36}$/i.test(tp)) return { ok: false, tp: null };
+  const r = await query(
+    `SELECT 1 FROM team_projects t WHERE t.id = $1 AND t.team_id = $2
+       AND (NOT t.restricted OR EXISTS (SELECT 1 FROM team_project_members m WHERE m.tp_id = t.id AND m.user_id = $3))`, [tp, teamId, userId]);
+  return { ok: !!r.rowCount, tp: r.rowCount ? tp : null };
+}
+
 export async function notifyMembers(projectId: string, payload: Record<string, unknown>): Promise<void> {
   try {
-    broadcastSse('conversation-update', { ...payload, projectId, memberIds: await projectMemberIds(projectId) });
+    let memberIds = await projectMemberIds(projectId);
+    const cid = typeof payload.conversationId === 'string' && /^[0-9a-f-]{36}$/i.test(payload.conversationId) ? payload.conversationId : null;
+    const tpId = (payload.teamProjectId as string | undefined) ?? (cid ? (await query<{ t: string | null }>('SELECT team_project_id AS t FROM conversations WHERE id = $1', [cid])).rows[0]?.t : null);
+    if (tpId) memberIds = await tpMemberIds(projectId, tpId);
+    broadcastSse('conversation-update', { ...payload, projectId, memberIds });
   } catch (e) { console.error('[shared] notify failed:', (e as Error).message); }
 }
 
@@ -231,11 +260,16 @@ export async function projectAgentRows(projectId: string, actorId: string): Prom
 }
 
 /** Agent ids the asker may use in this project (in the project and allowed for him). */
-export async function allowedAgentIds(projectId: string, userId: string): Promise<string[]> {
+export async function allowedAgentIds(projectId: string, userId: string, tp: string | null = null): Promise<string[]> {
   const r = await query<{ agent_id: string }>(
     `SELECT pa.agent_id FROM project_agents pa JOIN agents a ON a.id = pa.agent_id AND a.is_active
-     WHERE pa.project_id = $1 AND pa.enabled AND EXISTS (SELECT 1 FROM project_agent_users pu WHERE pu.project_id = pa.project_id AND pu.agent_id = pa.agent_id AND pu.user_id = $2)`,
-    [projectId, userId]);
+     WHERE pa.project_id = $1 AND pa.enabled AND EXISTS (SELECT 1 FROM project_agent_users pu WHERE pu.project_id = pa.project_id AND pu.agent_id = pa.agent_id AND pu.user_id = $2)
+       AND NOT EXISTS (SELECT 1 FROM team_project_links l WHERE l.tp_id = $3::uuid AND l.kind = 'agent' AND l.ref_id = pa.agent_id AND l.state = 'off')
+     UNION
+     -- Teams v3: own agents added to a team project (for everyone who may see the project)
+     SELECT l.ref_id AS agent_id FROM team_project_links l JOIN agents a ON a.id = l.ref_id AND a.is_active
+     WHERE l.tp_id = $3::uuid AND l.kind = 'agent' AND l.state = 'on'`,
+    [projectId, userId, tp]);
   return r.rows.map((x) => x.agent_id);
 }
 
@@ -266,8 +300,10 @@ export async function grantAgentsToMember(projectId: string, userId: string): Pr
 }
 
 /** Agents of this run as full rows for the --agents file; the knowledge of an agent stays with the member who owns it. */
-export async function projectRunAgents(projectId: string, userId: string): Promise<import('./agents').Agent[]> {
-  const ids = await allowedAgentIds(projectId, userId);
+export async function projectRunAgents(projectId: string, userId: string, tp: string | null = null, withOwn = false): Promise<import('./agents').Agent[]> {
+  const ids = await allowedAgentIds(projectId, userId, tp);
+  // "Mijn tools in Teams-chats": the asker's own active agents too (only his: a.user_id = asker)
+  if (withOwn) ids.push(...(await import('./teamTools').then((m) => m.ownAgentIds(userId))).filter((i) => !ids.includes(i)));
   if (!ids.length) return [];
   const r = await query<import('./agents').Agent>(
     `SELECT a.id, a.name, a.slug, a.description, a.prompt, a.model, a.avatar, a.color, a.created_at, a.soul, a.character, a.tone, a.emotion, a.visibility,
@@ -310,7 +346,7 @@ export async function logProjectEvent(projectId: string, userId: string | null, 
 export async function listProjectEvents(projectId: string, before?: number, limit = 30): Promise<{ events: ProjectEventRow[]; next: string | null }> {
   const lim = Math.min(Math.max(limit, 1), 100);
   const r = await query<ProjectEventRow>(
-    `SELECT e.id::text, e.user_id, COALESCE(u.name, u.email) AS user_name, CASE WHEN length(u.avatar) < 60000 THEN u.avatar END AS user_avatar, e.action, e.target, e.details, e.created_at
+    `SELECT e.id::text, e.user_id, COALESCE(u.name, u.email) AS user_name, CASE WHEN length(u.avatar) < 3000000 THEN u.avatar END AS user_avatar, e.action, e.target, e.details, e.created_at
      FROM project_events e LEFT JOIN users u ON u.id = e.user_id
      WHERE e.project_id = $1 AND ($2::bigint IS NULL OR e.id < $2) ORDER BY e.id DESC LIMIT $3`, [projectId, before ?? null, lim + 1]);
   const rows = r.rows.slice(0, lim);
@@ -341,66 +377,121 @@ export async function leaveProject(projectId: string, targetId: string): Promise
 }
 
 // ── Project memory: in the database, editable by all members; a project run gets only this ──
-export interface ProjectMemoryRow { id: string; content: string; topic: string; pinned: boolean; added_by: string | null; added_by_name: string | null; added_via: string; source_conversation_id: string | null; updated_at: string }
+export type MemoryKind = 'fact' | 'werkwijze' | 'klant';
+export const MEMORY_KINDS: MemoryKind[] = ['fact', 'werkwijze', 'klant'];
+/** kind of a memory item: explicit, else from the topic (klant, werkwijze), else fact */
+const kindOf = (kind: string | undefined, topic: string | undefined): MemoryKind => (kind && (MEMORY_KINDS as string[]).includes(kind) ? kind as MemoryKind : topic && /^klant/.test(topic.toLowerCase()) ? 'klant' : topic && /^werkwijze/.test(topic.toLowerCase()) ? 'werkwijze' : 'fact');
+export interface ProjectMemoryRow { kind: MemoryKind; id: string; content: string; topic: string; pinned: boolean; added_by: string | null; added_by_name: string | null; added_via: string; source_conversation_id: string | null; updated_at: string }
 const normTopic = (t: string) => t.trim().toLowerCase().replace(/[^a-z0-9à-ü_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'algemeen';
-const MCOLS = `m.id, m.content, m.topic, m.pinned, m.added_by, COALESCE(u.name, u.email) AS added_by_name, m.added_via, m.source_conversation_id, m.updated_at`;
+const MCOLS = `m.kind, m.id, m.content, m.topic, m.pinned, m.added_by, COALESCE(u.name, u.email) AS added_by_name, m.added_via, m.source_conversation_id, m.updated_at`;
 
 /** geheugen.md in the project dir follows every change in the database (services/projectMemoryFile.ts). */
 function fileSync(projectId: string): void {
   void import('./projectMemoryFile').then((m) => m.syncProjectMemory(projectId)).catch((e) => console.error('[memory-file] sync failed:', (e as Error).message));
 }
 
-export async function listProjectMemory(projectId: string, q = '', limit = 200): Promise<ProjectMemoryRow[]> {
+/**
+ * Teams v3: a team project (tp) sees the memory of its team (tp_id IS NULL) plus its own; the team sees nothing of a project, projects see nothing of each other.
+ * tp = null/undefined: team scope. SQL fragments on column `col` with the tp id as parameter $n.
+ */
+export const tpOwn = (col: string, n: number) => `${col} IS NOT DISTINCT FROM $${n}::uuid`;
+export const tpReadSql = (col: string, n: number, tp: string | null | undefined) =>
+  tp ? `(${col} IS NULL OR ${col} = $${n}::uuid)` : `(${col} IS NULL AND $${n}::uuid IS NULL)`;
+
+export async function listProjectMemory(projectId: string, q = '', limit = 200, tp: string | null = null): Promise<ProjectMemoryRow[]> {
   const words = q.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu)?.slice(0, 12) ?? [];
-  const where = words.length ? 'AND (' + words.map((_, i) => `(lower(m.content) LIKE $${i + 3} OR m.topic LIKE $${i + 3})`).join(' OR ') + ')' : '';
+  const where = words.length ? 'AND (' + words.map((_, i) => `(lower(m.content) LIKE $${i + 4} OR m.topic LIKE $${i + 4})`).join(' OR ') + ')' : '';
   return (await query<ProjectMemoryRow>(
-    `SELECT ${MCOLS} FROM project_memory m LEFT JOIN users u ON u.id = m.added_by WHERE m.project_id = $1 ${where}
-     ORDER BY m.pinned DESC, m.updated_at DESC LIMIT $2`, [projectId, limit, ...words.map((w) => `%${w}%`)])).rows;
+    `SELECT ${MCOLS} FROM project_memory m LEFT JOIN users u ON u.id = m.added_by WHERE m.project_id = $1 AND ${tpReadSql('m.tp_id', 3, tp)} ${where}
+     ORDER BY m.pinned DESC, m.updated_at DESC LIMIT $2`, [projectId, limit, tp, ...words.map((w) => `%${w}%`)])).rows;
 }
 
-export async function addProjectMemory(projectId: string, b: { content: string; topic?: string; pinned?: boolean }, by: { userId: string; via: 'person' | 'claude'; conversationId?: string | null }): Promise<string> {
-  const dup = await query<{ id: string }>('SELECT id FROM project_memory WHERE project_id = $1 AND lower(content) = lower($2)', [projectId, b.content]);
+export async function addProjectMemory(projectId: string, b: { content: string; topic?: string; pinned?: boolean; kind?: string }, by: { userId: string; via: 'person' | 'claude'; conversationId?: string | null }, tp: string | null = null): Promise<string> {
+  const dup = await query<{ id: string }>(`SELECT id FROM project_memory WHERE project_id = $1 AND lower(content) = lower($2) AND ${tpOwn('tp_id', 3)}`, [projectId, b.content, tp]);
   if (dup.rows[0]) return dup.rows[0].id;
   const r = await query<{ id: string }>(
-    `INSERT INTO project_memory (project_id, content, topic, pinned, added_by, added_via, source_conversation_id) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-    [projectId, b.content, normTopic(b.topic ?? 'algemeen'), !!b.pinned, by.userId, by.via, by.conversationId ?? null]);
+    `INSERT INTO project_memory (project_id, content, topic, pinned, added_by, added_via, source_conversation_id, kind, tp_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+    [projectId, b.content, normTopic(b.topic ?? 'algemeen'), !!b.pinned, by.userId, by.via, by.conversationId ?? null, kindOf(b.kind, b.topic), tp]);
   fileSync(projectId);
   return r.rows[0].id;
 }
 
-export async function updateProjectMemory(projectId: string, id: string, b: { content?: string; topic?: string; pinned?: boolean }): Promise<boolean> {
+export async function updateProjectMemory(projectId: string, id: string, b: { content?: string; topic?: string; pinned?: boolean; kind?: string }, tp: string | null = null): Promise<boolean> {
   const r = await query(
-    `UPDATE project_memory SET content = COALESCE($3, content), topic = COALESCE($4, topic), pinned = COALESCE($5, pinned), updated_at = now() WHERE project_id = $1 AND id = $2`,
-    [projectId, id, b.content ?? null, b.topic ? normTopic(b.topic) : null, b.pinned ?? null]);
+    `UPDATE project_memory SET content = COALESCE($3, content), topic = COALESCE($4, topic), pinned = COALESCE($5, pinned), kind = COALESCE($6, kind), updated_at = now() WHERE project_id = $1 AND id = $2 AND ${tpOwn('tp_id', 7)}`,
+    [projectId, id, b.content ?? null, b.topic ? normTopic(b.topic) : null, b.pinned ?? null, b.kind && (MEMORY_KINDS as string[]).includes(b.kind) ? b.kind : null, tp]);
   fileSync(projectId);
   return (r.rowCount ?? 0) > 0;
 }
 
-export async function deleteProjectMemory(projectId: string, id: string): Promise<boolean> {
-  const ok = ((await query('DELETE FROM project_memory WHERE project_id = $1 AND id = $2', [projectId, id])).rowCount ?? 0) > 0;
+export async function deleteProjectMemory(projectId: string, id: string, tp: string | null = null): Promise<boolean> {
+  const ok = ((await query(`DELETE FROM project_memory WHERE project_id = $1 AND id = $2 AND ${tpOwn('tp_id', 3)}`, [projectId, id, tp])).rowCount ?? 0) > 0;
   fileSync(projectId);
   return ok;
 }
 
 /** CLAUDE.md core: pinned plus the newest, and the topic list. */
-export async function projectMemoryCore(projectId: string): Promise<{ core: Array<{ id: string; topic: string; content: string; pinned: boolean }>; topics: Array<{ topic: string; count: number }>; total: number }> {
-  const core = (await query<{ id: string; topic: string; content: string; pinned: boolean }>(
-    'SELECT id, topic, content, pinned FROM project_memory WHERE project_id = $1 ORDER BY pinned DESC, updated_at DESC LIMIT 15', [projectId])).rows;
-  const topics = (await query<{ topic: string; count: number }>('SELECT topic, count(*)::int AS count FROM project_memory WHERE project_id = $1 GROUP BY topic ORDER BY 2 DESC', [projectId])).rows;
+export async function projectMemoryCore(projectId: string, tp: string | null = null): Promise<{ core: Array<{ id: string; kind: MemoryKind; topic: string; content: string; pinned: boolean }>; topics: Array<{ topic: string; count: number }>; total: number }> {
+  const core = (await query<{ id: string; kind: MemoryKind; topic: string; content: string; pinned: boolean }>(
+    `SELECT id, kind, topic, content, pinned FROM project_memory WHERE project_id = $1 AND ${tpReadSql('tp_id', 2, tp)} ORDER BY pinned DESC, updated_at DESC LIMIT 15`, [projectId, tp])).rows;
+  const topics = (await query<{ topic: string; count: number }>(`SELECT topic, count(*)::int AS count FROM project_memory WHERE project_id = $1 AND ${tpReadSql('tp_id', 2, tp)} GROUP BY topic ORDER BY 2 DESC`, [projectId, tp])).rows;
   return { core, topics, total: topics.reduce((n, t) => n + t.count, 0) };
 }
 
 // ── Token of a project run: only valid for this project's memory (and render), never for personal memory, history or tasks ──
-const PTOKEN_TTL_SEC = 12 * 3600;
-export async function issueProjectToken(userId: string, projectId: string, conversationId: string): Promise<string> {
+const PTOKEN_TTL_SEC = 24 * 3600;
+export async function issueProjectToken(userId: string, projectId: string, conversationId: string, tpId: string | null = null): Promise<string> {
   const token = randomBytes(24).toString('base64url');
-  await redis.set(`memory:project:${token}`, JSON.stringify({ userId, projectId, conversationId }), 'EX', PTOKEN_TTL_SEC);
+  await redis.set(`memory:project:${token}`, JSON.stringify({ userId, projectId, conversationId, tpId }), 'EX', PTOKEN_TTL_SEC);
   return token;
 }
 
-export async function scopeForProjectToken(token: string): Promise<{ userId: string; projectId: string; conversationId: string } | null> {
+export async function scopeForProjectToken(token: string): Promise<{ userId: string; projectId: string; conversationId: string; tpId?: string | null } | null> {
   if (!token || token.length > 100) return null;
-  const v = await redis.get(`memory:project:${token}`);
+  const v = await redis.getex(`memory:project:${token}`, "EX", PTOKEN_TTL_SEC);
   if (!v) return null;
   try { return JSON.parse(v); } catch { return null; }
+}
+
+// ── Search in the memories of the other team members: only team-related facts, never personal ones ──
+export interface MemberMemoryHit { id: string; topic: string; content: string; member: string }
+/** topics that are team knowledge by themselves (klant, klant-<naam>, project, afspraak, technisch) */
+const TEAM_TOPIC_RE = /^(klant(-.*)?|project|afspraak|technisch)$/;
+/** topics that never leave the person, whatever the tags say */
+const PRIVATE_TOPIC_RE = /^(user|feedback|contact|prive|persoonlijk|privé)(-.*)?$/;
+/** content or tags that make a fact personal or secret, even under a team topic */
+const PRIVATE_TEXT_RE = /wachtwoord|password|passwd|secret|token|api[-_ ]?key|\biban\b|\bbsn\b|priv[eé]|persoonlijk|\bmijn (ziekte|salaris|gezin|vakantie)/i;
+
+/** Pure filter, exported for tests: may a member fact be shown to the team? teamTag = normalised team name (a tag that points at the team). */
+export function memberFactVisible(m: { topic: string; tags: string; content: string }, teamTag: string): boolean {
+  const topic = m.topic.trim().toLowerCase();
+  if (PRIVATE_TOPIC_RE.test(topic)) return false;
+  if (PRIVATE_TEXT_RE.test(m.tags) || PRIVATE_TEXT_RE.test(m.content)) return false;
+  if (TEAM_TOPIC_RE.test(topic)) return true;
+  const tags = m.tags.toLowerCase().split(/[\s,;]+/).filter(Boolean);
+  return teamTag.length >= 3 && tags.some((t) => t === teamTag || t === `team-${teamTag}`);
+}
+
+/**
+ * Read-only search in the personal memories of the members of this team (or of the restricted team project of the run).
+ * Only members of this team are searched; the caller must already be a verified member (project token). Never writes, never touches use_count.
+ */
+export async function searchMemberMemories(projectId: string, tpId: string | null, q: string, limit: number): Promise<MemberMemoryHit[]> {
+  const ids = await tpMemberIds(projectId, tpId);
+  if (!ids.length) return [];
+  const names = new Map((await projectMembers(projectId)).map((m) => [m.id, m.name]));
+  const pname = (await query<{ name: string }>('SELECT name FROM projects WHERE id = $1', [projectId])).rows[0]?.name ?? '';
+  const teamTag = pname.trim().toLowerCase().replace(/[^a-z0-9à-ü_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  const words = q.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu)?.slice(0, 12) ?? [];
+  const cols = 'user_id, id, topic, content, tags';
+  type Row = { user_id: string; id: string; topic: string; content: string; tags: string };
+  let rows: Row[];
+  if (!words.length) {
+    rows = (await query<Row>(`SELECT ${cols} FROM user_memories WHERE user_id = ANY($1::uuid[]) AND merged_into IS NULL AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 200`, [ids])).rows;
+  } else {
+    const tsq = words.map((w) => `${w}:*`).join(' | ');
+    rows = (await query<Row>(`SELECT ${cols} FROM user_memories, to_tsquery('dutch', $2) q WHERE user_id = ANY($1::uuid[]) AND merged_into IS NULL AND tsv @@ q ORDER BY ts_rank(tsv, q) DESC LIMIT 200`, [ids, tsq])).rows;
+    if (!rows.length) rows = (await query<Row>(`SELECT ${cols} FROM user_memories WHERE user_id = ANY($1::uuid[]) AND merged_into IS NULL AND (content ILIKE $2 OR tags ILIKE $2 OR topic ILIKE $2) LIMIT 200`, [ids, `%${q.trim().slice(0, 100)}%`])).rows;
+  }
+  return rows.filter((r) => memberFactVisible(r, teamTag)).slice(0, limit).map((r) => ({ id: r.id, topic: r.topic, content: r.content, member: names.get(r.user_id) ?? 'lid' }));
 }

@@ -5,6 +5,7 @@
  * Claude never sees a Microsoft token: it gets a per-run token for the loopback proxy in routes/outlook.ts.
  * Read, search, move, flag, drafts; sending only when the owner switched it on (config.send_enabled), within the daily limit. No delete.
  */
+import { dlTrack, dlFinish } from './deviceLoginRegistry';
 import { randomBytes } from 'crypto';
 import { query } from '../db';
 import { redis } from '../redis';
@@ -17,7 +18,7 @@ const SEND_SCOPES = `${READ_SCOPES} https://graph.microsoft.com/Mail.Send`;
 const scopesFor = (cred: { send?: boolean }) => (cred.send ? SEND_SCOPES : READ_SCOPES);
 export const SEND_LIMIT_DEFAULT = 20;
 export const SEND_LIMIT_MAX = 200;
-const TOKEN_TTL_SEC = 6 * 3600;
+const TOKEN_TTL_SEC = 24 * 3600;
 const loginBase = () => `${process.env.M365_LOGIN_BASE ?? 'https://login.microsoftonline.com'}/consumers/oauth2/v2.0`;
 export const graphBase = () => process.env.M365_GRAPH_BASE ?? 'https://graph.microsoft.com';
 
@@ -70,6 +71,7 @@ export async function startOutlookLogin(userId: string): Promise<OutlookLogin> {
   };
   const state: Pending = { status: 'pending', login };
   pending.set(userId, state);
+  dlTrack(login.userCode);
   const interval = Number(d.interval ?? 5) * 1000;
   void (async () => {
     while (pending.get(userId) === state && Date.now() < Date.parse(login.expiresAt)) {
@@ -78,19 +80,19 @@ export async function startOutlookLogin(userId: string): Promise<OutlookLogin> {
         grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: M365_CLIENT_ID, device_code: String(d.device_code),
       }).catch(() => ({ error: 'network' }) as Record<string, unknown>);
       if (t.access_token) {
-        try { state.account = await saveAccount(userId, t); state.status = 'done'; }
-        catch (err) { state.status = 'error'; state.message = (err as Error).message; }
+        try { state.account = await saveAccount(userId, t); state.status = 'done'; dlFinish(login.userCode, true); }
+        catch (err) { state.status = 'error'; dlFinish(login.userCode, false); state.message = (err as Error).message; }
         return;
       }
       if (t.error && !['authorization_pending', 'slow_down', 'network'].includes(String(t.error))) {
-        state.status = 'error';
+        state.status = 'error'; dlFinish(login.userCode, false);
         const desc = String(t.error_description ?? t.error).split('\n')[0];
         state.message = /AADSTS50020|AADSTS500200|personal|consumer/i.test(desc)
           ? 'Dit is geen persoonlijk Microsoft-account. Koppel werk- of schoolaccounts als Microsoft 365-tenant.' : desc;
         return;
       }
     }
-    if (state.status === 'pending') { state.status = 'error'; state.message = 'De code is verlopen. Probeer het opnieuw.'; }
+    if (state.status === 'pending') { state.status = 'error'; dlFinish(login.userCode, false); state.message = 'De code is verlopen. Probeer het opnieuw.'; }
   })();
   return login;
 }
@@ -128,7 +130,7 @@ export async function issueOutlookToken(userId: string, connectorId: string): Pr
 }
 export async function outlookForToken(token: string): Promise<{ userId: string; connectorId: string } | null> {
   if (!token || token.length < 20 || token.length > 100) return null;
-  const v = await redis.get(tokenKey(token));
+  const v = await redis.getex(tokenKey(token), "EX", TOKEN_TTL_SEC);
   if (!v) return null;
   try { return JSON.parse(v) as { userId: string; connectorId: string }; } catch { return null; }
 }

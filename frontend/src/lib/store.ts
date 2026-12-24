@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { User, Conversation, Message, Project } from '@/types';
+import type { User, Conversation, Message, Project, Team } from '@/types';
 
 interface AuthStore {
   user: User | null;
@@ -18,8 +18,29 @@ export const useAuthStore = create<AuthStore>()(
 );
 
 interface ChatStore {
+  releaseUnread: number;
+  setReleaseUnread: (n: number) => void;
   projects: Project[];
   setProjects: (projects: Project[]) => void;
+  /** teams (a project with channels and roles) and unread @mentions for the rail badge */
+  teams: Team[];
+  teamMentions: number;
+  /** unread conversations (server): total for the rail and the app icon, per project for the folder badge */
+  unreadTotal: number;
+  unreadProjects: Record<string, number>;
+  /** unread automatic conversations (badge on the Automatisch tab) */
+  unreadAuto: number;
+  /** tab of the chat list */
+  listSub: 'chats' | 'auto' | 'archive';
+  setListSub: (t: 'chats' | 'auto' | 'archive') => void;
+  /** false until the first list answer: the app icon is not touched before that */
+  unreadReady: boolean;
+  /** part of unreadTotal that sits in Teams chats (shown on the Teams icon, not on Chats) */
+  unreadTeams: number;
+  /** part of unreadTotal that is the admin chat (bell on): shown on the Admin-chat item, not on Chats */
+  unreadAdmin: number;
+  setUnread: (total: number, projects: Record<string, number>, auto?: number, teams?: number, admin?: number) => void;
+  setTeams: (teams: Team[], mentions: number) => void;
   /** which tab and which project the list shows (survives leaving the list on phones) */
   listTab: 'chats' | 'projects';
   openProjectId: string | null;
@@ -57,12 +78,26 @@ interface ChatStore {
 }
 
 export const useChatStore = create<ChatStore>((set) => ({
+  releaseUnread: 0,
+  setReleaseUnread: (releaseUnread) => set({ releaseUnread }),
   projects: [],
   setProjects: (projects) => set({ projects }),
+  teams: [],
+  teamMentions: 0,
+  unreadTeams: 0,
+  setTeams: (teams, teamMentions) => set({ teams, teamMentions }),
   listTab: 'chats',
   openProjectId: null,
   setListView: (listTab, openProjectId = null) => set({ listTab, openProjectId }),
   conversations: [],
+  unreadTotal: 0,
+  unreadProjects: {},
+  unreadAuto: 0,
+  unreadAdmin: 0,
+  listSub: 'chats',
+  setListSub: (listSub) => set({ listSub }),
+  unreadReady: false,
+  setUnread: (unreadTotal, unreadProjects, unreadAuto, unreadTeams, unreadAdmin) => set((s) => ({ unreadTotal, unreadAdmin: unreadAdmin ?? s.unreadAdmin, unreadProjects, unreadAuto: unreadAuto ?? s.unreadAuto, unreadTeams: unreadTeams ?? s.unreadTeams, unreadReady: true })),
   activeConversationId: null,
   messages: {},
   streamingMessage: '',
@@ -104,6 +139,12 @@ export const useChatStore = create<ChatStore>((set) => ({
   setMessages: (conversationId, messages) =>
     set((state) => {
       const cur = state.messages[conversationId];
+      // A refresh brings only the last page: keep the older messages that were loaded earlier
+      if (cur?.length && messages.length && !messages[0].id.startsWith('temp-')) {
+        const t0 = new Date(messages[0].created_at).getTime();
+        const older = cur.filter((m) => !m.id.startsWith('temp-') && new Date(m.created_at).getTime() < t0);
+        if (older.length) messages = [...older, ...messages];
+      }
       const same = cur && cur.length === messages.length && cur.every((m, i) => {
         const n = messages[i];
         return m.id === n.id && m.content === n.content && m.role === n.role

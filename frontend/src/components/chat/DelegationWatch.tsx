@@ -33,7 +33,7 @@ export function DelegationWatch({ conversationId, onRun, onQueue }: {
 
   const load = useCallback(async () => {
     try {
-      const r = await convApi.get(conversationId);
+      const r = await convApi.get(conversationId, { all: true });
       // the handed-over task itself is the card's title; the workplace starts with what the agent did
       setMessages((r.messages ?? []).filter((m, i) => !(i === 0 && m.role === 'user' && m.metadata?.auto === 'delegation')));
     } catch { setMessages((m) => m ?? []); }

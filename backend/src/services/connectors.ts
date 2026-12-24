@@ -12,7 +12,7 @@ interface TestResult {
   message: string;
 }
 
-type ConnectorType = 'git' | 'github' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'm365app';
+type ConnectorType = 'git' | 'github' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'agenthub' | 'm365app' | 'api';
 
 /** GitHub token: who is it, and may it run Actions (checked on the first repo it can see). */
 async function testGithub(credentials: Record<string, unknown>): Promise<TestResult> {
@@ -76,8 +76,12 @@ export async function testConnector(
         return await (await import('./outlook')).testOutlook(credentials);
       case 'm365app':
         return await (await import('./m365app')).testM365app(config, credentials);
+      case 'agenthub':
+        return await (await import('./agenthub')).testAgentHub(config, credentials);
       case 'gripp':
         return await (await import('./gripp')).testGripp(config, credentials);
+      case 'api':
+        return await (await import('./apiConn')).testApi(config, credentials);
       case 'ninjaone':
         return await (await import('./ninjaone')).testNinja(config, credentials);
       case 'google-search-console':

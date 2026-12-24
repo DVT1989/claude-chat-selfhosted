@@ -69,6 +69,18 @@ export function PfHead({ title, desc, children, two }: { title?: string; desc?: 
   );
 }
 
+/** Lege toestand (hergebruikt .tm-soon): icoon, titel, uitleg en optioneel een knop of link. */
+export function EmptyState({ icon, title, desc, children }: { icon: ReactNode; title: string; desc?: string; children?: ReactNode }) {
+  return (
+    <div className="tm-soon" role="status">
+      <span className="tm-soon-ico" aria-hidden>{icon}</span>
+      <p className="tm-soon-t">{title}</p>
+      {desc && <p className="tm-soon-d">{desc}</p>}
+      {children}
+    </div>
+  );
+}
+
 /** Copy to clipboard with 1.5 s "Gekopieerd" feedback. */
 export function CopyButton({ value, label = 'Kopieer', className = 'pf-btn' }: { value: string; label?: string; className?: string }) {
   const [done, setDone] = useState(false);

@@ -11,8 +11,8 @@ import { getHistoryContent, FILE_KINDS, FILE_MAX, FileKind, Editor, getFiles, pu
 export const userFilesRouter = Router();
 
 const kindOf = (k: unknown): FileKind => {
-  const kind = k === 'user' || k === 'user_md' ? 'user_md' : k === 'soul' || k === 'soul_md' ? 'soul_md' : null;
-  if (!kind || !FILE_KINDS.includes(kind)) throw new AppError(404, 'Onbekend bestand (gebruik user of soul)');
+  const kind = k === 'user' || k === 'user_md' ? 'user_md' : k === 'soul' || k === 'soul_md' ? 'soul_md' : k === 'style' || k === 'style_md' ? 'style_md' : null;
+  if (!kind || !FILE_KINDS.includes(kind)) throw new AppError(404, 'Onbekend bestand (gebruik user, soul of style)');
   return kind;
 };
 const putSchema = z.object({ content: z.string().max(20000), expectedVersion: z.number().int().min(0) }).strict();
@@ -60,7 +60,8 @@ app.get('/admin/users', requireAdmin, async (_req, res, next) => {
   try {
     const r = await query(`SELECT u.id, u.name, u.email, u.role,
       COALESCE(max(f.version) FILTER (WHERE f.kind = 'user_md'), 0) AS user_version,
-      COALESCE(max(f.version) FILTER (WHERE f.kind = 'soul_md'), 0) AS soul_version
+      COALESCE(max(f.version) FILTER (WHERE f.kind = 'soul_md'), 0) AS soul_version,
+      COALESCE(max(f.version) FILTER (WHERE f.kind = 'style_md'), 0) AS style_version
       FROM users u LEFT JOIN user_files f ON f.user_id = u.id WHERE u.is_active = true GROUP BY u.id ORDER BY u.name`);
     res.json({ users: r.rows });
   } catch (e) { next(e); }
@@ -88,7 +89,7 @@ app.post('/admin/:userId/files/:kind/revert', requireAdmin, async (req, res, nex
     const id = uid(req.params.userId), kind = kindOf(req.params.kind), version = revSchema.parse(req.body).version;
     const out = await revertFile(id, kind, version, 'admin');
     await auditLog(req.user!.userId, 'user_files.admin_revert', 'user', id, req.ip ?? '', { kind, version });
-    void sendPushToUser(id, { title: 'Mijn Claude aangepast', body: `Een beheerder heeft je ${kind === 'user_md' ? 'USER.md' : 'SOUL.md'} teruggezet naar versie ${version}.`, url: '/settings/mijn-claude', tag: 'userfiles-admin' }).catch(() => undefined);
+    void sendPushToUser(id, { title: 'Mijn Claude aangepast', body: `Een beheerder heeft je ${kind === 'user_md' ? 'USER.md' : kind === 'soul_md' ? 'SOUL.md' : 'Antwoordstijl'} teruggezet naar versie ${version}.`, url: '/settings/mijn-claude', tag: 'userfiles-admin' }).catch(() => undefined);
     res.json(out);
   } catch (e) { next(e); }
 });

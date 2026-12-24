@@ -224,14 +224,14 @@ function Terminal({ d, preset }: { d: Device; preset: TermPreset | null }) {
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex rounded-lg border border-(--border) overflow-hidden text-xs">
           {(['cmd', 'claude'] as const).map((m) => (
-            <button key={m} onClick={() => setMode(m)} className={clsx('px-3 py-1.5', mode === m ? 'bg-(--accent-strong) text-white' : 'text-(--muted) hover:text-(--text)')}>
+            <button key={m} onClick={() => setMode(m)} className={clsx('px-3 py-1.5', mode === m ? 'sel-on' : 'text-(--muted) hover:text-(--text)')}>
               {m === 'cmd' ? 'Commando' : <span className="inline-flex items-center gap-1.5"><ClaudeLogo className="w-3.5 h-3.5 shrink-0" />Vraag Claude</span>}
             </button>
           ))}
         </div>
         <div className="flex rounded-lg border border-(--border) overflow-hidden text-xs">
           {(isWin ? [['powershell', 'PowerShell'], ['cmd', 'cmd'], ['pwsh', 'PowerShell 7']] : [['zsh', 'zsh'], ['bash', 'bash']]).map(([v, l]) => (
-            <button key={v} onClick={() => setShell(v)} className={clsx('px-3 py-1.5', shell === v ? 'bg-(--accent-strong) text-white' : 'text-(--muted) hover:text-(--text)')}>{l}</button>
+            <button key={v} onClick={() => setShell(v)} className={clsx('px-3 py-1.5', shell === v ? 'sel-on' : 'text-(--muted) hover:text-(--text)')}>{l}</button>
           ))}
         </div>
         {mode === 'cmd' && (
@@ -559,7 +559,7 @@ function DeviceDetailPc({ id }: { id: string }) {
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-(--border) bg-(--input) overflow-visible">
         <span className={clsx('self-stretch w-1.5 rounded-l-xl', h === 'bad' ? 'bg-red-500' : h === 'warn' ? 'bg-yellow-500' : 'bg-green-500')} />
         <span className="relative shrink-0 py-3">
-          <span className="w-11 h-11 rounded-xl bg-indigo-500 text-white flex items-center justify-center"><DeviceIcon os={d.os} className="w-6 h-6" /></span>
+          <span className="dv-ico w-11 h-11 rounded-xl flex items-center justify-center"><DeviceIcon os={d.os} className="w-6 h-6" /></span>
         </span>
         <div className="flex-1 min-w-[12rem] py-3">
           <div className="flex items-center gap-2 min-w-0">

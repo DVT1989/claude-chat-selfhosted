@@ -2,9 +2,9 @@ import { query } from '../db';
 import { AppError } from '../middleware/errorHandler';
 
 /** Per-user USER.md (work rules) and SOUL.md (character), self-managed by the user (and Claude on request). */
-export type FileKind = 'user_md' | 'soul_md';
-export const FILE_KINDS: FileKind[] = ['user_md', 'soul_md'];
-export const FILE_MAX: Record<FileKind, number> = { user_md: 8000, soul_md: 4000 };
+export type FileKind = 'user_md' | 'soul_md' | 'style_md';
+export const FILE_KINDS: FileKind[] = ['user_md', 'soul_md', 'style_md'];
+export const FILE_MAX: Record<FileKind, number> = { user_md: 8000, soul_md: 4000, style_md: 1000 };
 const HISTORY_KEEP = 20;
 export type Editor = 'user' | 'claude' | 'admin';
 
@@ -13,7 +13,7 @@ export interface UserFile { kind: FileKind; content: string; version: number; up
 export async function ensureUserFilesSchema(): Promise<void> {
   await query(`CREATE TABLE IF NOT EXISTS user_files (
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('user_md','soul_md')),
+    kind TEXT NOT NULL,
     content TEXT NOT NULL DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1,
     updated_by TEXT,
@@ -27,6 +27,12 @@ export async function ensureUserFilesSchema(): Promise<void> {
     content TEXT NOT NULL,
     updated_by TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+  // migrate older CHECK (user_md, soul_md) to also allow style_md
+  await query('ALTER TABLE user_files DROP CONSTRAINT IF EXISTS user_files_kind_check');
+  await query(`DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'user_files_kind_check2' AND conrelid = 'user_files'::regclass) THEN
+      ALTER TABLE user_files ADD CONSTRAINT user_files_kind_check2 CHECK (kind IN ('user_md','soul_md','style_md'));
+    END IF; END $$`);
   await query('CREATE INDEX IF NOT EXISTS user_file_history_idx ON user_file_history (user_id, kind, version DESC)');
   // one-time migration: existing soul from preferences becomes soul_md (preferences soul stays, but is no longer shown twice)
   await query(`INSERT INTO user_files (user_id, kind, content, version, updated_by)
@@ -106,5 +112,15 @@ export async function userFilesBlock(userId: string): Promise<string> {
     if (soul) out.push('', '### SOUL.md (karakter)', soul);
     if (usr) out.push('', '### USER.md (werkafspraken)', usr);
     return out.join('\n');
+  } catch { return ''; }
+}
+
+/** Short answer-style block (length and directness only). '' when empty; never throws. Applies to the main chat and every agent run of this user. */
+export async function styleBlock(userId: string): Promise<string> {
+  try {
+    const r = await query<{ content: string }>('SELECT content FROM user_files WHERE user_id = $1 AND kind = $2', [userId, 'style_md']);
+    const s = (r.rows[0]?.content ?? '').trim();
+    if (!s) return '';
+    return `## Antwoordstijl van de gebruiker\n${s}\nDit regelt alleen lengte en directheid; toon of karakter van een agent blijft gelijk. Het gaat niet boven de regels over wachtwoorden, veiligheid, koppelingen en goedkeuringen: vraag daar gewoon om bevestiging.`;
   } catch { return ''; }
 }

@@ -13,7 +13,7 @@ export const NINJA_REGIONS: Record<string, string> = {
   oc: 'https://oc.ninjarmm.com', us2: 'https://us2.ninjarmm.com',
 };
 const SCOPE = 'monitoring management';
-const TOKEN_TTL_SEC = 6 * 3600;
+const TOKEN_TTL_SEC = 24 * 3600;
 
 /** Instance URL from the config: a known region, or an own https URL (host only). */
 export function ninjaBase(config: Record<string, unknown>): string {
@@ -77,7 +77,7 @@ export async function issueNinjaToken(userId: string, connectorId: string): Prom
 }
 export async function ninjaForToken(token: string): Promise<{ userId: string; connectorId: string } | null> {
   if (!token || token.length < 20 || token.length > 100) return null;
-  const v = await redis.get(tokenKey(token));
+  const v = await redis.getex(tokenKey(token), "EX", TOKEN_TTL_SEC);
   if (!v) return null;
   try { return JSON.parse(v) as { userId: string; connectorId: string }; } catch { return null; }
 }
@@ -98,6 +98,7 @@ export async function ninjaAuthFor(userId: string, connectorId: string): Promise
 export async function runAgentIds(meta: Record<string, unknown>): Promise<string[]> {
   const ids = new Set<string>();
   if (typeof meta.delegated_agent_id === 'string') ids.add(meta.delegated_agent_id);
+  if (typeof meta.agent_id === 'string') ids.add(meta.agent_id);
   if (Array.isArray(meta.telegram_agent_ids)) for (const a of meta.telegram_agent_ids) ids.add(String(a));
   if (typeof meta.task_id === 'string') {
     try {

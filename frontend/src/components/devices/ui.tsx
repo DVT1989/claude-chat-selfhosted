@@ -117,7 +117,7 @@ export function Chips<T extends string>({ items, value, onChange }: { items: Arr
     <div className="flex gap-1.5 overflow-x-auto max-w-full [scrollbar-width:none]">
       {items.map(([k, l]) => (
         <button key={k} onClick={() => onChange(k)}
-          className={clsx('shrink-0 whitespace-nowrap text-xs px-3 py-1.5 rounded-full border', value === k ? 'bg-(--accent-strong) border-(--accent) text-white' : 'border-(--border) text-(--muted) hover:text-(--text)')}>{l}</button>
+          className={clsx('shrink-0 whitespace-nowrap text-xs px-3 py-1.5 rounded-full border', value === k ? 'sel-on border-transparent' : 'border-(--border) text-(--muted) hover:text-(--text)')}>{l}</button>
       ))}
     </div>
   );

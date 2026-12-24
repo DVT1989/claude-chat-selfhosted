@@ -2,7 +2,7 @@
 
 import { useAuthStore } from '@/lib/store';
 
-const COLORS = ['#CC785C', '#4A9EFF', '#34C759', '#AF52DE', '#FF9500', '#FF2D55'];
+const COLORS = ['#CC785C', '#4A9EFF', '#1F7A3A', '#AF52DE', '#FF9500', '#FF2D55'];
 
 function colorForEmail(email: string): string {
   let hash = 0;

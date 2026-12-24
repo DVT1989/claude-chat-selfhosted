@@ -70,7 +70,7 @@ export function syncProjectMemory(projectId: string): Promise<void> {
 }
 
 async function dbItems(projectId: string): Promise<Item[]> {
-  return (await query<Item>('SELECT id, topic, pinned, content FROM project_memory WHERE project_id = $1 ORDER BY pinned DESC, created_at, id', [projectId])).rows;
+  return (await query<Item>('SELECT id, topic, pinned, content FROM project_memory WHERE project_id = $1 AND tp_id IS NULL ORDER BY pinned DESC, created_at, id', [projectId])).rows;
 }
 
 async function doSync(projectId: string): Promise<void> {
@@ -109,11 +109,11 @@ async function doSync(projectId: string): Promise<void> {
       const topic = p.topic ? normTopic(p.topic) : cur.topic;
       const pinned = p.pinned ?? cur.pinned;
       if (p.content !== cur.content.trim() || topic !== cur.topic || pinned !== cur.pinned) {
-        await query('UPDATE project_memory SET content = $3, topic = $4, pinned = $5, updated_at = now() WHERE project_id = $1 AND id = $2', [projectId, p.id, p.content.slice(0, 4000), topic, pinned]);
+        await query('UPDATE project_memory SET content = $3, topic = $4, pinned = $5, updated_at = now() WHERE project_id = $1 AND id = $2 AND tp_id IS NULL', [projectId, p.id, p.content.slice(0, 4000), topic, pinned]);
         changed++;
       }
     } else if (!p.id) {
-      const dup = await query('SELECT 1 FROM project_memory WHERE project_id = $1 AND lower(content) = lower($2)', [projectId, p.content]);
+      const dup = await query('SELECT 1 FROM project_memory WHERE project_id = $1 AND lower(content) = lower($2) AND tp_id IS NULL', [projectId, p.content]);
       if (!dup.rowCount) {
         await query(`INSERT INTO project_memory (project_id, content, topic, pinned, added_via) VALUES ($1,$2,$3,$4,'claude')`, [projectId, p.content.slice(0, 4000), normTopic(p.topic), p.pinned ?? false]);
         added++;
@@ -121,7 +121,7 @@ async function doSync(projectId: string): Promise<void> {
     }
     // an id that is not in the database (removed meanwhile) is not resurrected
   }
-  for (const m of items) if (!seen.has(m.id)) { await query('DELETE FROM project_memory WHERE project_id = $1 AND id = $2', [projectId, m.id]); removed++; }
+  for (const m of items) if (!seen.has(m.id)) { await query('DELETE FROM project_memory WHERE project_id = $1 AND id = $2 AND tp_id IS NULL', [projectId, m.id]); removed++; }
   if (added || changed || removed) await logProjectEvent(projectId, null, 'memory.file', 'geheugen.md', { added, changed, removed });
   const fresh = render(await dbItems(projectId));
   put(t.path, fresh, t);

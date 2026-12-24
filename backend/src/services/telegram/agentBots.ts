@@ -15,6 +15,7 @@ import { waitForReply } from './manager';
 import { agentChatPrompt, agentIdentity, stripOwnName, cleanAgentAnswer, parseMention, AGENT_TEXT, type AgentInfo, type Coordination } from './agentBot';
 import { createBot, COMMANDS, type BotDeps, type Link, type TgUpdate } from './bot';
 import { htmlToPlain } from './format';
+import { classifyGroupMessage, isGroupChat, senderName, withSender, contextBlock, GROUP_COMMANDS, GROUP_CONTEXT_LIMIT, GROUP_PROMPT } from './groupFilter';
 import { messengerPrompt } from '../messengerStyle';
 import { accountEvents } from '../claudeAccounts';
 import * as messenger from '../messenger';
@@ -70,6 +71,19 @@ export async function ensureAgentBotSchema(): Promise<void> {
     ADD COLUMN IF NOT EXISTS invite_code TEXT,
     ADD COLUMN IF NOT EXISTS invite_code_expires TIMESTAMPTZ`);
   await query('ALTER TABLE telegram_agent_chatters ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
+  // groups, invite limits (database/migrations/018_telegram_groups.sql)
+  await query(`ALTER TABLE telegram_agent_bots
+    ADD COLUMN IF NOT EXISTS opt_groups BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS opt_group_read BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS group_rate_per_hour INTEGER NOT NULL DEFAULT 30,
+    ADD COLUMN IF NOT EXISTS invite_code_uses INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS invite_code_max_uses INTEGER`);
+  await query(`ALTER TABLE telegram_agent_chatters ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'private'`);
+  await query(`CREATE TABLE IF NOT EXISTS telegram_group_messages (
+    id BIGSERIAL PRIMARY KEY,
+    chatter_id UUID NOT NULL REFERENCES telegram_agent_chatters(id) ON DELETE CASCADE,
+    sender TEXT NOT NULL, text TEXT NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+  await query('CREATE INDEX IF NOT EXISTS telegram_group_messages_idx ON telegram_group_messages (chatter_id, id)');
   await query(`ALTER TABLE telegram_links
     ADD COLUMN IF NOT EXISTS bot_id UUID REFERENCES telegram_agent_bots(id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS migrated_at TIMESTAMPTZ`);
@@ -108,9 +122,12 @@ async function migratePersonalBots(): Promise<void> {
 interface BotRow {
   id: string; user_id: string; name: string; bot_token_enc: string; enabled: boolean; rate_per_hour: number; update_offset: string;
   avatar: string | null; opt_commands: boolean; opt_full: boolean; opt_messenger: boolean; opt_pre_message: boolean; leader_agent_id: string | null;
+  bot_username: string | null; opt_groups: boolean; opt_group_read: boolean; group_rate_per_hour: number;
+  /** Telegram id of the bot itself (from getMe, set by the poller): recognises replies to the bot in groups */
+  tgId?: number;
 }
-interface Chatter { id: string; chat_id: string; name: string; status: 'pending' | 'approved' | 'denied' | 'revoked'; is_owner: boolean; conversation_id: string | null }
-const BOT_COLUMNS = 'id, user_id, name, bot_token_enc, enabled, rate_per_hour, update_offset, avatar, opt_commands, opt_full, opt_messenger, opt_pre_message, leader_agent_id';
+interface Chatter { id: string; chat_id: string; name: string; status: 'pending' | 'approved' | 'denied' | 'revoked'; is_owner: boolean; conversation_id: string | null; kind: 'private' | 'group' }
+const BOT_COLUMNS = 'id, user_id, name, bot_token_enc, enabled, rate_per_hour, update_offset, avatar, opt_commands, opt_full, opt_messenger, opt_pre_message, leader_agent_id, bot_username, opt_groups, opt_group_read, group_rate_per_hour';
 
 const COORD_SCHEMA = {
   type: 'object',
@@ -154,27 +171,40 @@ const MAX_OWNER_ATTEMPTS = 5;
 const firstName = (n: string) => n.trim().split(/\s+/)[0] || n;
 
 const getChatter = async (botId: string, chatId: number) => (await query<Chatter>(
-  'SELECT id, chat_id, name, status, is_owner, conversation_id FROM telegram_agent_chatters WHERE bot_id = $1 AND chat_id = $2', [botId, chatId])).rows[0] ?? null;
+  'SELECT id, chat_id, name, status, is_owner, conversation_id, kind FROM telegram_agent_chatters WHERE bot_id = $1 AND chat_id = $2', [botId, chatId])).rows[0] ?? null;
 const chatterById = async (id: string) => (await query<Chatter>(
-  'SELECT id, chat_id, name, status, is_owner, conversation_id FROM telegram_agent_chatters WHERE id = $1', [id])).rows[0] ?? null;
+  'SELECT id, chat_id, name, status, is_owner, conversation_id, kind FROM telegram_agent_chatters WHERE id = $1', [id])).rows[0] ?? null;
 
-/** New link code for a bot: owner = single use, 15 minutes; invite = 24 hours, for several people. */
-export async function newBotCode(botId: string, kind: 'owner' | 'invite'): Promise<{ code: string; expiresAt: string }> {
+export type InviteTtl = '1h' | '24h' | '7d' | 'none';
+const TTL_SQL: Record<InviteTtl, string | null> = { '1h': '1 hour', '24h': '24 hours', '7d': '7 days', none: null };
+
+/**
+ * New link code for a bot: owner = single use, 15 minutes; invite = validity (1 hour, 24 hours default, 7 days or no end)
+ * and an optional maximum number of uses, for several people.
+ */
+export async function newBotCode(botId: string, kind: 'owner' | 'invite', opts: { ttl?: InviteTtl; maxUses?: number | null } = {}): Promise<{ code: string; expiresAt: string | null }> {
   const { randomInt } = await import('crypto');
   const code = Array.from({ length: kind === 'owner' ? 6 : 8 }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join('');
-  const r = kind === 'owner'
-    ? await query<{ e: string }>(`UPDATE telegram_agent_bots SET owner_code = $2, owner_code_expires = now() + interval '15 minutes', owner_code_attempts = 0
-        WHERE id = $1 RETURNING owner_code_expires AS e`, [botId, code])
-    : await query<{ e: string }>(`UPDATE telegram_agent_bots SET invite_code = $2, invite_code_expires = now() + interval '24 hours'
-        WHERE id = $1 RETURNING invite_code_expires AS e`, [botId, code]);
-  return { code, expiresAt: new Date(r.rows[0].e).toISOString() };
+  if (kind === 'owner') {
+    const r = await query<{ e: string }>(`UPDATE telegram_agent_bots SET owner_code = $2, owner_code_expires = now() + interval '15 minutes', owner_code_attempts = 0
+        WHERE id = $1 RETURNING owner_code_expires AS e`, [botId, code]);
+    return { code, expiresAt: new Date(r.rows[0].e).toISOString() };
+  }
+  const interval = TTL_SQL[opts.ttl ?? '24h'];
+  const max = opts.maxUses && opts.maxUses > 0 ? Math.floor(opts.maxUses) : null;
+  const r = await query<{ e: string | null }>(
+    `UPDATE telegram_agent_bots SET invite_code = $2, invite_code_expires = CASE WHEN $3::text IS NULL THEN NULL ELSE now() + $3::interval END,
+            invite_code_uses = 0, invite_code_max_uses = $4
+      WHERE id = $1 RETURNING invite_code_expires AS e`, [botId, code, interval, max]);
+  return { code, expiresAt: r.rows[0].e ? new Date(r.rows[0].e).toISOString() : null };
 }
 
 /** Which kind of code this is for the bot, or null. The owner code burns attempts and is single use. */
 async function useCode(botId: string, raw: string): Promise<'owner' | 'invite' | null> {
   const code = raw.trim().toUpperCase();
   const inv = (await query<{ ok: boolean }>(
-    'SELECT (invite_code = $2 AND invite_code_expires > now()) AS ok FROM telegram_agent_bots WHERE id = $1', [botId, code])).rows[0];
+    `SELECT (invite_code = $2 AND (invite_code_expires IS NULL OR invite_code_expires > now())
+             AND (invite_code_max_uses IS NULL OR invite_code_uses < invite_code_max_uses)) AS ok FROM telegram_agent_bots WHERE id = $1`, [botId, code])).rows[0];
   if (inv?.ok) return 'invite';
   const r = (await query<{ owner_code: string; expired: boolean; owner_code_attempts: number }>(
     `UPDATE telegram_agent_bots SET owner_code_attempts = owner_code_attempts + 1 WHERE id = $1 AND owner_code IS NOT NULL
@@ -189,11 +219,19 @@ async function useCode(botId: string, raw: string): Promise<'owner' | 'invite' |
   return 'owner';
 }
 
-async function allow(bot: BotRow, chatterId: string): Promise<boolean> {
+/** A person joined via the invite link: counts as one use. False when the link ran out in the meantime (race). */
+async function takeInvite(botId: string, raw: string): Promise<boolean> {
+  return ((await query(
+    `UPDATE telegram_agent_bots SET invite_code_uses = invite_code_uses + 1
+      WHERE id = $1 AND invite_code = $2 AND (invite_code_expires IS NULL OR invite_code_expires > now())
+        AND (invite_code_max_uses IS NULL OR invite_code_uses < invite_code_max_uses) RETURNING id`, [botId, raw.trim().toUpperCase()])).rowCount ?? 0) > 0;
+}
+
+async function allow(bot: BotRow, chatterId: string, limit = bot.rate_per_hour): Promise<boolean> {
   await query(`DELETE FROM telegram_agent_hits WHERE at < now() - interval '2 hours'`);
   const used = Number((await query<{ n: string }>(
     `SELECT count(*) AS n FROM telegram_agent_hits WHERE chatter_id = $1 AND at > now() - interval '1 hour'`, [chatterId])).rows[0].n);
-  if (bot.rate_per_hour > 0 && used >= bot.rate_per_hour) return false;
+  if (limit > 0 && used >= limit) return false;
   await query('INSERT INTO telegram_agent_hits (chatter_id) VALUES ($1)', [chatterId]);
   return true;
 }
@@ -211,7 +249,9 @@ type Started = { busy: true } | { busy: false; assistantMsgId: string };
  * Deps for createBot; the link's userId is the chatter id. owner = the chatter who linked with the owner code:
  * no rate limit, all own conversations, and (opt_messenger) the WhatsApp link of the owner.
  */
-function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
+function depsFor(bot: BotRow, token: string, owner: boolean, opts: { group?: boolean; whatsapp?: boolean } = {}): BotDeps<number> {
+  const group = !!opts.group; // always guest rights, even when the owner asks in the group himself
+  if (group) owner = false;
   const messengerOn = owner && bot.opt_messenger;
   const base = `c.user_id = $1 AND c.status != 'deleted' AND NOT (c.metadata ? 'isSystem')`;
 
@@ -234,14 +274,26 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
           c.metadata->>'telegram_chatter' = $2
           OR c.metadata->>'delegated_agent_id' = ANY($3::text[])
           OR c.metadata->'telegram_agent_ids' ?| $3::text[]
-          OR EXISTS (SELECT 1 FROM scheduled_tasks t WHERE t.id::text = c.metadata->>'task_id' AND t.agent_id::text = ANY($3::text[])))
-        ORDER BY c.updated_at DESC LIMIT ${LIST_LIMIT}`, [bot.user_id, chatterId, ids])).rows;
+          OR EXISTS (SELECT 1 FROM scheduled_tasks t WHERE t.id::text = c.metadata->>'task_id' AND t.agent_id::text = ANY($3::text[]))
+          OR EXISTS (SELECT 1 FROM scheduled_tasks t WHERE t.id::text = c.metadata->>'task_id' AND t.telegram_bot_id = $4::uuid))
+        ORDER BY c.updated_at DESC LIMIT ${LIST_LIMIT}`, [bot.user_id, chatterId, ids, bot.id])).rows;
   }
 
   async function startOnce(conv: { id: string; model: string; metadata: Record<string, unknown> }, role: string, language: string,
     text: string, prompt: string, agentId?: string): Promise<Started> {
     const { startConversationRun } = await import('../../routes/stream');
-    return startConversationRun({ userId: bot.user_id, role, language, conv, userMessage: text, attachmentIds: [], appendSystemPrompt: prompt, agentId });
+    let full = prompt;
+    if (group) {
+      let ctx = '';
+      if (bot.opt_group_read) {
+        const rows = (await query<{ sender: string; text: string }>(
+          `SELECT sender, text FROM (SELECT id, sender, text FROM telegram_group_messages WHERE chatter_id = $1 ORDER BY id DESC LIMIT ${GROUP_CONTEXT_LIMIT}) t ORDER BY id`,
+          [String(conv.metadata?.telegram_chatter ?? '00000000-0000-0000-0000-000000000000')])).rows;
+        ctx = contextBlock(rows);
+      }
+      full = [prompt, GROUP_PROMPT, ctx].filter(Boolean).join('\n\n');
+    }
+    return startConversationRun({ userId: bot.user_id, role: group ? 'user' : role, language, conv, userMessage: text, attachmentIds: [], appendSystemPrompt: full, agentId, guest: group });
   }
 
   return {
@@ -254,7 +306,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
       const c = await chatterById(chatterId);
       const agentIds = (await botAgents(bot)).map((a) => a.id);
       const meta = { telegram: true, telegram_agent_bot: bot.id, telegram_bot_name: bot.name, telegram_chatter: chatterId,
-        telegram_chatter_name: c?.name ?? '', ...(agentIds.length ? { telegram_agent_ids: agentIds } : {}) };
+        telegram_chatter_name: c?.name ?? '', ...(group ? { telegram_group: true } : {}), ...(agentIds.length ? { telegram_agent_ids: agentIds } : {}) };
       const title = owner && !agentIds.length ? 'Telegram-gesprek' : `${bot.name} · ${c?.name ?? 'Telegram'}`;
       return (await query<{ id: string }>('INSERT INTO conversations (user_id, title, metadata) VALUES ($1, $2, $3::jsonb) RETURNING id',
         [bot.user_id, title.slice(0, 200), JSON.stringify(meta)])).rows[0].id;
@@ -270,7 +322,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
       ? messenger.getActive(bot.user_id, 'telegram')
       : (await chatterById(chatterId))?.conversation_id ?? null),
     ...(messengerOn ? {
-      relayTo: { command: 'whatsapp', send: (_c: string, text: string) => messenger.relay(bot.user_id, 'telegram', text) },
+      ...(opts.whatsapp ? { relayTo: { command: 'whatsapp', send: (_c: string, text: string) => messenger.relay(bot.user_id, 'telegram', text) } } : {}),
       afterReply: (_c: string, convId: string, q: string, a: string) => messenger.mirror(bot.user_id, 'telegram', convId, q, a),
       statusExtra: () => messenger.otherStatusLine(bot.user_id, 'telegram'),
     } : {}),
@@ -283,7 +335,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
         `SELECT id, model, metadata FROM conversations WHERE id = $1 AND user_id = $2 AND status != 'deleted'`, [convId, bot.user_id])).rows[0];
       if (!conv || (!owner && conv.metadata?.telegram_chatter !== chatterId)) return fail('Gesprek niet gevonden. Kies er een met /resume of begin met /nieuw.');
       const chatter = await chatterById(chatterId);
-      const who = chatter?.name ?? 'de gesprekspartner';
+      const who = group ? `de groep ${chatter?.name ?? ''}`.trim() : (chatter?.name ?? 'de gesprekspartner');
       const u = (await query<{ role: string; language: string | null; name: string | null }>('SELECT role, language, name FROM users WHERE id = $1', [bot.user_id])).rows[0];
       const role = owner ? (u?.role ?? 'user') : 'user';
       const language = u?.language ?? 'nl';
@@ -418,36 +470,102 @@ function depsFor(bot: BotRow, token: string, owner: boolean): BotDeps<number> {
   };
 }
 
-async function welcome(bot: BotRow, c: Chatter): Promise<string> {
+/** WhatsApp really linked (a number paired)? Only then /whatsapp is offered. */
+export async function hasWhatsapp(userId: string): Promise<boolean> {
+  try {
+    return ((await query('SELECT 1 FROM whatsapp_numbers WHERE user_id = $1 AND phone_jid IS NOT NULL', [userId])).rowCount ?? 0) > 0;
+  } catch { return false; }
+}
+
+async function welcome(bot: BotRow, c: Chatter, whatsapp = false): Promise<string> {
   const agents = await botAgents(bot);
+  if (c.kind === 'group') {
+    const who = agents.length === 1 ? `Je praat hier met ${agents[0].name}.` : agents.length > 1 ? `Je kunt een agent aanspreken met @naam: ${agents.map((a) => `@${a.name}`).join(', ')}.` : '';
+    return [`Hoi, ik ben ${bot.name}. Roep me aan met @${bot.bot_username ?? bot.name}, reageer op een bericht van mij of gebruik een commando.`, who,
+      'Ik heb in deze groep alleen gastrechten en alle berichten komen in één gedeeld gesprek.'].filter(Boolean).join('\n\n');
+  }
   const lines = [`Welkom, ${firstName(c.name)}. Ik ben ${bot.name}.`];
   if (!agents.length) lines.push(c.is_owner ? 'Via mij praat je met Claude op de NAS.' : 'Via mij praat je met Claude, de assistent van de eigenaar.');
   else if (agents.length === 1) lines.push(`Je praat hier met ${agents[0].name}.`);
   else lines.push(`Je kunt een agent aanspreken met @naam: ${agents.map((a) => `@${a.name}`).join(', ')}. Zonder @naam kiest het team zelf wie antwoordt.`);
   if (bot.opt_commands) {
     lines.push('/resume — je recente gesprekken\n/resume <nr> — verder in een gesprek\n/nieuw — nieuw gesprek\n/status — welk gesprek actief is'
-      + (c.is_owner && bot.opt_messenger ? '\n/whatsapp <tekst> — doorsturen naar je WhatsApp' : ''));
+      + (c.is_owner && bot.opt_messenger && whatsapp ? '\n/whatsapp <tekst> — doorsturen naar je WhatsApp' : ''));
   }
   lines.push('Typ gewoon je bericht.');
   return lines.join('\n\n');
 }
 
-const commandsFor = (bot: BotRow) => (bot.opt_commands ? COMMANDS.filter((c) => bot.opt_messenger || c.command !== 'whatsapp') : []);
+const commandsFor = (bot: BotRow, whatsapp: boolean) => (bot.opt_commands ? COMMANDS.filter((c) => (bot.opt_messenger && whatsapp) || c.command !== 'whatsapp') : []);
 
 /** Handles one update: access (code, request, approval) here, the conversation itself in createBot. */
 function createHandler(bot: BotRow, token: string, signal: AbortSignal) {
-  const ownerBot = createBot<number>(depsFor(bot, token, true), signal);
+  const ownerBot = createBot<number>(depsFor(bot, token, true, { whatsapp: true }), signal);
   const guestBot = createBot<number>(depsFor(bot, token, false), signal);
+  const groupBot = createBot<number>(depsFor(bot, token, false, { group: true }), signal);
+  let wa: { at: number; v: boolean } = { at: 0, v: false };
+  const hasWa = async () => { if (Date.now() - wa.at > 60_000) wa = { at: Date.now(), v: await hasWhatsapp(bot.user_id) }; return wa.v; };
   const links = new Map<string, Link<number>>();
   const send = (chatId: number, text: string) => (signal.aborted ? Promise.resolve() : sendHtml(token, chatId, text));
   const push = (body: string) => void sendPushToUser(bot.user_id, {
     title: `Telegram-bot ${bot.name}`, body, url: '/settings/telegram', tag: `tgbot-${bot.id}`,
   }).catch(() => undefined);
 
+  /** A group asks for access (once): the owner approves in the app, in the same list as chatters. */
+  const requestGroup = async (chatId: number, title: string): Promise<boolean> => {
+    const r = await query(`INSERT INTO telegram_agent_chatters (bot_id, chat_id, name, kind) VALUES ($1,$2,$3,'group')
+       ON CONFLICT (bot_id, chat_id) DO NOTHING RETURNING id`, [bot.id, chatId, title]);
+    if (r.rows.length) push(`Groep ${title} vraagt toegang tot ${bot.name}.`);
+    return r.rows.length > 0;
+  };
+
+  async function handleGroup(update: TgUpdate<number>): Promise<void> {
+    const mcm = update.my_chat_member;
+    if (mcm && isGroupChat(mcm.chat.type)) {
+      const st = mcm.new_chat_member?.status;
+      if (bot.opt_groups && (st === 'member' || st === 'administrator')) {
+        const title = (mcm.chat.title ?? String(mcm.chat.id)).slice(0, 120);
+        if (await requestGroup(mcm.chat.id, title)) await send(mcm.chat.id, AGENT_TEXT.requested);
+      }
+      return;
+    }
+    const msg = update.message;
+    if (!msg?.text || !bot.opt_groups) return;
+    const chatId = msg.chat.id;
+    const verdict = classifyGroupMessage(msg, bot.bot_username ?? null, bot.tgId ?? null);
+    if (verdict.kind === 'ignore') return;
+    const title = (msg.chat.title ?? String(chatId)).slice(0, 120);
+    const c = await getChatter(bot.id, chatId);
+    if (!c) {
+      if (verdict.kind !== 'addressed') return; // unknown group: only a real address creates a request
+      if (await requestGroup(chatId, title)) await send(chatId, AGENT_TEXT.requested);
+      return;
+    }
+    if (c.status === 'pending') { if (verdict.kind === 'addressed') await send(chatId, AGENT_TEXT.stillPending); return; }
+    if (c.status !== 'approved') return;
+    const who = senderName(msg.from);
+    if (verdict.kind === 'context') {
+      if (bot.opt_group_read) {
+        await query('INSERT INTO telegram_group_messages (chatter_id, sender, text) VALUES ($1,$2,$3)', [c.id, who, verdict.text.slice(0, 1000)]);
+        await query('DELETE FROM telegram_group_messages WHERE chatter_id = $1 AND id < (SELECT COALESCE(min(id), 0) FROM (SELECT id FROM telegram_group_messages WHERE chatter_id = $1 ORDER BY id DESC LIMIT $2) t)', [c.id, GROUP_CONTEXT_LIMIT]);
+      }
+      return;
+    }
+    const cmd = verdict.command;
+    if (cmd === 'start' || cmd === 'help') return send(chatId, await welcome(bot, c));
+    if (cmd && (!bot.opt_commands || !GROUP_COMMANDS.has(cmd))) return;
+    if (!cmd && !(await allow(bot, c.id, bot.group_rate_per_hour))) return send(chatId, AGENT_TEXT.rateLimited);
+    let link = links.get(c.id);
+    if (!link || link.chatId !== chatId) { link = { userId: c.id, chatId, activeConversationId: c.conversation_id }; links.set(c.id, link); }
+    const text = cmd ? verdict.text : withSender(who, verdict.text);
+    return groupBot.handleUpdate(link, { ...update, message: { ...msg, text } });
+  }
+
   return async function handleUpdate(update: TgUpdate<number>): Promise<void> {
+    if (update.my_chat_member) return handleGroup(update);
     const msg = update.message;
     if (!msg?.text || signal.aborted) return;
-    if (msg.chat.type && msg.chat.type !== 'private') return; // groups: never
+    if (msg.chat.type && msg.chat.type !== 'private') return isGroupChat(msg.chat.type) ? handleGroup(update) : undefined;
     const chatId = msg.chat.id;
     const text = msg.text.trim();
     const name = ([msg.chat.first_name, msg.chat.last_name].filter(Boolean).join(' ') || msg.chat.username || String(chatId)).slice(0, 120);
@@ -457,14 +575,15 @@ function createHandler(bot: BotRow, token: string, signal: AbortSignal) {
     if (start) {
       const kind = await useCode(bot.id, start[1]);
       if (kind === 'owner' || (kind === 'invite' && (!c || c.status === 'pending'))) {
+        if (kind === 'invite' && !(await takeInvite(bot.id, start[1]))) return send(chatId, 'Deze uitnodiging is niet meer geldig.');
         c = (await query<Chatter>(
           `INSERT INTO telegram_agent_chatters (bot_id, chat_id, name, username, status, is_owner, decided_at)
            VALUES ($1, $2, $3, $4, 'approved', $5, now())
            ON CONFLICT (bot_id, chat_id) DO UPDATE SET status = 'approved', is_owner = telegram_agent_chatters.is_owner OR $5, decided_at = now()
-           RETURNING id, chat_id, name, status, is_owner, conversation_id`, [bot.id, chatId, name, msg.chat.username ?? null, kind === 'owner'])).rows[0];
+           RETURNING id, chat_id, name, status, is_owner, conversation_id, kind`, [bot.id, chatId, name, msg.chat.username ?? null, kind === 'owner'])).rows[0];
         links.delete(c.id);
         if (kind === 'invite') push(`${name} is via je uitnodigingslink toegevoegd.`);
-        return send(chatId, await welcome(bot, c));
+        return send(chatId, await welcome(bot, c, await hasWa()));
       }
     }
 
@@ -478,7 +597,7 @@ function createHandler(bot: BotRow, token: string, signal: AbortSignal) {
     if (c.status !== 'approved') return; // denied or revoked: no answer, nothing runs
 
     const cmd = /^\/([a-z]+)(?:@\S+)?(?:\s|$)/i.exec(text)?.[1]?.toLowerCase() ?? null;
-    if (cmd === 'start' || cmd === 'help') return send(chatId, await welcome(bot, c));
+    if (cmd === 'start' || cmd === 'help') return send(chatId, await welcome(bot, c, await hasWa()));
     if (cmd && !bot.opt_commands) return; // commands off: one conversation, nothing else
     if (!c.is_owner && !(cmd && KNOWN_COMMANDS.has(cmd)) && !(await allow(bot, c.id))) return send(chatId, AGENT_TEXT.rateLimited);
 
@@ -507,8 +626,10 @@ function startPoller(bot: BotRow, token: string): Poller {
     let offset = Number(bot.update_offset ?? 0);
     try {
       const me = await tg.getMe(token);
+      bot.tgId = me.id;
+      bot.bot_username = me.username;
       await query("UPDATE telegram_agent_bots SET bot_username = $2, status = 'ok', status_message = NULL WHERE id = $1", [bot.id, me.username]);
-      await tg.setCommands(token, commandsFor(bot)).catch(() => undefined);
+      await tg.setCommands(token, commandsFor(bot, await hasWhatsapp(bot.user_id))).catch(() => undefined);
       if (me.first_name !== bot.name) {
         // only when it differs: Telegram rate-limits these calls
         await tg.setProfile(token, bot.name, `Goedendag, ik ben ${bot.name}. Stuur me een bericht; de eigenaar laat je toe.`, `${bot.name} op Telegram.`)

@@ -5,7 +5,8 @@ import Link from 'next/link';
 import clsx from 'clsx';
 import ClaudeLogo from '@/components/ClaudeLogo';
 import { AgentAvatar } from '@/components/chat/AgentBubble';
-import { tasksApi, type AgentDef, type TaskAssist, type TaskDef, type TaskInput, type TaskRunResult } from '@/lib/api';
+import { tasksApi, telegramBots, type AgentDef, type TaskAssist, type TaskDef, type TaskInput, type TaskRunResult } from '@/lib/api';
+import { useAuthStore } from '@/lib/store';
 import FreqPicker, { EMPTY_FREQ, freqFrom, freqTo, type Freq } from './FreqPicker';
 
 type Step = 'idea' | 'freq' | 'summary';
@@ -41,7 +42,7 @@ function Stepper({ step, withFreq }: { step: Step; withFreq: boolean }) {
       {steps.map(([s, label], i) => (
         <div key={s} className="flex items-center gap-2 min-w-0">
           <span className={clsx('w-6 h-6 rounded-full text-[11px] font-semibold flex items-center justify-center shrink-0 transition-all duration-300',
-            i < at ? 'bg-(--accent-strong) text-white' : i === at ? 'border-2 border-(--accent) text-(--accent)' : 'border border-(--border) text-(--muted)')}>
+            i < at ? 'sel-on' : i === at ? 'border-2 border-(--accent) text-(--accent)' : 'border border-(--border) text-(--muted)')}>
             {i < at ? <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeLinejoin="round"><path d="m5 12 5 5 9-10" /></svg> : i + 1}
           </span>
           <span className={clsx('text-xs hidden sm:inline', i === at ? 'text-(--text) font-medium' : 'text-(--muted)')}>{label}</span>
@@ -91,6 +92,12 @@ export default function TaskWizard({ agents, initial, preset, onSaved, onCancel 
   const [freq, setFreq] = useState<Freq>(initial ? (freqFrom(initial.cron, initial.run_at, initial.schedule_text) ?? EMPTY_FREQ) : EMPTY_FREQ);
   const [exec, setExec] = useState<Executor>(initial?.agent_id ? { kind: 'agent', id: initial.agent_id } : { kind: 'claude' });
   const [autonomous, setAutonomous] = useState(initial?.autonomous ?? false);
+  const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
+  const [push, setPush] = useState(!!initial?.push);
+  const [runAdmin, setRunAdmin] = useState(!!initial?.run_as_admin);
+  const [botId, setBotId] = useState(initial?.telegram_bot_id ?? '');
+  const [bots, setBots] = useState<Array<{ id: string; name: string }>>([]);
+  useEffect(() => { telegramBots.list().then((o) => setBots(o.bots.filter((b) => b.enabled && b.chatters.some((c) => c.isOwner && c.status === 'approved' && c.kind !== 'group')).map((b) => ({ id: b.id, name: b.name })))).catch(() => undefined); }, []);
   const [showPrompt, setShowPrompt] = useState(!!initial);
   const [showAgentPrompt, setShowAgentPrompt] = useState(false);
   const [preview, setPreview] = useState<string[]>([]);
@@ -136,7 +143,9 @@ export default function TaskWizard({ agents, initial, preset, onSaved, onCancel 
     if (!sched) { setError('Kies wanneer de taak moet draaien'); return null; }
     if (!name.trim() || prompt.trim().length < 3) { setError('Geef de taak een naam en een opdracht'); return null; }
     return {
-      name: name.trim(), prompt: prompt.trim(), ...sched, timezone: 'Europe/Amsterdam', enabled, autonomous,
+      name: name.trim(), prompt: prompt.trim(), ...sched, timezone: 'Europe/Amsterdam', enabled, autonomous, telegram_bot_id: botId || null,
+      ...(push !== !!initial?.push ? { push } : {}),
+      ...(isAdmin && runAdmin !== !!initial?.run_as_admin ? { run_as_admin: runAdmin } : {}),
       agent_id: exec.kind === 'agent' ? exec.id : null,
       ...(exec.kind === 'new' && advice ? { new_agent: advice.new_agent } : {}),
       ...(preset?.source_pattern && !saved ? { source_pattern: preset.source_pattern } : {}),
@@ -306,6 +315,32 @@ export default function TaskWizard({ agents, initial, preset, onSaved, onCancel 
                     </div>
                     <Switch on={autonomous} onChange={setAutonomous} label="Zelf uitvoeren" />
                   </div>
+                  <div className="px-4 py-3 flex items-start gap-3">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm text-(--text)">Pushmelding</p>
+                      <p className="text-xs text-(--muted)">Een melding op je apparaat als de taak klaar of mislukt is. Dit is de bel van het taakgesprek: schakel je die daar om, dan volgt dit.</p>
+                    </div>
+                    <Switch on={push} onChange={setPush} label="Pushmelding" />
+                  </div>
+                  {isAdmin && (
+                    <div className="px-4 py-3 flex items-start gap-3">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm text-(--text)">Run als admin</p>
+                        <p className="text-xs text-(--muted)">Alleen de geplande run en Uitvoeren draaien met admin-rechten; wat je zelf in het taakgesprek typt is een gewone chat. Wijzigt Claude de opdracht of agent, dan gaat dit uit.</p>
+                      </div>
+                      <Switch on={runAdmin} onChange={setRunAdmin} label="Run als admin" />
+                    </div>
+                  )}
+                  {bots.length > 1 && (
+                    <div className="px-4 py-3 wa-row-in">
+                      <label htmlFor="task-bot" className="text-sm text-(--text) block">Meldingen via Telegram-bot</label>
+                      <p className="text-xs text-(--muted) mb-2">Welke bot de melding van deze taak stuurt. Standaard is de bot met Meldingen en taken.</p>
+                      <select id="task-bot" className={field} value={botId} onChange={(e) => setBotId(e.target.value)}>
+                        <option value="">Standaardbot</option>
+                        {bots.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                      </select>
+                    </div>
+                  )}
                 </div>
 
                 {tried && (

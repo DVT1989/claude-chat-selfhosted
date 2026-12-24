@@ -55,7 +55,7 @@ export function GeneralSettings({ d, onDevice }: { d: Device; onDevice: (d: Devi
         ]} />
         <div className="flex flex-wrap gap-2">
           <button className={ghost} onClick={async () => { try { onDevice(await patchDevice(d, { enabled: !d.enabled })); } catch (e) { setErr((e as Error).message); } }}>{d.enabled ? 'Uitschakelen' : 'Inschakelen'}</button>
-          <a className={ghost} href="/settings/apparaten">Koppelingen beheren</a>
+          <a className={ghost} href="/settings/agent">Agent installeren</a>
         </div>
       </Card>
     </div>

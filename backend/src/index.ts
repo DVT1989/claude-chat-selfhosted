@@ -17,6 +17,11 @@ import { i18nRouter } from './routes/i18n';
 import { ensureTranslationsTable } from './services/i18n';
 import { conversationsRouter } from './routes/conversations';
 import { projectsRouter } from './routes/projects';
+import { teamsRouter } from './routes/teams';
+import { teamFilesRouter, teamFilesClaudeRouter } from './routes/teamFiles';
+import { sharepointRouter } from './routes/sharepointUpload';
+import { teamKnowledgeRouter } from './routes/teamKnowledge';
+import { ensureTeamsSchema } from './services/teams';
 import { streamRouter, resumeQueues, resumeAfterRestart } from './routes/stream';
 import { ensureQueueSchema } from './services/messageQueue';
 import { ensureSharedProjectSchema } from './services/sharedProjects';
@@ -29,12 +34,21 @@ import { remoteRouter } from './routes/remote';
 import { lessonsRouter } from './routes/lessons';
 import { federationRouter } from './routes/federation';
 import { ensureFederationSchema, startFederationScheduler } from './services/federation';
+import { ensureEmergencySchema, startEmergencyScheduler } from './services/federationEmergency';
 import { ensureConsultSchema, startConsultScheduler } from './services/federationChat';
+import { ensureAgentAuditSchema } from './services/agentAuditSchema';
+import { ensureAgentLearningSchema, startAgentLearning } from './services/agentLearning';
+import { ensureTeamLearningSchema, startTeamLearning } from './services/teamLearning';
+import { initAudit, flushAudit } from './services/agentAudit';
+import { auditProxyMiddleware, auditUserMiddleware, initAuditHooks } from './services/agentAuditHooks';
 import { agentsRouter } from './routes/agents';
 import { characterRouter } from './routes/character';
 import { watchdogMailRouter } from './routes/watchdogMail';
 import { userFilesRouter } from './routes/userFiles';
 import { adminRequestsRouter } from './routes/adminRequests';
+import { releaseNotesRouter } from './routes/releaseNotes';
+import { appBacklogRouter } from './routes/appBacklog';
+import { ensureBacklogSchema } from './services/appBacklog';
 import { ensureAdminRequestsSchema, startRequestSweeper } from './services/adminRequests';
 import { ensureUserFilesSchema } from './services/userFiles';
 import { memoryRouter } from './routes/memory';
@@ -47,13 +61,19 @@ import { ensureTasksSchema, startTaskScheduler } from './services/tasks';
 import { startConversationPurge } from './services/conversationPurge';
 import { assistantRouter } from './routes/assistant';
 import { insightsRouter } from './routes/insights';
+import { appErrorsRouter } from './routes/appErrors';
+import { ensureAppErrorsSchema, startAppErrors, reportError } from './services/appErrors';
 import { ninjaoneRouter } from './routes/ninjaone';
+import { apiProxyRouter } from './routes/apiProxy';
 import { grippRouter } from './routes/gripp';
 import { m365appRouter } from './routes/m365app';
+import { m365SessionRouter } from './routes/m365Session';
+import { ensureM365SessionSchema } from './services/m365Session';
 import { renderRouter } from './routes/render';
 import { icloudRouter } from './routes/icloud';
 import { gmailOauthRouter } from './routes/gmailOauth';
 import { outlookRouter } from './routes/outlook';
+import { agenthubRouter } from './routes/agenthub';
 import { ensureInsightsSchema } from './services/insights';
 import { ensureHistorySchema } from './services/history';
 import { ensureContextSchema } from './services/contextBudget';
@@ -68,8 +88,14 @@ import { adminRouter } from './routes/admin';
 import { usageRouter } from './routes/usage';
 import { errorHandler } from './middleware/errorHandler';
 import { startScheduler } from './services/scheduler';
+import { ensureArchiveSchema, startArchiveJob } from './services/conversationArchive';
 import { claudeAiRouter } from './routes/claudeAi';
 import { attachmentsRouter } from './routes/attachments';
+import { uploadsRouter, internalFilesRouter } from './routes/files';
+import { ensureLargeFilesSchema, startLargeFilesJobs } from './services/largeFiles';
+import { conversationSecretsRouter } from './routes/conversationSecrets';
+import { auditApiRouter } from './routes/auditApi';
+import { wopiRouter, wopiSessionRouter } from './routes/wopi';
 import { modelsRouter, startModelRefresh } from './routes/models';
 import { skillsRouter } from './routes/skills';
 import { groupsRouter } from './routes/groups';
@@ -78,6 +104,7 @@ import { pushRouter } from './routes/push';
 import { telegramRouter } from './routes/telegram';
 import { telegramBotsRouter } from './routes/telegramBots';
 import { m365Router } from './routes/m365';
+import { deviceLoginRouter } from './routes/deviceLogin';
 import { googleRouter } from './routes/google';
 import { ensureSettingsTable } from './services/googleSearchConsole';
 import { startTelegram, ensureTelegramSchema } from './services/telegram/manager';
@@ -85,7 +112,7 @@ import { startAgentBots, ensureAgentBotSchema } from './services/telegram/agentB
 import { whatsappRouter } from './routes/whatsapp';
 import { messengerRouter } from './routes/messenger';
 import cron from 'node-cron';
-import { createBackup } from './services/backup';
+import { createBackup, pruneDocker } from './services/backup';
 import { BOOT_ID, announceRestart } from './services/sseEvents';
 import { initDeployQueue, startDeployWatcher, enqueue as deployEnqueue, recordDone as deployRecordDone } from './services/deployQueue';
 import { ensureMessengerSchema } from './services/messenger';
@@ -134,6 +161,9 @@ app.use(cors({
 }));
 
 app.use(express.json({ limit: '25mb' }));
+// Auditlog: one middleware for all local agent routes (laag 2) and one for user actions; both fire-and-forget
+app.use(auditProxyMiddleware);
+app.use(auditUserMiddleware);
 // Express 5 leaves req.body undefined when no body was sent; keep the old {} behaviour.
 app.use((req, _res, next) => { if (req.body === undefined) req.body = {}; next(); });
 app.use(cookieParser());
@@ -185,6 +215,18 @@ app.post('/internal/deploy-done', async (req, res) => {
   } catch (e) { res.status(400).json({ error: (e as Error).message }); }
 });
 
+// Build and rollback failures (selfupdate, doctor, watchdog) report here; loopback + INTERNAL_API_KEY.
+app.post('/internal/app-error', async (req, res) => {
+  const key = process.env.INTERNAL_API_KEY;
+  if (!key || req.get('x-internal-key') !== key) { res.status(403).json({ error: 'forbidden' }); return; }
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const src = ['build', 'agent', 'test', 'backend', 'connector'].includes(String(b.source)) ? String(b.source) : 'build';
+  const msg = String(b.message ?? '').slice(0, 500);
+  if (!msg) { res.status(400).json({ error: 'message ontbreekt' }); return; }
+  await reportError(src as 'build', new Error(msg), { where: String(b.where ?? 'selfupdate').slice(0, 120), detail: String(b.detail ?? '').slice(0, 1500) });
+  res.json({ ok: true });
+});
+
 // Agents still at work (selfupdate asks before restarting the backend). Loopback + INTERNAL_API_KEY.
 app.get('/internal/active-agents', async (req, res) => {
   const key = process.env.INTERNAL_API_KEY;
@@ -230,6 +272,13 @@ app.use(rateLimit({
 app.use('/auth', authRouter);
 app.use('/i18n', i18nRouter);
 app.use('/projects', projectsRouter);
+app.use('/teams', teamFilesRouter);
+app.use('/sharepoint', sharepointRouter);
+app.use('/release-notes', releaseNotesRouter);
+app.use('/backlog', appBacklogRouter);
+app.use('/teams', teamKnowledgeRouter);
+app.use('/teams', teamsRouter);
+app.use('/teamfiles', teamFilesClaudeRouter);
 app.use('/conversations', conversationsRouter);
 app.use('/conversations', streamRouter);
 app.use('/claude-auth', claudeAuthRouter);
@@ -241,7 +290,13 @@ app.use('/requests', adminRequestsRouter);
 app.use('/admin', adminRouter);
 app.use('/usage', usageRouter);
 app.use('/claude-ai', claudeAiRouter);
+app.use('/conversations', uploadsRouter);
+app.use('/internal/files', internalFilesRouter);
 app.use('/conversations', attachmentsRouter);
+app.use('/conversations', conversationSecretsRouter);
+app.use('/audit', auditApiRouter);
+app.use('/conversations', wopiSessionRouter);
+app.use('/wopi', wopiRouter); // Collabora (token-authenticated, see routes/wopi.ts)
 app.use('/models', modelsRouter);
 app.use('/skills', skillsRouter);
 app.use('/groups', groupsRouter);
@@ -252,6 +307,7 @@ app.use('/telegram-bots', telegramBotsRouter);
 app.use('/whatsapp', whatsappRouter);
 app.use('/messenger', messengerRouter);
 app.use('/m365', m365Router);
+app.use('/devicelogin', deviceLoginRouter);
 app.use('/devices', devicesRouter);
 app.use('/lessons', lessonsRouter);
 app.use('/agents', agentsRouter);
@@ -262,9 +318,13 @@ app.use('/tasks', tasksRouter);
 app.use('/session-reset', sessionResetRouter);
 app.use('/assistant', assistantRouter);
 app.use('/insights', insightsRouter);
+app.use('/app-errors', appErrorsRouter);
 app.use('/ninjaone', ninjaoneRouter);
+app.use('/api-proxy', apiProxyRouter);
 app.use('/gripp', grippRouter);
+app.use('/agenthub', agenthubRouter);
 app.use('/m365app', m365appRouter);
+app.use('/m365session', m365SessionRouter);
 app.use('/render', renderRouter);
 app.use('/icloud', icloudRouter);
 app.use('/gmail/oauth', gmailOauthRouter);
@@ -292,10 +352,23 @@ async function start() {
     await ensureTranslationsTable();
     await ensureNasPasswordTables();
     await ensureSettingsTable();
+    await pool.query('ALTER TABLE connectors ADD COLUMN IF NOT EXISTS notes TEXT'); // database/migrations/016_connector_api.sql
     // Microsoft 365 became opt-in per agent: keep explicit read/write entries, drop 'none' (and so every agent without an entry)
     await pool.query(`UPDATE connectors SET config = config || jsonb_build_object('agent_access_v', 2, 'agent_access',
         COALESCE((SELECT jsonb_object_agg(k, v) FROM jsonb_each_text(COALESCE(config->'agent_access', '{}'::jsonb)) AS e(k, v) WHERE v IN ('read', 'write')), '{}'::jsonb))
       WHERE type = 'm365' AND COALESCE((config->>'agent_access_v')::int, 0) < 2`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS conversation_secrets (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        label VARCHAR(64) NOT NULL,
+        value_enc TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (conversation_id, label)
+      )
+    `); // database/migrations/020_conversation_secrets.sql
     await pool.query(`
       CREATE TABLE IF NOT EXISTS conversation_attachments (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -326,6 +399,11 @@ async function start() {
     await pool.query('CREATE INDEX IF NOT EXISTS idx_conv_att_conv ON conversation_attachments(conversation_id)');
     // Sent attachments leave the composer (they stay visible in the message they went with)
     await pool.query('ALTER TABLE conversation_attachments ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ');
+    // Collabora edits: every PutFile is a new version; the last few previous files are kept
+    await pool.query('ALTER TABLE conversation_attachments ADD COLUMN IF NOT EXISTS project_path TEXT');
+    await pool.query('ALTER TABLE conversation_attachments ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1');
+    await pool.query('ALTER TABLE conversation_attachments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()');
+    await pool.query("ALTER TABLE conversation_attachments ADD COLUMN IF NOT EXISTS prev_stored JSONB NOT NULL DEFAULT '[]'::jsonb");
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS default_model VARCHAR(64)');
     await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences JSONB NOT NULL DEFAULT '{}'::jsonb");
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE');
@@ -364,7 +442,11 @@ async function start() {
     await ensureWhatsAppSchema();
     await ensureMessengerSchema();
     await ensureQueueSchema();
+    await ensureM365SessionSchema();
+    await ensureBacklogSchema();
     await ensureSharedProjectSchema();
+    await (await import('./services/unread')).seedReads(); // database/migrations/021_unread_seed.sql (after ensureSharedProjectSchema)
+    await ensureTeamsSchema();
     await ensureDeviceSchema();
     await ensureTransferSchema();
     startTransferSweeper();
@@ -372,6 +454,7 @@ async function start() {
     await ensureAgentsSchema();
     await ensureAgentBotSchema(); // after agents: it references them
     await ensureMemorySchema();
+    await ensureArchiveSchema();
     await ensureUserFilesSchema();
     await ensureAdminRequestsSchema();
     startRequestSweeper();
@@ -381,8 +464,17 @@ async function start() {
     await ensureTasksSchema();
     await ensureDelegationsSchema();
     await ensureInsightsSchema();
+    await ensureAppErrorsSchema();
+    await ensureLargeFilesSchema();
+    startLargeFilesJobs();
     await ensureFederationSchema();
+    await ensureEmergencySchema();
     await ensureConsultSchema();
+    await ensureAgentAuditSchema();
+    initAuditHooks();
+    await ensureAgentLearningSchema();
+    await ensureTeamLearningSchema();
+    void initAudit(); // counters from Redis + replay of the spool file (never blocks startup)
     console.log('✓ Migrations applied');
     // Claude runs as a child of this process, so any stream still flagged at boot died with the previous process.
     const orphaned = await pool.query<{ conversation_id: string; id: string; created_at: Date }>(
@@ -434,11 +526,13 @@ async function start() {
   });
 
   startScheduler();
+  startArchiveJob();
   startProjectMemoryWatcher();
   startTaskScheduler();
   startSessionResetScheduler();
   startConversationPurge();
   startFederationScheduler();
+  startEmergencyScheduler();
   startConsultScheduler();
   startDelegations();
   startDeployWatcher();
@@ -450,8 +544,11 @@ async function start() {
   startModelRefresh();
   void startTelegram();
   void startAgentBots();
+  startAgentLearning();
+  startTeamLearning();
   void startWhatsApp();
   startLearning();
+  startAppErrors();
   setTimeout(() => void resumeTrainings().catch((e) => console.error('[training] hervatten:', e)), 150_000).unref();
 
   // Memory cleanup (archive long unused facts, merge near-duplicates) once a day, after the backup
@@ -464,10 +561,26 @@ async function start() {
     console.log('[backup] Starting scheduled backup');
     createBackup().catch((err: Error) => console.error('[backup] Scheduled backup error:', err));
   });
+
+  // Weekly Docker cleanup (old untagged images and build cache), Sunday 04:30
+  cron.schedule('30 4 * * 0', () => pruneDocker());
 }
+
+// Errors nobody caught: collect them. A rejected promise is reported and the process keeps running (as before, Node
+// would otherwise exit); an uncaught exception leaves the process in an unknown state, so it is reported and then exits.
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason);
+  void reportError('backend', reason instanceof Error ? reason : new Error(String(reason)), { where: 'unhandledRejection' });
+});
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err);
+  const t = setTimeout(() => process.exit(1), 3000); t.unref();
+  reportError('backend', err, { where: 'uncaughtException' }).finally(() => process.exit(1));
+});
 
 process.on('SIGTERM', async () => {
   console.log('SIGTERM received, shutting down gracefully');
+  await flushAudit().catch(() => undefined); // write or spool what is queued (max 3 s)
   await closeAllNas().catch(() => undefined);
   await pool.end();
   await redis.quit();

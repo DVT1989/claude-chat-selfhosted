@@ -8,6 +8,9 @@ import { requireAuth, requireAdmin, auditLog } from '../middleware/auth';
 import { config } from '../config';
 import { AppError } from '../middleware/errorHandler';
 import { getAuthStatus } from '../services/claudeCode';
+import { auditHealth } from '../services/agentAudit';
+import { attributionStats } from '../services/agentAuditHooks';
+import { typeList } from '../services/agentAuditApi';
 
 import { spawn } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
@@ -298,6 +301,21 @@ adminRouter.post('/deploy/cancel-wait', async (_req: Request, res: Response, nex
 });
 
 // Changelog of what was built or changed (CHANGELOG.md in the project folder), shown in Settings > Beheer > Wijzigingen
+/** Audit log health: counters survive a restart (Redis). Warning when events were lost or types are switched off. */
+adminRouter.get('/audit-health', async (_req: Request, res: Response) => {
+  const h = auditHealth();
+  const attribution = await attributionStats();
+  const warnings: string[] = [];
+  if (h.dropped > 0) warnings.push(`${h.dropped} auditregel(s) zijn weggevallen en komen niet meer terug.`);
+  if (h.failed > 0) warnings.push(`${h.failed} schrijfpoging(en) naar de database mislukten (zie 'mislukt').`);
+  if (h.inFile > 0) warnings.push(`${h.inFile} regel(s) staan nog in het noodbestand en worden zodra de database bereikbaar is weggeschreven.`);
+  if (h.disabledTypes.length) warnings.push(`Schrijven is uitgeschakeld voor: ${h.disabledTypes.join(', ')} (AUDIT_DISABLED_TYPES). Acties op die systemen worden niet gelogd.`);
+  if (attribution.proxyNoRun > 0) warnings.push(`${attribution.proxyNoRun} van ${attribution.proxyTotal} proxy-regel(s) konden niet aan een run worden gekoppeld.`);
+  if (attribution.proxyNoAgent > 0) warnings.push(`${attribution.proxyNoAgent} van ${attribution.proxyTotal} proxy-regel(s) hebben geen agent.`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ...h, attribution, hiddenContentTypes: typeList(process.env.AUDIT_HIDDEN_CONTENT_TYPES), warnings });
+});
+
 adminRouter.get('/changelog', (_req: Request, res: Response) => {
   const file = [join(config.projectDir, 'CHANGELOG.md'), '/opt/claude-chat/CHANGELOG.md'].find((f) => existsSync(f));
   res.json({ text: file ? readFileSync(file, 'utf8') : '' });

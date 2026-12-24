@@ -49,6 +49,19 @@ function run(argv) {
 }
 `
 
+// layoutJS: the displays in points, top-left origin, the main display first (the order screencapture -D uses).
+const layoutJS = `ObjC.import('CoreGraphics');
+ObjC.import('AppKit');
+function run() {
+  var out = [], ss = $.NSScreen.screens;
+  for (var i = 0; i < ss.count; i++) {
+    var r = $.CGDisplayBounds(ss.objectAtIndex(i).deviceDescription.objectForKey('NSScreenNumber').unsignedIntValue);
+    out.push({ x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height });
+  }
+  return JSON.stringify(out);
+}
+`
+
 const inputJS = `ObjC.import('ApplicationServices');
 ObjC.import('CoreGraphics');
 ObjC.import('Foundation');
@@ -56,7 +69,17 @@ ObjC.import('AppKit');
 function run(argv) {
   var ops = JSON.parse(argv[0]);
   var nch = 0;
-  var b = $.CGDisplayBounds($.CGMainDisplayID());
+  var b = { origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } };
+  (function () {
+    var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, ss = $.NSScreen.screens;
+    for (var i = 0; i < ss.count; i++) {
+      var r = $.CGDisplayBounds(ss.objectAtIndex(i).deviceDescription.objectForKey('NSScreenNumber').unsignedIntValue);
+      x0 = Math.min(x0, r.origin.x); y0 = Math.min(y0, r.origin.y);
+      x1 = Math.max(x1, r.origin.x + r.size.width); y1 = Math.max(y1, r.origin.y + r.size.height);
+    }
+    if (x1 > x0 && y1 > y0) b = { origin: { x: x0, y: y0 }, size: { width: x1 - x0, height: y1 - y0 } };
+    else b = $.CGDisplayBounds($.CGMainDisplayID());
+  })();
   var W = b.size.width, H = b.size.height;
   var BTN = [0, 2, 1], DOWN = [1, 25, 3], UP = [2, 26, 4], DRAG = [6, 27, 7];
   function pt(o) { return { x: b.origin.x + o.x / 65535 * (W - 1), y: b.origin.y + o.y / 65535 * (H - 1) }; }
@@ -331,6 +354,67 @@ func openPane(name string) error {
 
 // ── Capture ─────────────────────────────────────────────────
 
+type macDisplay struct{ X, Y, W, H int } // points, relative to the top-left corner of all displays together
+
+var (
+	layoutMu   sync.Mutex
+	layoutAt   time.Time
+	layoutList []macDisplay // empty or one entry = a single display: the old single-picture path
+)
+
+// macLayout: the displays, at most every 4 seconds (one osascript call).
+func macLayout() []macDisplay {
+	layoutMu.Lock()
+	defer layoutMu.Unlock()
+	if time.Since(layoutAt) < 4*time.Second {
+		return layoutList
+	}
+	layoutAt = time.Now()
+	p := filepath.Join(os.TempDir(), fmt.Sprintf("claude-agent-layout-%d.js", os.Getpid()))
+	if os.WriteFile(p, []byte(layoutJS), 0o600) != nil {
+		return layoutList
+	}
+	defer os.Remove(p)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", p).Output()
+	if err != nil {
+		return layoutList
+	}
+	var raw []struct{ X, Y, W, H float64 }
+	if json.Unmarshal(bytes.TrimSpace(out), &raw) != nil || len(raw) == 0 || len(raw) > 8 {
+		return layoutList
+	}
+	x0, y0 := raw[0].X, raw[0].Y
+	for _, r := range raw {
+		if r.X < x0 {
+			x0 = r.X
+		}
+		if r.Y < y0 {
+			y0 = r.Y
+		}
+	}
+	list := make([]macDisplay, len(raw))
+	for i, r := range raw {
+		list[i] = macDisplay{int(r.X - x0), int(r.Y - y0), int(r.W), int(r.H)}
+	}
+	layoutList = list
+	return list
+}
+
+// macMonitors: the monitor list for the server (only with two or more displays).
+func macMonitors() []monInfo {
+	l := macLayout()
+	if len(l) < 2 {
+		return nil
+	}
+	out := make([]monInfo, len(l))
+	for i, m := range l {
+		out[i] = monInfo{ID: i + 1, X: m.X, Y: m.Y, W: m.W, H: m.H, Primary: i == 0}
+	}
+	return out
+}
+
 type macCapturer struct {
 	file string
 	ptsW int
@@ -365,15 +449,14 @@ func (c *macCapturer) pointsWidth(pxW int) int {
 }
 
 func (c *macCapturer) grab() ([]byte, int, int, int, int, error) {
-	if out, err := exec.Command("/usr/sbin/screencapture", "-x", "-C", "-t", "jpg", c.file).CombinedOutput(); err != nil {
-		return nil, 0, 0, 0, 0, fmt.Errorf("screencapture: %v %s", err, strings.TrimSpace(string(out)))
+	if l := macLayout(); len(l) >= 2 {
+		if buf, w, h, err := c.grabAll(l); err == nil {
+			return buf, w, h, -1, -1, nil
+		} else {
+			log.Printf("meerdere schermen: %v (terug naar het hoofdscherm)", err)
+		}
 	}
-	f, err := os.Open(c.file)
-	if err != nil {
-		return nil, 0, 0, 0, 0, err
-	}
-	defer f.Close()
-	img, _, err := image.Decode(f)
+	img, err := c.capture(nil)
 	if err != nil {
 		return nil, 0, 0, 0, 0, err
 	}
@@ -388,18 +471,76 @@ func (c *macCapturer) grab() ([]byte, int, int, int, int, error) {
 		c.buf = make([]byte, w*h*4)
 	}
 	c.buf = c.buf[:w*h*4]
+	blit(c.buf, w, 0, 0, img, f1)
+	return c.buf, w, h, -1, -1, nil
+}
+
+// capture: screencapture of the main display (display == nil) or of display n (1 = main), decoded.
+func (c *macCapturer) capture(display *int) (image.Image, error) {
+	args := []string{"-x", "-C", "-t", "jpg"}
+	if display != nil {
+		args = append(args, "-D", strconv.Itoa(*display))
+	}
+	if out, err := exec.Command("/usr/sbin/screencapture", append(args, c.file)...).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("screencapture: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	f, err := os.Open(c.file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	return img, err
+}
+
+// grabAll: every display on one canvas, positioned as in System Settings (points; gaps stay black).
+func (c *macCapturer) grabAll(l []macDisplay) ([]byte, int, int, error) {
+	w, h := 0, 0
+	for _, m := range l {
+		w, h = max(w, m.X+m.W), max(h, m.Y+m.H)
+	}
+	if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+		return nil, 0, 0, errors.New("onbruikbare schermindeling")
+	}
+	if cap(c.buf) < w*h*4 {
+		c.buf = make([]byte, w*h*4)
+	}
+	c.buf = c.buf[:w*h*4]
+	for i := 0; i < len(c.buf); i += 4 {
+		c.buf[i], c.buf[i+1], c.buf[i+2], c.buf[i+3] = 0, 0, 0, 255
+	}
+	for i, m := range l {
+		n := i + 1
+		img, err := c.capture(&n)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("scherm %d: %v", n, err)
+		}
+		f1 := 1
+		if pw := img.Bounds().Dx(); m.W > 0 && pw/m.W >= 2 {
+			f1 = pw / m.W
+		}
+		blit(c.buf, w, m.X, m.Y, img, f1)
+	}
+	return c.buf, w, h, nil
+}
+
+// blit: img scaled down by an integer factor (box filter) into the BGRA canvas dst (width dw) at dx, dy.
+func blit(dst []byte, dw, dx, dy int, img image.Image, f1 int) {
+	b := img.Bounds()
+	w, h := b.Dx()/f1, b.Dy()/f1
+	dh := len(dst) / 4 / dw
 	yc, isYC := img.(*image.YCbCr)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := 0; y < h && dy+y < dh; y++ {
+		for x := 0; x < w && dx+x < dw; x++ {
 			var r, g, bl, n uint32
-			for dy := 0; dy < f1; dy++ {
-				for dx := 0; dx < f1; dx++ {
-					sx, sy := b.Min.X+x*f1+dx, b.Min.Y+y*f1+dy
+			for sy := 0; sy < f1; sy++ {
+				for sx := 0; sx < f1; sx++ {
+					px, py := b.Min.X+x*f1+sx, b.Min.Y+y*f1+sy
 					var cr, cg, cb uint8
 					if isYC {
-						cr, cg, cb = color.YCbCrToRGB(yc.Y[yc.YOffset(sx, sy)], yc.Cb[yc.COffset(sx, sy)], yc.Cr[yc.COffset(sx, sy)])
+						cr, cg, cb = color.YCbCrToRGB(yc.Y[yc.YOffset(px, py)], yc.Cb[yc.COffset(px, py)], yc.Cr[yc.COffset(px, py)])
 					} else {
-						r16, g16, b16, _ := img.At(sx, sy).RGBA()
+						r16, g16, b16, _ := img.At(px, py).RGBA()
 						cr, cg, cb = uint8(r16>>8), uint8(g16>>8), uint8(b16>>8)
 					}
 					r += uint32(cr)
@@ -408,11 +549,10 @@ func (c *macCapturer) grab() ([]byte, int, int, int, int, error) {
 					n++
 				}
 			}
-			o := (y*w + x) * 4
-			c.buf[o], c.buf[o+1], c.buf[o+2], c.buf[o+3] = byte(bl/n), byte(g/n), byte(r/n), 255
+			o := ((dy+y)*dw + dx + x) * 4
+			dst[o], dst[o+1], dst[o+2], dst[o+3] = byte(bl/n), byte(g/n), byte(r/n), 255
 		}
 	}
-	return c.buf, w, h, -1, -1, nil
 }
 
 // ── Input ───────────────────────────────────────────────────
@@ -518,7 +658,7 @@ func (m *macInjector) apply(ev inputEvent) {
 // ── Clipboard (pbpaste / pbcopy); no monitor list or secure desktop on macOS ──
 
 func secureDesktop() bool     { return false }
-func listMonitors() []monInfo { return nil }
+func listMonitors() []monInfo { return macMonitors() }
 func clipStamp() uint64       { return 0 } // no change counter without cgo: the text is compared instead
 
 func clipRead() (string, bool) {

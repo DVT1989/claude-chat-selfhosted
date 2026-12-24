@@ -5,6 +5,7 @@
  * mail, shared mailboxes, OneDrive/SharePoint and calendar can be managed (only what the account itself may);
  * Intune apps can be added and assigned. One connector per tenant.
  */
+import { dlTrack, dlFinish } from './deviceLoginRegistry';
 import { query } from '../db';
 import { encrypt, decrypt } from './crypto';
 
@@ -24,31 +25,41 @@ const READ_ONLY = [
   'Mail.Read', 'Mail.Read.Shared', 'Files.Read.All', 'Sites.Read.All', 'Calendars.Read', 'Calendars.Read.Shared', 'Contacts.Read',
 ];
 export const M365_READ_SCOPES = toScope(READ_ONLY);
-/** Full set the user consents to when linking (also the read rights, so a read-only token can be asked for later). */
-export const M365_SCOPES = toScope([...new Set([...BASE_SCOPES, ...READ_ONLY,
+/** The set before Tasks.ReadWrite (2026-11-25 .. 2026-12-02): kept as fallback so a tenant that has not linked again yet keeps these rights. */
+const WRITE_SET_BEFORE_TASKS = [...new Set([...BASE_SCOPES, ...READ_ONLY,
   'Mail.ReadWrite', 'Mail.ReadWrite.Shared', // manage own mailbox + shared mailboxes this account may open
   'Mail.Send', 'Mail.Send.Shared', // send (also as/on behalf of a shared mailbox where the account may)
   'Files.ReadWrite.All', // OneDrive and SharePoint files this account can open, and write where it may edit
   'Sites.ReadWrite.All', // SharePoint sites and lists this account can open
   'Calendars.ReadWrite', 'Calendars.ReadWrite.Shared', // own and shared calendars
   'Contacts.ReadWrite',
-])]);
+])];
+/** Full set the user consents to when linking (also the read rights, so a read-only token can be asked for later). */
+const WRITE_SET_BEFORE_TEAMS = [...WRITE_SET_BEFORE_TASKS,
+  'Tasks.ReadWrite', // Microsoft To Do (/me/todo/lists and tasks) of this account
+];
+export const M365_SCOPES = toScope([...WRITE_SET_BEFORE_TEAMS,
+  'Team.ReadBasic.All', 'Channel.ReadBasic.All', // list joined teams and their channels
+  'ChannelMessage.Send', // post a channel message as this account (only after the user confirms); no edit/delete
+]);
 /** Earlier scope sets, newest first: a tenant linked before keeps working with what it consented to until it links again. */
 const OLDER_SCOPES = [
+  toScope(WRITE_SET_BEFORE_TEAMS), // 2026-12-02 (Tasks, no Teams)
+  toScope(WRITE_SET_BEFORE_TASKS), // 2026-11-25 .. 2026-12-02
   toScope([...BASE_SCOPES, 'Mail.Read', 'Mail.Read.Shared', 'Files.ReadWrite.All', 'Calendars.Read']), // 2026-11-20 .. 2026-11-25
   toScope([...BASE_SCOPES, 'Mail.Read', 'Mail.Read.Shared', 'Files.Read.All']), // before 2026-11-20
 ];
 const consentMissing = (t: Record<string, unknown>) =>
   !t.access_token && /AADSTS65001|consent|invalid_scope|AADSTS70000/i.test(String(t.error_description ?? t.error ?? ''));
 
-const loginBase = () => process.env.M365_LOGIN_BASE ?? 'https://login.microsoftonline.com';
-const graphBase = () => process.env.M365_GRAPH_BASE ?? 'https://graph.microsoft.com';
+export const loginBase = () => process.env.M365_LOGIN_BASE ?? 'https://login.microsoftonline.com';
+export const graphBase = () => process.env.M365_GRAPH_BASE ?? 'https://graph.microsoft.com';
 
 export interface DeviceLogin { userCode: string; verificationUri: string; expiresAt: string }
 type Pending = { status: 'pending' | 'done' | 'error'; message?: string; tenantName?: string; login: DeviceLogin };
 const pending = new Map<string, Pending>();
 
-async function form(url: string, body: Record<string, string>): Promise<Record<string, unknown>> {
+export async function form(url: string, body: Record<string, string>): Promise<Record<string, unknown>> {
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -102,8 +113,8 @@ async function saveTenant(userId: string, tokens: Record<string, unknown>): Prom
 }
 
 /** Start a device-code login; the backend keeps polling until the user signed in (or it expired). */
-export async function startDeviceLogin(userId: string, pollMs?: number): Promise<DeviceLogin> {
-  const d = await form(`${loginBase()}/organizations/oauth2/v2.0/devicecode`, { client_id: M365_CLIENT_ID, scope: M365_SCOPES });
+export async function startDeviceLogin(userId: string, pollMs?: number, save?: (tokens: Record<string, unknown>) => Promise<string>, scope: string = M365_SCOPES): Promise<DeviceLogin> {
+  const d = await form(`${loginBase()}/organizations/oauth2/v2.0/devicecode`, { client_id: M365_CLIENT_ID, scope });
   if (!d.device_code) throw new Error(String(d.error_description ?? 'Microsoft gaf geen code terug'));
   const login: DeviceLogin = {
     userCode: String(d.user_code),
@@ -112,6 +123,7 @@ export async function startDeviceLogin(userId: string, pollMs?: number): Promise
   };
   const state: Pending = { status: 'pending', login };
   pending.set(userId, state);
+  dlTrack(login.userCode);
   const interval = pollMs ?? Number(d.interval ?? 5) * 1000;
   void (async () => {
     while (pending.get(userId) === state && Date.now() < Date.parse(login.expiresAt)) {
@@ -121,20 +133,20 @@ export async function startDeviceLogin(userId: string, pollMs?: number): Promise
       }).catch(() => ({ error: 'network' }) as Record<string, unknown>);
       if (t.access_token) {
         try {
-          state.tenantName = await saveTenant(userId, t);
-          state.status = 'done';
+          state.tenantName = await (save ?? ((tk) => saveTenant(userId, tk)))(t);
+          state.status = 'done'; dlFinish(login.userCode, true);
         } catch (err) {
-          state.status = 'error'; state.message = (err as Error).message;
+          state.status = 'error'; dlFinish(login.userCode, false); state.message = (err as Error).message;
         }
         return;
       }
       if (t.error && !['authorization_pending', 'slow_down', 'network'].includes(String(t.error))) {
-        state.status = 'error';
+        state.status = 'error'; dlFinish(login.userCode, false);
         state.message = String(t.error_description ?? t.error).split('\n')[0];
         return;
       }
     }
-    if (state.status === 'pending') { state.status = 'error'; state.message = 'De code is verlopen. Probeer het opnieuw.'; }
+    if (state.status === 'pending') { state.status = 'error'; dlFinish(login.userCode, false); state.message = 'De code is verlopen. Probeer het opnieuw.'; }
   })();
   return login;
 }

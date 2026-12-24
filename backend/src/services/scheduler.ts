@@ -6,9 +6,11 @@ import { redis } from '../redis';
 import { sendPushToUser } from './pushNotifications';
 import { getAuthStatus } from './claudeCode';
 import { query } from '../db';
-import { hasRoomNow } from './claudeAccounts';
+import { roomSlots, clearLimitsForUser } from './claudeAccounts';
 
 const SCHEDULE_KEY = 'resume_schedules';
+/** Same text as stream.ts uses when it plans a resume after a limit. */
+const LIMIT_CONTINUE_PROMPT = 'Je werd net onderbroken door een gebruikslimiet. Ga verder met mijn vorige vraag, precies waar je gebleven was.';
 
 export interface ScheduledResume {
   userId: string;
@@ -121,69 +123,131 @@ export async function getScheduledResumeTime(conversationId: string): Promise<Da
   return null;
 }
 
+/** Start one planned resume (the member is already taken out of the zset by the caller). Never throws. */
+async function runMember(member: string): Promise<void> {
+  const pipeIdx = member.indexOf('|');
+  if (pipeIdx === -1) return;
+  let item: ScheduledResume;
+  try {
+    item = JSON.parse(member.slice(pipeIdx + 1)) as ScheduledResume;
+  } catch {
+    return;
+  }
+
+  try {
+    const authStatus = await getAuthStatus(item.userId);
+    if (authStatus !== 'authenticated') {
+      console.log(`[scheduler] Skip ${item.conversationId}: not authenticated`);
+      return;
+    }
+    const conv = (await query<{ id: string; model: string; metadata: Record<string, unknown>; title: string }>(
+      "SELECT id, model, metadata, title FROM conversations WHERE id = $1 AND status != 'deleted'", [item.conversationId])).rows[0];
+    if (!conv) { console.log(`[scheduler] Conversation ${item.conversationId} not found`); return; }
+    const u = (await query<{ role: string; language: string | null }>('SELECT role, language FROM users WHERE id = $1 AND is_active = true', [item.userId])).rows[0];
+    if (!u) return;
+    // Interrupted agents: only those Claude did not resume itself in the meantime
+    const agents = await stillInterrupted(item.conversationId, item.agents ?? []);
+    const text = [item.message, ...agents.map(agentResumeLine)].filter(Boolean).join('\n\n');
+    if (!text) { console.log(`[scheduler] ${item.conversationId}: agents al hervat, niets te doen`); return; }
+    // Same path as a normal message: right workspace (admin chat too), live in the app, queue continues afterwards
+    const { startConversationRun } = await import('../routes/stream');
+    const r = await startConversationRun({
+      userId: item.userId, role: u.role, language: u.language ?? 'nl', conv, attachmentIds: [], push: true,
+      userMessage: text, auto: item.message ? (item.createdAt ? 'limit' : undefined) : 'agent',
+    });
+    if (r.busy) {
+      await scheduleResume(item, new Date(Date.now() + 60_000));
+      return;
+    }
+    if ((conv.metadata as { push_on?: boolean }).push_on) await notifyUserIfAway(item.userId, 'Claude is weer bezig', `Vervolg op: ${conv.title ?? 'gesprek'}`, `/chat/${item.conversationId}`, item.conversationId).catch(() => {});
+    console.log(`[scheduler] resume started for conversation ${item.conversationId}`);
+  } catch (err) {
+    console.error(`[scheduler] Error processing ${item.conversationId}:`, err);
+  }
+}
+
+/** Members of the zset that belong to one user. */
+async function membersOf(userId: string): Promise<string[]> {
+  const all = await redis.zrange(SCHEDULE_KEY, '0', '-1');
+  return all.filter((m) => {
+    try { return (JSON.parse(m.slice(m.indexOf('|') + 1)) as ScheduledResume).userId === userId; } catch { return false; }
+  });
+}
+
+const kicking = new Set<string>();
+/** accounts with room per user at the previous check: a new one is an account change (extra usage, reset, linked) */
+const lastRoom = new Map<string, Set<number>>();
+
+/**
+ * Event: the accounts of a user changed (added, linked to an agent, switched, extra usage on, limit lifted).
+ * Everything that waits for room - planned resumes and workplaces interrupted by a limit - is tried right now,
+ * once, whatever the percentage says. A run that hits the limit again plans itself again (stream.ts); nothing here
+ * retries it, so there is no loop. Returns how many resumes were started.
+ */
+export async function resumeUserNow(userId: string, reason: string): Promise<number> {
+  if (kicking.has(userId)) return 0; // an attempt for this user is already under way
+  kicking.add(userId);
+  let started = 0;
+  try {
+    clearLimitsForUser(userId); // old limit locks would only push the run to the wrong account
+    const members = await membersOf(userId);
+    const planned = new Set(members.map((m) => m.slice(0, m.indexOf('|'))));
+    // workplaces cut off by the limit without a plan (plan lost or never made): continue them too
+    const orphans = (await query<{ conversation_id: string }>(
+      "SELECT conversation_id FROM agent_delegations WHERE user_id = $1 AND status = 'interrupted' AND error = 'Gebruikslimiet'", [userId]).catch(() => ({ rows: [] as Array<{ conversation_id: string }> }))).rows
+      .filter((r) => !planned.has(r.conversation_id));
+    for (const o of orphans) {
+      members.push(`${o.conversation_id}|${JSON.stringify({ userId, conversationId: o.conversation_id, message: LIMIT_CONTINUE_PROMPT, createdAt: Date.now() } satisfies ScheduledResume)}`);
+    }
+    for (const m of members) {
+      if (await redis.zrem(SCHEDULE_KEY, m) === 0 && !orphans.some((o) => m.startsWith(`${o.conversation_id}|`))) continue; // taken by the 30 s check meanwhile
+      await runMember(m);
+      started++;
+    }
+    console.log(`[scheduler] ${reason}: ${started} resume(s) tried for user ${userId}`);
+  } catch (err) {
+    console.error('[scheduler] resumeUserNow failed:', err);
+  } finally {
+    kicking.delete(userId);
+  }
+  return started;
+}
+
+/** Fire and forget version for routes: never delays or fails the request. */
+export function kickResumes(userId: string, reason: string): void {
+  setTimeout(() => { void resumeUserNow(userId, reason); }, 500); // the new login / setting is on disk by then
+}
+
 /** Execute all due resumes. Called every 30 s. */
 async function processScheduled(): Promise<void> {
   const now = Date.now();
   const due = await redis.zrangebyscore(SCHEDULE_KEY, 0, now);
-  // Early start: a subscription has clear room again (manual reset, new window). Only for
-  // automatic schedules at least 3 minutes old, so a fresh limit is not retried in a loop.
+  // Early start: a subscription has clear room again (manual reset, new window, extra usage, new account).
+  // A newly appeared account with room starts at once; otherwise only automatic schedules at least
+  // 3 minutes old, so a fresh limit is not retried in a loop.
   const later = await redis.zrangebyscore(SCHEDULE_KEY, `(${now}`, '+inf');
   const roomCache = new Map<string, boolean>();
   for (const m of later) {
     try {
       const it = JSON.parse(m.slice(m.indexOf('|') + 1)) as ScheduledResume;
-      if (!it.createdAt || now - it.createdAt < 3 * 60_000) continue;
-      if (!roomCache.has(it.userId)) roomCache.set(it.userId, await hasRoomNow(it.userId));
-      if (roomCache.get(it.userId)) due.push(m);
+      if (!it.createdAt) continue;
+      if (!roomCache.has(it.userId)) {
+        const slots = new Set(await roomSlots(it.userId));
+        const prev = lastRoom.get(it.userId);
+        lastRoom.set(it.userId, slots);
+        roomCache.set(it.userId, !!prev && [...slots].some((s) => !prev.has(s)));
+        if (roomCache.get(it.userId)) console.log(`[scheduler] account met ruimte erbij voor ${it.userId}`);
+      }
+      const gained = roomCache.get(it.userId);
+      if (gained || (now - it.createdAt >= 3 * 60_000 && (lastRoom.get(it.userId)?.size ?? 0) > 0)) due.push(m);
     } catch { /* skip */ }
   }
   if (due.length === 0) return;
 
   for (const member of due) {
-
-// Remove first — prevent double execution on restart
-    await redis.zrem(SCHEDULE_KEY, member);
-
-    const pipeIdx = member.indexOf('|');
-    if (pipeIdx === -1) continue;
-
-    let item: ScheduledResume;
-    try {
-      item = JSON.parse(member.slice(pipeIdx + 1)) as ScheduledResume;
-    } catch {
-      continue;
-    }
-
-    try {
-      const authStatus = await getAuthStatus(item.userId);
-      if (authStatus !== 'authenticated') {
-        console.log(`[scheduler] Skip ${item.conversationId}: not authenticated`);
-        continue;
-      }
-      const conv = (await query<{ id: string; model: string; metadata: Record<string, unknown>; title: string }>(
-        "SELECT id, model, metadata, title FROM conversations WHERE id = $1 AND status != 'deleted'", [item.conversationId])).rows[0];
-      if (!conv) { console.log(`[scheduler] Conversation ${item.conversationId} not found`); continue; }
-      const u = (await query<{ role: string; language: string | null }>('SELECT role, language FROM users WHERE id = $1 AND is_active = true', [item.userId])).rows[0];
-      if (!u) continue;
-      // Interrupted agents: only those Claude did not resume itself in the meantime
-      const agents = await stillInterrupted(item.conversationId, item.agents ?? []);
-      const text = [item.message, ...agents.map(agentResumeLine)].filter(Boolean).join('\n\n');
-      if (!text) { console.log(`[scheduler] ${item.conversationId}: agents al hervat, niets te doen`); continue; }
-      // Same path as a normal message: right workspace (admin chat too), live in the app, queue continues afterwards
-      const { startConversationRun } = await import('../routes/stream');
-      const r = await startConversationRun({
-        userId: item.userId, role: u.role, language: u.language ?? 'nl', conv, attachmentIds: [], push: true,
-        userMessage: text, auto: item.message ? (item.createdAt ? 'limit' : undefined) : 'agent',
-      });
-      if (r.busy) {
-        await scheduleResume(item, new Date(Date.now() + 60_000));
-        continue;
-      }
-      if ((conv.metadata as { push_on?: boolean }).push_on) await notifyUserIfAway(item.userId, 'Claude is weer bezig', `Vervolg op: ${conv.title ?? 'gesprek'}`, `/chat/${item.conversationId}`, item.conversationId).catch(() => {});
-      console.log(`[scheduler] resume started for conversation ${item.conversationId}`);
-    } catch (err) {
-      console.error(`[scheduler] Error processing ${item.conversationId}:`, err);
-    }
+    // Remove first, prevent double execution on restart; 0 = someone else took it
+    if (await redis.zrem(SCHEDULE_KEY, member) === 0) continue;
+    await runMember(member);
   }
 }
 

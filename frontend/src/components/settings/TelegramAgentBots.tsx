@@ -4,20 +4,14 @@ import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import EmptyState from '@/components/ui/EmptyState';
 import { NavIcons } from '@/components/navItems';
-import { AgentAvatar } from '@/components/chat/AgentBubble';
-import { telegramBots, type AgentBot, type AgentBotOverview, type AgentBotChatter } from '@/lib/api';
+import { telegramBots, whatsapp, type WaNumber, type InviteTtl, type AgentBot, type AgentBotOverview, type AgentBotChatter } from '@/lib/api';
 import MessengerLink from '@/components/settings/MessengerLink';
+import { AgentPicker, Chevron, ChatterRow as SharedRow, ChoiceSheet, LinkRow, Opt, Request as SharedRequest, initials, sec, when } from '@/components/settings/BotShared';
 
 const input = 'tg-input';
 const primary = 'tg-btn p';
 const secondary = 'tg-btn s';
 const danger = 'tg-btn d';
-
-function when(iso: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('nl-NL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-}
 
 /** All Telegram bots in one list, each the same: agents optional, chatters, links and options under Geavanceerd. */
 export default function TelegramAgentBots() {
@@ -90,30 +84,6 @@ export default function TelegramAgentBots() {
   );
 }
 
-function AgentPicker({ agents, value, onChange }: { agents: AgentBotOverview['agents']; value: string[]; onChange: (v: string[]) => void }) {
-  if (!agents.length) return <p className="tg-hint">Je hebt nog geen agents. Maak er een op de agents-pagina.</p>;
-  return (
-    <div className="tg-agent-grid">
-      {agents.map((a) => {
-        const on = value.includes(a.id);
-        return (
-          <button key={a.id} type="button" aria-pressed={on} className="tg-agent-tile"
-            onClick={() => onChange(on ? value.filter((v) => v !== a.id) : [...value, a.id])}>
-            <span className="tg-agent-av">
-              <AgentAvatar name={a.name} avatar={a.avatar} color={a.color} className="w-11 h-11 text-sm" />
-              <span className="tg-agent-check" aria-hidden>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6 9 17l-5-5" /></svg>
-              </span>
-            </span>
-            <span className="tg-agent-name">{a.name}</span>
-            {a.shared_by ? <small>van {a.shared_by}</small> : null}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 function BotForm({ agents, busy, onSave, onCancel }: {
   agents: AgentBotOverview['agents']; busy: boolean; onCancel: () => void;
   onSave: (v: { name: string; botToken: string; agentIds: string[]; ratePerHour: number }) => void;
@@ -151,18 +121,6 @@ function BotForm({ agents, busy, onSave, onCancel }: {
 
 const STATUS_LABEL: Record<string, string> = { ok: 'Actief', off: 'Uit', error: 'Fout' };
 
-function initials(name: string): string {
-  const w = name.trim().split(/\s+/).filter(Boolean);
-  if (!w.length) return '?';
-  return (w.length > 1 ? w[0][0] + w[w.length - 1][0] : w[0].slice(0, 2)).toUpperCase();
-}
-
-const sec = (n: number) => ({ ['--s' as string]: n });
-
-function Chevron({ size = 16 }: { size?: number }) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m6 9 6 6 6-6" /></svg>;
-}
-
 function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
   bot: AgentBot; agents: AgentBotOverview['agents']; index: number; open: boolean; busy: boolean;
   onToggle: () => void; act: (fn: () => Promise<AgentBotOverview>) => Promise<boolean>;
@@ -175,7 +133,10 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
   const [adv, setAdv] = useState(false);
   const [restOpen, setRestOpen] = useState(false);
   const [menu, setMenu] = useState<string | null>(null);
-  const [own, setOwn] = useState<{ code: string; expiresAt: string; link: string | null } | null>(null);
+  const [invTtl, setInvTtl] = useState<InviteTtl>('24h');
+  const [invMax, setInvMax] = useState('');
+  const [grpRate, setGrpRate] = useState(String(bot.groupRatePerHour));
+  const [own, setOwn] = useState<{ code: string; expiresAt: string | null; link: string | null } | null>(null);
   const [copied, setCopied] = useState('');
   const [err, setErr] = useState('');
   const pending = bot.chatters.filter((c) => c.status === 'pending');
@@ -210,10 +171,8 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
     try { const url = await resizeToDataUrl(file, 256); await act(() => telegramBots.update(bot.id, { avatar: url })); }
     catch (e) { setErr((e as Error).message); }
   }
-  const opt = (k: 'optCommands' | 'optFull' | 'optMessenger' | 'optPreMessage', v: boolean) => void act(() => telegramBots.update(bot.id, { [k]: v }));
+  const opt = (k: 'optCommands' | 'optFull' | 'optMessenger' | 'optPreMessage' | 'optGroups' | 'optGroupRead', v: boolean) => void act(() => telegramBots.update(bot.id, { [k]: v }));
   function reset() { setIds(bot.agentIds); setName(bot.name); setRate(String(bot.ratePerHour)); }
-
-  const rowProps = { bot, busy, act, menu, setMenu };
 
   return (
     <div className="wa-row-in bg-(--input) border border-(--border) rounded-card" style={{ ['--i' as string]: index }}>
@@ -227,7 +186,7 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
         <span className="min-w-0 flex-1">
           <span className="tg-title block truncate">{bot.name}</span>
           <span className="tg-sub block truncate">{bot.botUsername ? `@${bot.botUsername} · ` : ''}{STATUS_LABEL[bot.status] ?? bot.status}</span>
-          <span className="tg-sub block truncate" style={{ marginTop: 0 }}>{agentNames} · {approved.length} chatter{approved.length === 1 ? '' : 's'}</span>
+          <span className="tg-sub block truncate" style={{ marginTop: 0 }}>{agentNames} · {approved.length} chatter{approved.length === 1 ? '' : 's'}{bot.enabled && !hasOwner && <span className="text-(--warn)"> · nog geen eigenaar</span>}</span>
         </span>
         {pending.length > 0 && <span className="shrink-0 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-(--accent-strong) text-white">{pending.length} nieuw</span>}
         <span className={`text-(--muted) shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}><Chevron /></span>
@@ -236,7 +195,7 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
       {/* pending requests stay visible without opening the card */}
       {!open && pending.length > 0 && (
         <div className="px-4 pb-4">
-          <div className="tg-list is-new">{pending.map((c) => <Request key={c.id} c={c} bot={bot} busy={busy} act={act} />)}</div>
+          <div className="tg-list is-new">{pending.map((c) => <SharedRequest key={c.id} c={c} busy={busy} onDecide={(a) => void act(() => telegramBots.decide(bot.id, c.id, a))} />)}</div>
         </div>
       )}
 
@@ -310,33 +269,47 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
               <div className="tg-sec-h"><span>Chatters</span><span className="tg-count">{approved.length}</span></div>
               {pending.length > 0 && (
                 <div className="tg-list is-new" style={{ marginBottom: 10 }}>
-                  {pending.map((c) => <Request key={c.id} c={c} bot={bot} busy={busy} act={act} />)}
+                  {pending.map((c) => <SharedRequest key={c.id} c={c} busy={busy} onDecide={(a) => void act(() => telegramBots.decide(bot.id, c.id, a))} />)}
                 </div>
               )}
               <div className="tg-list">
                 {!approved.length && <p className="tg-hint" style={{ padding: '16px 12px' }}>Nog niemand.</p>}
-                {approved.map((c) => <ChatterRow key={c.id} c={c} {...rowProps} />)}
+                {approved.map((c) => <SharedRow key={c.id} c={c} busy={busy} menu={menu} setMenu={setMenu} onDecide={(a) => void act(() => telegramBots.decide(bot.id, c.id, a))} />)}
                 {rest.length > 0 && (
                   <button type="button" className="tg-disc" style={{ minHeight: 44, fontSize: 13, color: 'var(--muted)', fontWeight: 400 }}
                     aria-expanded={restOpen} onClick={() => setRestOpen(!restOpen)}>
                     Geweigerd of ingetrokken ({rest.length})<Chevron />
                   </button>
                 )}
-                {restOpen && rest.map((c) => <ChatterRow key={c.id} c={c} {...rowProps} />)}
+                {restOpen && rest.map((c) => <SharedRow key={c.id} c={c} busy={busy} menu={menu} setMenu={setMenu} onDecide={(a) => void act(() => telegramBots.decide(bot.id, c.id, a))} />)}
               </div>
             </section>
 
             <section className="tg-sec" style={sec(3)}>
               <div className="tg-sec-h">Koppelen</div>
+              {bot.enabled && !hasOwner && (
+                <p className="tg-hint" style={{ marginBottom: 10, color: 'var(--warn)' }}>Nog geen eigenaar. Zonder eigenaar kunnen taken en chats niet via deze bot naar Telegram versturen. Tik op Koppel mezelf en stuur de code naar de bot.</p>
+              )}
+              <div className="tg-inv">
+                <label className="tg-hint block" htmlFor={`ttl-${bot.id}`}>Uitnodiging geldig voor</label>
+                <div className="flex gap-2" style={{ marginTop: 4, marginBottom: 10 }}>
+                  <select id={`ttl-${bot.id}`} className={input} value={invTtl} onChange={(e) => setInvTtl(e.target.value as InviteTtl)}>
+                    <option value="1h">1 uur</option><option value="24h">24 uur</option><option value="7d">7 dagen</option><option value="none">Zonder einde</option>
+                  </select>
+                  <input className={input} type="number" min={1} max={1000} inputMode="numeric" placeholder="Max. keer te gebruiken" aria-label="Maximum aantal keer gebruiken"
+                    value={invMax} onChange={(e) => setInvMax(e.target.value.replace(/\D/g, ''))} />
+                </div>
+              </div>
               <div className="tg-btns cols">
                 <button type="button" className={secondary} disabled={busy || !bot.enabled} onClick={() => void ownerLink()}>
                   {hasOwner ? 'Opnieuw koppelen' : 'Koppel mezelf'}
                 </button>
                 <button type="button" className={secondary} disabled={busy || !bot.enabled}
-                  onClick={() => void act(async () => { await telegramBots.code(bot.id, 'invite'); return telegramBots.list(); })}>
+                  onClick={() => void act(async () => { await telegramBots.code(bot.id, 'invite', { ttl: invTtl, maxUses: invMax ? Number(invMax) : null }); return telegramBots.list(); })}>
                   {bot.invite ? 'Nieuwe uitnodigingslink' : 'Uitnodigingslink'}
                 </button>
               </div>
+              {open && <WhatsAppLink botId={bot.id} />}
               {own && (
                 <div className="tg-link">
                   <p className="tg-hint" style={{ marginBottom: 6 }}>Geldig tot {when(own.expiresAt)}. Daarmee word jij de eigenaar van deze bot, zonder goedkeuring.</p>
@@ -350,10 +323,17 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
               )}
               {bot.invite && (
                 <div className="tg-link">
-                  <p className="tg-hint" style={{ marginBottom: 6 }}>Uitnodiging, geldig tot {when(bot.invite.expiresAt)}. Wie hem opent is meteen goedgekeurd.</p>
+                  <p className="tg-hint" style={{ marginBottom: 6 }}>
+                    Uitnodiging, {bot.invite.expiresAt ? `geldig tot ${when(bot.invite.expiresAt)}` : 'zonder einde'}
+                    {bot.invite.maxUses ? `, ${bot.invite.uses} van ${bot.invite.maxUses} keer gebruikt` : bot.invite.uses ? `, ${bot.invite.uses} keer gebruikt` : ''}. Wie hem opent is meteen goedgekeurd.
+                  </p>
                   <div className="flex items-start gap-2">
                     <code className="flex-1 min-w-0">{bot.invite.link}</code>
                     <button type="button" className="tg-btn g shrink-0" onClick={() => void copy(bot.invite!.link, 'inv')}>{copied === 'inv' ? 'Gekopieerd' : 'Kopiëren'}</button>
+                  </div>
+                  <div className="tg-share">
+                    {bot.invite.qr && <img src={bot.invite.qr} alt="QR-code van de uitnodigingslink" width={160} height={160} className="tg-qr" />}
+                    <a className="tg-btn s" href={`https://t.me/share/url?url=${encodeURIComponent(bot.invite.link)}&text=${encodeURIComponent(`Praat met ${bot.name} op Telegram`)}`} target="_blank" rel="noreferrer">Delen via Telegram</a>
                   </div>
                 </div>
               )}
@@ -372,8 +352,22 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
                       <Opt checked={bot.optPreMessage} disabled={busy} onChange={(v) => opt('optPreMessage', v)}
                         label="Voorafberichtje bij lang antwoord" hint="Duurt een antwoord langer dan 5 seconden, dan stuurt de bot eerst een kort berichtje als 'Momentje, ik ga het even voor je uitzoeken'. Uit: alleen de typ-indicator ('typt...')." />
                       <Opt checked={bot.optMessenger} disabled={busy} onChange={(v) => opt('optMessenger', v)}
-                        label="WhatsApp-koppeling" hint="Deze bot is je berichtenkanaal: gesprekken uit de app doorzetten, meldingen van taken en /whatsapp. Kan maar bij één bot aan staan." />
+                        label="Meldingen en taken via deze bot" hint="Deze bot is je standaardkanaal voor meldingen van taken en gesprekken uit de app. Kan maar bij één bot aan staan; per taak kun je een andere bot kiezen. Staat het bij geen enkele bot aan, dan gebruiken we de eerste actieve bot met een gekoppelde eigenaar." />
                       {bot.optMessenger && <div className="wa-row-in" style={{ padding: 12 }}><MessengerLink channel="telegram" /></div>}
+                      <Opt checked={bot.optGroups} disabled={busy} onChange={(v) => opt('optGroups', v)}
+                        label="Groepen" hint="De bot mag aan een groep worden toegevoegd, na jouw goedkeuring hier. Hij antwoordt alleen op @naam, een antwoord op zijn bericht of een commando. Eén gedeeld gesprek per groep, altijd met gastrechten: nooit jouw koppelingen of Microsoft 365, ook niet als jij zelf iets vraagt." />
+                      {bot.optGroups && (
+                        <div className="wa-row-in">
+                          <Opt checked={bot.optGroupRead} disabled={busy} onChange={(v) => opt('optGroupRead', v)}
+                            label="Meelezen" hint="Houdt de laatste 25 groepsberichten bij als context. Werkt alleen met privacymodus uit: zet in @BotFather /setprivacy op Disable en voeg de bot daarna opnieuw toe aan de groep." />
+                          <div className="tg-opt">
+                            <span><label className="tg-t block" htmlFor={`gr-${bot.id}`}>Limiet per uur per groep</label><span className="tg-hint block">Aantal vragen aan de bot per uur. 0 = geen limiet.</span></span>
+                            <input id={`gr-${bot.id}`} className={input} style={{ width: 88 }} type="number" min={0} max={1000} inputMode="numeric" value={grpRate} disabled={busy}
+                              onChange={(e) => setGrpRate(e.target.value.replace(/\D/g, ''))}
+                              onBlur={() => { const n = Number(grpRate) || 0; if (n !== bot.groupRatePerHour) void act(() => telegramBots.update(bot.id, { groupRatePerHour: n })); }} />
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -415,72 +409,6 @@ function BotCard({ bot, agents, index, open, busy, onToggle, act }: {
   );
 }
 
-function Opt({ checked, disabled, onChange, label, hint }: { checked: boolean; disabled: boolean; onChange: (v: boolean) => void; label: string; hint: string }) {
-  return (
-    <div className="tg-opt">
-      <span><span className="tg-t block">{label}</span><span className="tg-hint block">{hint}</span></span>
-      <button type="button" role="switch" aria-checked={checked} aria-label={label} className="ll-switch" disabled={disabled} onClick={() => onChange(!checked)} />
-    </div>
-  );
-}
-
-function ChatterRow({ c, bot, busy, act, menu, setMenu }: {
-  c: AgentBotChatter; bot: AgentBot; busy: boolean; act: (fn: () => Promise<AgentBotOverview>) => Promise<boolean>;
-  menu: string | null; setMenu: (v: string | null) => void;
-}) {
-  const active = c.status === 'approved';
-  const isOpen = menu === c.id;
-  const [menuMounted, setMenuMounted] = useState(false);
-  useEffect(() => {
-    if (isOpen) { setMenuMounted(true); return; }
-    const id = setTimeout(() => setMenuMounted(false), 150);
-    return () => clearTimeout(id);
-  }, [isOpen]);
-  const meta = active
-    ? (c.lastActive ? `Laatst actief ${when(c.lastActive)}` : `Goedgekeurd ${when(c.decidedAt)}`)
-    : (c.status === 'denied' ? 'Geweigerd' : 'Ingetrokken');
-  const main = (
-    <>
-      <span className="tg-ava" aria-hidden>{initials(c.name)}</span>
-      <span className="min-w-0 flex-1">
-        <span className="tg-name">
-          <span className="min-w-0 truncate">{c.name}</span>
-          {c.username && <em>@{c.username}</em>}
-          {c.isOwner && <span className="tg-pill">jij</span>}
-        </span>
-        <span className="tg-meta block">{meta}</span>
-      </span>
-    </>
-  );
-  return (
-    <div className="tg-row" data-tg-menu>
-      {c.conversationId
-        ? <Link href={`/chat/${c.conversationId}`} className="tg-row-main">{main}</Link>
-        : <div className="tg-row-main">{main}</div>}
-      <button type="button" id={`tgm-${c.id}`} className="tg-more" aria-label={`Acties voor ${c.name}`} aria-haspopup="menu" aria-expanded={isOpen}
-        disabled={busy} onClick={() => setMenu(isOpen ? null : c.id)}>
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden><circle cx="12" cy="5" r="1.7" /><circle cx="12" cy="12" r="1.7" /><circle cx="12" cy="19" r="1.7" /></svg>
-      </button>
-      {(isOpen || menuMounted) && (
-        <div className="tg-menu" role="menu" data-state={isOpen ? 'open' : 'closed'}>
-          {c.conversationId && (
-            <Link href={`/chat/${c.conversationId}`} role="menuitem" className="tg-mi" onClick={() => setMenu(null)}>Gesprek openen</Link>
-          )}
-          {active ? (
-            <button type="button" role="menuitem" className="tg-mi d"
-              onClick={() => { setMenu(null); if (confirm(c.isOwner ? 'Jezelf ontkoppelen van deze bot?' : `Toegang van ${c.name} intrekken?`)) void act(() => telegramBots.decide(bot.id, c.id, 'revoke')); }}>
-              {c.isOwner ? 'Ontkoppelen' : 'Toegang intrekken'}
-            </button>
-          ) : (
-            <button type="button" role="menuitem" className="tg-mi"
-              onClick={() => { setMenu(null); void act(() => telegramBots.decide(bot.id, c.id, 'approve')); }}>Alsnog goedkeuren</button>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 async function resizeToDataUrl(file: File, px: number): Promise<string> {
   const bmp = await createImageBitmap(file).catch(() => { throw new Error('Kan deze afbeelding niet lezen.'); });
   const side = Math.min(bmp.width, bmp.height);
@@ -490,23 +418,29 @@ async function resizeToDataUrl(file: File, px: number): Promise<string> {
   return c.toDataURL('image/webp', 0.85);
 }
 
-function Request({ c, bot, busy, act }: { c: AgentBotChatter; bot: AgentBot; busy: boolean; act: (fn: () => Promise<AgentBotOverview>) => Promise<boolean> }) {
+/** Row that opens a choice sheet to link this bot to one of your WhatsApp numbers (notifications and "wie antwoordt"). */
+function WhatsAppLink({ botId }: { botId: string }) {
+  const [nums, setNums] = useState<WaNumber[] | null>(null);
+  const [sheet, setSheet] = useState(false);
+  const [err, setErr] = useState('');
+  useEffect(() => { void whatsapp.list().then((o) => setNums(o.numbers)).catch(() => setNums([])); }, []);
+  if (!nums?.length) return null;
+  const linked = nums.find((n) => n.telegramBotId === botId) ?? null;
+  async function pick(id: string | null) {
+    setErr('');
+    try {
+      if (id) setNums((await whatsapp.linkTelegram(id, botId)).numbers);
+      else if (linked) setNums((await whatsapp.linkTelegram(linked.id, null)).numbers);
+      setSheet(false);
+    } catch (e) { setErr((e as Error).message); }
+  }
   return (
-    <div className="tg-req">
-      <div className="flex items-center gap-3">
-        <span className="tg-ava" aria-hidden style={{ width: 36, height: 36, fontSize: 12 }}>{initials(c.name)}</span>
-        <span className="min-w-0 flex-1">
-          <span className="tg-name">
-            <span className="min-w-0 truncate">{c.name}</span>
-            <em className="shrink-0">{c.username ? `@${c.username} · ` : ''}nieuwe aanvraag</em>
-          </span>
-          <span className="tg-meta block">Aangevraagd {when(c.requestedAt)}</span>
-        </span>
-      </div>
-      <div className="tg-btns">
-        <button type="button" className="tg-btn p sm" disabled={busy} onClick={() => void act(() => telegramBots.decide(bot.id, c.id, 'approve'))}>Goedkeuren</button>
-        <button type="button" className="tg-btn s sm" disabled={busy} onClick={() => void act(() => telegramBots.decide(bot.id, c.id, 'deny'))}>Weigeren</button>
-      </div>
+    <div className="pick-box">
+      <LinkRow label="WhatsApp-nummer" value={linked ? `${linked.name}${linked.phone ? ` · ${linked.phone}` : ''}` : 'Niet gekoppeld'} onClick={() => setSheet(true)} />
+      {err && <p className="tg-hint" style={{ color: 'var(--bad)' }}>{err}</p>}
+      <ChoiceSheet open={sheet} title="Koppel aan WhatsApp" hint="Eén nummer per bot. Meldingen van dat nummer kunnen dan via deze bot binnenkomen."
+        items={nums.map((n) => ({ id: n.id, label: n.name, sub: n.phone ?? 'Nog niet gekoppeld' }))}
+        selected={linked?.id ?? null} noneLabel="Geen koppeling" onPick={(id) => void pick(id)} onClose={() => setSheet(false)} />
     </div>
   );
 }

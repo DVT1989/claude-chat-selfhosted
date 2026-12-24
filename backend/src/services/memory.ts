@@ -17,7 +17,7 @@ export interface Memory {
   archived_at: string | null; archive_reason: string | null; merged_into: string | null;
 }
 
-const TOKEN_TTL_SEC = 12 * 3600;
+const TOKEN_TTL_SEC = 24 * 3600;
 const tokenKey = (t: string) => `memory:claude:${t}`;
 const COLS = 'id, topic, content, tags, pinned, use_count, last_used_at, created_at, updated_at, archived_at, archive_reason, merged_into';
 
@@ -55,7 +55,7 @@ export async function issueMemoryToken(userId: string): Promise<string> {
 
 export async function userForMemoryToken(token: string): Promise<string | null> {
   if (!token || token.length > 100) return null;
-  return redis.get(tokenKey(token));
+  return redis.getex(tokenKey(token), "EX", TOKEN_TTL_SEC);
 }
 
 const normTopic = (t: string) => t.trim().toLowerCase().replace(/[^a-z0-9à-ü_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'algemeen';

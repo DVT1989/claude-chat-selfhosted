@@ -1,6 +1,8 @@
 'use client';
 
 import { useState } from 'react';
+import { EmptyState } from '@/components/settings/ui';
+import { NavIcons } from '@/components/navItems';
 import { adminRequests, type AdminRequestData } from '@/lib/api';
 
 const LABEL: Record<AdminRequestData['status'], string> = {
@@ -17,7 +19,7 @@ export function RequestList({ items, admin, onChanged }: { items: AdminRequestDa
     try { await fn(); } catch (e) { setErr((e as Error).message); }
     setBusy(null); onChanged?.();
   }
-  if (!items.length) return <p className="text-sm text-(--muted)">Geen verzoeken.</p>;
+  if (!items.length) return <EmptyState icon={NavIcons.check('w-10 h-10')} title="Geen verzoeken" />;
   return (
     <div className="space-y-3">
       {err && <p className="text-sm text-(--bad)">{err}</p>}

@@ -32,6 +32,7 @@ export default function KennisPage() {
   const tnav = useTranslations('nav');
   const [list, setList] = useState<Lesson[] | null>(null);
   const [q, setQ] = useState('');
+  const [who, setWho] = useState('');
   const [err, setErr] = useState('');
   const load = () => fetch('/api/lessons', { credentials: 'include' }).then(async (r) => {
     const d = await r.json(); if (!r.ok) throw new Error(d.error ?? `HTTP ${r.status}`); setList(d.lessons);
@@ -43,7 +44,8 @@ export default function KennisPage() {
     void load();
   }
 
-  const shown = (list ?? []).filter((l) => !q || `${l.topic} ${l.lesson}`.toLowerCase().includes(q.toLowerCase()));
+  const authors = Object.entries((list ?? []).reduce<Record<string, number>>((m, l) => { const a = l.author ?? 'Onbekend'; m[a] = (m[a] ?? 0) + 1; return m; }, {})).sort((a, b) => b[1] - a[1]);
+  const shown = (list ?? []).filter((l) => (!who || (l.author ?? 'Onbekend') === who) && (!q || `${l.topic} ${l.lesson}`.toLowerCase().includes(q.toLowerCase())));
   const topics = [...new Set(shown.map((l) => l.topic))];
   useFocusParam(!!list);
 
@@ -52,6 +54,14 @@ export default function KennisPage() {
       <PfHead title={tnav('sharedKnowledge')} desc="Technische lessen voor alle accounts. Persoonlijke zaken staan in de eigen memory per account.">
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Zoeken" aria-label="Zoeken" className="pf-field !h-10 min-[561px]:!w-48" />
       </PfHead>
+      {authors.length > 1 && (
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Filter op auteur">
+          <button type="button" aria-pressed={!who} onClick={() => setWho('')} className={clsx('pf-btn', !who && 'pri')}>Iedereen ({list?.length ?? 0})</button>
+          {authors.map(([a, n]) => (
+            <button key={a} type="button" aria-pressed={who === a} onClick={() => setWho(who === a ? '' : a)} className={clsx('pf-btn', who === a && 'pri')}>{a} ({n})</button>
+          ))}
+        </div>
+      )}
       {err && <p className="text-sm text-red-400">{err}</p>}
       {list && !list.length && <p className="text-sm text-(--muted)">Nog niets geleerd.</p>}
       {topics.map((t) => (

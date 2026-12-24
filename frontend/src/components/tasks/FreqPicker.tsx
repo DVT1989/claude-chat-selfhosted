@@ -81,7 +81,7 @@ export default function FreqPicker({ value, onChange }: { value: Freq; onChange:
             {DAYS.map(([d, l]) => (
               <button key={d} type="button" onClick={() => set({ dow: d })}
                 className={clsx('w-9 h-9 rounded-full text-xs font-medium border transition-all duration-200 active:scale-95',
-                  value.dow === d ? 'bg-(--accent-strong) border-(--accent) text-white' : 'border-(--border) text-(--muted) hover:text-(--text)')}>{l}</button>
+                  value.dow === d ? 'sel-on border-transparent' : 'border-(--border) text-(--muted) hover:text-(--text)')}>{l}</button>
             ))}
           </div>
         )}

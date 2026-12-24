@@ -9,7 +9,7 @@ import { userForMemoryToken } from '../services/memory';
 
 export const connectorsRouter = Router();
 
-const CONNECTOR_TYPES = ['git', 'github', 'ssh', 'sftp', 'ftp', 'smb', 'python', 'sudo', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'm365app'] as const;
+const CONNECTOR_TYPES = ['git', 'github', 'ssh', 'sftp', 'ftp', 'smb', 'python', 'sudo', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'agenthub', 'm365app', 'api'] as const;
 type ConnectorType = (typeof CONNECTOR_TYPES)[number];
 
 // ── Own connectors from a normal chat (loopback + memory token). Database work only: no secrets in or out ──
@@ -86,7 +86,7 @@ connectorsRouter.get('/', async (req: Request, res: Response, next) => {
       is_active: boolean; test_status: string | null; test_message: string | null;
       last_tested_at: string | null; created_at: string;
     }>(
-      `SELECT id, name, type, config, is_active, test_status, test_message, last_tested_at, created_at
+      `SELECT id, name, type, config, notes, is_active, test_status, test_message, last_tested_at, created_at
        FROM connectors WHERE user_id = $1 ORDER BY created_at ASC`,
       [req.user!.userId],
     );
@@ -109,6 +109,7 @@ const connectorSchema = z.object({
   type: z.enum(CONNECTOR_TYPES),
   config: z.record(z.string(), z.unknown()).optional(),
   credentials: z.record(z.string(), z.unknown()).optional(),
+  notes: z.string().max(4000).optional(),
 });
 
 // Create connector
@@ -119,15 +120,21 @@ connectorsRouter.post('/', async (req: Request, res: Response, next) => {
     if (body.type === 'outlook') throw new AppError(400, 'Outlook.com koppel je met Inloggen met Microsoft (Instellingen > E-mail)');
 
     body.config = await cleanConfig(req.user!.userId, body.config);
+    if (body.type === 'api') {
+      const { normalizeApiConfig, UNIFI_NOTES, SNIPEIT_NOTES } = await import('../services/apiConn');
+      body.config = normalizeApiConfig(body.config ?? {});
+      if (!body.notes?.trim() && body.config.preset === 'unifi') body.notes = UNIFI_NOTES;
+      if (!body.notes?.trim() && body.config.preset === 'snipeit') body.notes = SNIPEIT_NOTES;
+    }
     const credEnc = body.credentials
       ? encrypt(JSON.stringify(body.credentials))
       : null;
 
     const result = await query<{ id: string; name: string; type: string; created_at: string }>(
-      `INSERT INTO connectors (user_id, name, type, credentials_enc, config)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO connectors (user_id, name, type, credentials_enc, config, notes)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, name, type, created_at`,
-      [req.user!.userId, body.name, body.type, credEnc, JSON.stringify(body.config ?? {})],
+      [req.user!.userId, body.name, body.type, credEnc, JSON.stringify(body.config ?? {}), body.notes?.trim() || null],
     );
     await auditLog(req.user!.userId, 'connector.create', 'connector', result.rows[0].id, req.ip ?? '', { type: body.type, name: body.name });
     res.status(201).json({ connector: result.rows[0] });
@@ -140,7 +147,7 @@ connectorsRouter.post('/', async (req: Request, res: Response, next) => {
 connectorsRouter.get('/:id', async (req: Request, res: Response, next) => {
   try {
     const result = await query(
-      `SELECT id, name, type, config, is_active, test_status, test_message, last_tested_at, created_at
+      `SELECT id, name, type, config, notes, is_active, test_status, test_message, last_tested_at, created_at
        FROM connectors WHERE id = $1 AND user_id = $2`,
       [String(req.params.id), req.user!.userId],
     );
@@ -159,6 +166,7 @@ connectorsRouter.put('/:id', async (req: Request, res: Response, next) => {
       config: z.record(z.string(), z.unknown()).optional(),
       credentials: z.record(z.string(), z.unknown()).optional(),
       isActive: z.boolean().optional(),
+      notes: z.string().max(4000).optional(),
     });
     const body = schema.parse(req.body);
     const { id } = req.params as Record<string, string>;
@@ -172,6 +180,8 @@ connectorsRouter.put('/:id', async (req: Request, res: Response, next) => {
 
     if (body.name !== undefined) { updates.push(`name = $${idx++}`); values.push(body.name); }
     body.config = await cleanConfig(req.user!.userId, body.config);
+    if (owned.rows[0].type === 'api' && body.config !== undefined) body.config = (await import('../services/apiConn')).normalizeApiConfig(body.config);
+    if (body.notes !== undefined && owned.rows[0].type === 'api') { updates.push(`notes = $${idx++}`); values.push(body.notes.trim() || null); }
     if (body.config !== undefined) { updates.push(`config = $${idx++}`); values.push(JSON.stringify(body.config)); }
     if (body.credentials !== undefined) {
       updates.push(`credentials_enc = $${idx++}`);
@@ -224,7 +234,7 @@ connectorsRouter.post('/:id/test', async (req: Request, res: Response, next) => 
       credentials = JSON.parse(decrypt(credentials_enc));
     }
 
-    const testResult = await testConnector(type, connConfig, credentials);
+    const testResult = (type as string) === 'm365' ? await testM365Tenant(req.user!.userId, connConfig, credentials_enc) : await testConnector(type, connConfig, credentials);
 
     await query(
       `UPDATE connectors SET test_status = $1, test_message = $2, last_tested_at = NOW() WHERE id = $3`,
@@ -238,3 +248,17 @@ connectorsRouter.post('/:id/test', async (req: Request, res: Response, next) => 
   }
 });
 
+
+// m365: the tenant's refresh token must still yield a Graph token that can read /organization
+async function testM365Tenant(userId: string, config: Record<string, unknown>, credentialsEnc: string | null): Promise<{ ok: boolean; message: string }> {
+  try {
+    const tenantId = String(config.tenantId ?? '');
+    if (!tenantId || !credentialsEnc) return { ok: false, message: 'Tenant niet gekoppeld: koppel opnieuw onder Instellingen > Microsoft 365' };
+    const m = await import('../services/m365');
+    const token = await m.graphAccessToken(userId, tenantId, credentialsEnc, 'read');
+    const r = await fetch(`${m.graphBase()}/v1.0/organization?$select=displayName`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
+    if (!r.ok) return { ok: false, message: `Microsoft Graph gaf HTTP ${r.status}` };
+    const j = (await r.json()) as { value?: { displayName?: string }[] };
+    return { ok: true, message: `Verbonden met ${j.value?.[0]?.displayName ?? 'de tenant'}` };
+  } catch (e) { return { ok: false, message: (e as Error).message }; }
+}

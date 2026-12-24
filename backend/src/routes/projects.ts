@@ -7,13 +7,16 @@ import { broadcastSse } from '../services/sseEvents';
 import { ensureProjectDir } from '../services/claudeCode';
 import { projectAccess, projectMembers, projectMemberIds, notifyMembers, ensureProjectGid, type ProjectAccess,
   setMemberColor, ensureColors, MEMBER_PALETTE, projectAgentRows, setProjectAgent, grantAgentsToMember, logProjectEvent, listProjectEvents, leaveProject,
-  listProjectMemory, addProjectMemory, updateProjectMemory, deleteProjectMemory, scopeForProjectToken } from '../services/sharedProjects';
+  listProjectMemory, searchMemberMemories, tpVisibleSql, tpMemberIds, resolveTp, addProjectMemory, updateProjectMemory, deleteProjectMemory, projectMemoryCore, scopeForProjectToken } from '../services/sharedProjects';
 import { addLesson } from '../services/lessons';
+import { teamRole, canManage } from '../services/teams';
+import { teamLearnStatus, setTeamLearning, learnFromMyChats, revertTeamLearning } from '../services/teamLearning';
+import { searchDocs, docText, listProfiles } from '../services/teamKnowledge';
 
 export const projectsRouter = Router();
 
 // ── Claude inside a run of a shared project: loopback + project token; only this project's memory ──
-const memSchema = z.object({ content: z.string().trim().min(3).max(4000), topic: z.string().trim().min(1).max(40).optional(), pinned: z.boolean().optional() });
+const memSchema = z.object({ content: z.string().trim().min(3).max(4000), topic: z.string().trim().min(1).max(40).optional(), pinned: z.boolean().optional(), kind: z.enum(['fact', 'werkwijze', 'klant']).optional() });
 const claude = Router();
 claude.use(async (req: Request, _res: Response, next) => {
   try {
@@ -22,25 +25,48 @@ claude.use(async (req: Request, _res: Response, next) => {
     const sc = await scopeForProjectToken(String(req.headers['x-memory-token'] ?? ''));
     if (!sc) throw new AppError(401, 'Token ongeldig of verlopen');
     // the token holder must still be a member
-    if (!await projectAccess(sc.projectId, sc.userId)) throw new AppError(403, 'Geen lid van dit project');
+    if (!await projectAccess(sc.projectId, sc.userId)) throw new AppError(404, 'Project niet gevonden');
+    if (sc.tpId && !(await tpMemberIds(sc.projectId, sc.tpId)).includes(sc.userId)) throw new AppError(404, 'Project niet gevonden');
     (req as Request & { pscope?: typeof sc }).pscope = sc;
     next();
   } catch (err) { next(err); }
 });
-const scope = (req: Request) => (req as Request & { pscope?: { userId: string; projectId: string; conversationId: string } }).pscope!;
+const scope = (req: Request) => (req as Request & { pscope?: { userId: string; projectId: string; conversationId: string; tpId?: string | null } }).pscope!;
 const isId = (id: string) => /^[0-9a-f-]{36}$/i.test(id);
 claude.get('/memory', async (req, res, next) => {
   try {
+    if (req.query.core) { const c = await projectMemoryCore(scope(req).projectId, scope(req).tpId ?? null); res.json({ core: c.core.map((m) => ({ id: m.id, kind: m.kind, topic: m.topic, content: m.content, pinned: m.pinned || undefined })), topics: c.topics, total: c.total, profiles: (await listProfiles(scope(req).projectId)).filter((p) => p.profile).map((p) => ({ name: p.name, profile: p.profile })) }); return; }
     const limit = Math.min(Math.max(Number(req.query.limit) || 8, 1), 30);
-    const rows = await listProjectMemory(scope(req).projectId, String(req.query.q ?? ''), limit);
-    res.json({ results: rows.map((m) => ({ id: m.id, topic: m.topic, content: m.content, pinned: m.pinned || undefined })) });
+    const rows = await listProjectMemory(scope(req).projectId, String(req.query.q ?? ''), limit, scope(req).tpId ?? null);
+    const kind = String(req.query.kind ?? '');
+    res.json({ results: rows.filter((m) => !kind || m.kind === kind).map((m) => ({ id: m.id, kind: m.kind, topic: m.topic, content: m.content, pinned: m.pinned || undefined })) });
+  } catch (err) { next(err); }
+});
+// read-only search in the memories of the other team members: only team topics, never personal facts (user, feedback, contact)
+claude.get('/memory/members', async (req, res, next) => {
+  try {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 8, 1), 20);
+    const hits = await searchMemberMemories(scope(req).projectId, scope(req).tpId ?? null, String(req.query.q ?? '').slice(0, 200), limit);
+    res.json({ results: hits.map((h) => ({ id: h.id, topic: h.topic, content: h.content, source: h.member })) });
+  } catch (err) { next(err); }
+});
+// documents the team uploaded as a source: search (snippets) and read one (text)
+claude.get('/docs', async (req, res, next) => {
+  try { res.json({ results: await searchDocs(scope(req).projectId, String(req.query.q ?? ''), Math.min(Math.max(Number(req.query.limit) || 6, 1), 15), scope(req).tpId ?? null) }); } catch (err) { next(err); }
+});
+claude.get('/docs/:id', async (req, res, next) => {
+  try {
+    if (!isId(String(req.params.id))) throw new AppError(404, 'Niet gevonden');
+    const d = await docText(scope(req).projectId, String(req.params.id), Math.min(Number(req.query.max) || 20000, 60000), scope(req).tpId ?? null);
+    if (!d) throw new AppError(404, 'Niet gevonden');
+    res.json(d);
   } catch (err) { next(err); }
 });
 claude.post('/memory', async (req, res, next) => {
   try {
     const sc = scope(req);
     const b = memSchema.parse(req.body);
-    const id = await addProjectMemory(sc.projectId, b, { userId: sc.userId, via: 'claude', conversationId: sc.conversationId });
+    const id = await addProjectMemory(sc.projectId, b, { userId: sc.userId, via: 'claude', conversationId: sc.conversationId }, sc.tpId ?? null);
     await logProjectEvent(sc.projectId, null, 'memory.add', b.content.slice(0, 80), { via: 'claude', by: sc.userId, topic: b.topic ?? 'algemeen' });
     void notifyMembers(sc.projectId, { action: 'memory' });
     res.json({ id });
@@ -51,7 +77,7 @@ claude.patch('/memory/:id', async (req, res, next) => {
     if (!isId(String(req.params.id))) throw new AppError(404, 'Niet gevonden');
     const sc = scope(req);
     const b = memSchema.partial().parse(req.body);
-    if (!await updateProjectMemory(sc.projectId, String(req.params.id), b)) throw new AppError(404, 'Niet gevonden');
+    if (!await updateProjectMemory(sc.projectId, String(req.params.id), b, sc.tpId ?? null)) throw new AppError(404, 'Niet gevonden');
     await logProjectEvent(sc.projectId, null, 'memory.update', (b.content ?? '').slice(0, 80) || String(req.params.id), { via: 'claude', by: sc.userId, id: req.params.id });
     res.json({ ok: true });
   } catch (err) { next(err); }
@@ -60,7 +86,7 @@ claude.delete('/memory/:id', async (req, res, next) => {
   try {
     if (!isId(String(req.params.id))) throw new AppError(404, 'Niet gevonden');
     const sc = scope(req);
-    if (!await deleteProjectMemory(sc.projectId, String(req.params.id))) throw new AppError(404, 'Niet gevonden');
+    if (!await deleteProjectMemory(sc.projectId, String(req.params.id), sc.tpId ?? null)) throw new AppError(404, 'Niet gevonden');
     await logProjectEvent(sc.projectId, null, 'memory.delete', String(req.params.id), { via: 'claude', by: sc.userId });
     res.json({ ok: true });
   } catch (err) { next(err); }
@@ -69,7 +95,7 @@ projectsRouter.use('/claude', claude);
 
 projectsRouter.use(requireAuth);
 
-const COLORS = ['terracotta', 'amber', 'olive', 'teal', 'blue', 'violet', 'rose', 'slate'] as const;
+const COLORS = ['green', 'terracotta', 'amber', 'olive', 'teal', 'blue', 'violet', 'rose', 'slate'] as const;
 
 const createSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -79,44 +105,51 @@ const createSchema = z.object({
 });
 const updateSchema = createSchema.partial();
 
-const LAST = `(SELECT max(c.updated_at) FROM conversations c WHERE c.project_id = p.id AND c.status != 'deleted')`;
+// Teams v3: chats of a restricted team project do not count for (or show activity to) people outside the selection; $U = user parameter
+const LAST = `(SELECT max(c.updated_at) FROM conversations c WHERE c.project_id = p.id AND c.status != 'deleted' AND ${tpVisibleSql('c', '$U')})`;
 const SELECT = `SELECT p.id, p.name, p.color, p.icon, p.instructions, p.created_at, p.updated_at, p.user_id AS owner_id,
-  (SELECT count(*)::int FROM conversations c WHERE c.project_id = p.id AND c.status != 'deleted') AS chat_count,
+  (SELECT count(*)::int FROM conversations c WHERE c.project_id = p.id AND c.status != 'deleted' AND ${tpVisibleSql('c', '$U')}) AS chat_count,
   ${LAST} AS last_activity
   FROM projects p`;
 
 /** The project info a run needs (shared dir + group when it has members) */
-export async function projectRunInfo(a: ProjectAccess) {
+export async function projectRunInfo(a: ProjectAccess, tpId: string | null = null) {
   const gid = a.shared ? (a.gid ?? await ensureProjectGid(a.id)) : null;
-  return { id: a.id, name: a.name, instructions: a.instructions, shared: a.shared && gid ? { gid, ownerId: a.ownerId } : null };
+  return { id: a.id, name: a.name, instructions: a.instructions, tpId, shared: a.shared && gid ? { gid, ownerId: a.ownerId } : null };
 }
 
-/** Rights: member or not. Nothing else (no owner). A non-member gets 403 on an existing project, 404 on an unknown id. */
+/** Rights: member or not. Nothing else (no owner). A non-member gets 404, same as for an unknown id (existence is not revealed). */
 async function need(req: Request): Promise<ProjectAccess> {
   const id = String((req.params as Record<string, string>).id);
   if (!isId(id)) throw new AppError(404, 'Project not found');
   const a = await projectAccess(id, req.user!.userId);
   if (!a) {
-    const exists = await query('SELECT 1 FROM projects WHERE id = $1', [id]);
-    throw exists.rowCount ? new AppError(403, 'Je bent geen lid van dit project') : new AppError(404, 'Project not found');
+    // no 403 here: that would reveal that the project exists
+    throw new AppError(404, 'Project not found');
   }
   return a;
 }
 
 async function view(id: string, userId: string) {
-  const r = await query(`${SELECT} WHERE p.id = $1`, [id]);
+  const r = await query(`${SELECT.replace(/\$U/g, '$2')} WHERE p.id = $1`, [id, userId]);
   const p = r.rows[0];
   const members = await projectMembers(id);
   return { ...p, is_owner: false, shared: members.length > 1,
-    members: members.map((m) => ({ id: m.id, name: m.name, avatar: m.avatar && m.avatar.length < 60000 ? m.avatar : null, is_owner: m.is_owner, color: m.color })) };
+    members: members.map((m) => ({ id: m.id, name: m.name, avatar: m.avatar && m.avatar.length < 3_000_000 ? m.avatar : null, is_owner: m.is_owner, color: m.color })) };
+}
+
+/** Project names are unique per owner (case-insensitive). Application-level on purpose: existing duplicates stay untouched. */
+async function assertUniqueName(ownerId: string, name: string, exceptId: string | null): Promise<void> {
+  const r = await query('SELECT 1 FROM projects WHERE user_id = $1 AND lower(btrim(name)) = lower(btrim($2)) AND ($3::uuid IS NULL OR id <> $3::uuid) LIMIT 1', [ownerId, name, exceptId]);
+  if (r.rowCount) throw new AppError(409, `Er bestaat al een project met de naam "${name.trim()}". Kies een andere naam.`);
 }
 
 projectsRouter.get('/', async (req: Request, res: Response, next) => {
   try {
     const uid = req.user!.userId;
     const r = await query<{ id: string }>(
-      `${SELECT} WHERE p.user_id = $1 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = $1)
-       ORDER BY COALESCE(${LAST}, p.updated_at) DESC`, [uid]);
+      `${SELECT.replace(/\$U/g, '$1')} WHERE p.user_id = $1 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = $1)
+       ORDER BY COALESCE(${LAST.replace(/\$U/g, '$1')}, p.updated_at) DESC`, [uid]);
     const ids = r.rows.map((p) => p.id);
     const mem = await query<{ project_id: string; id: string; name: string; avatar: string | null; is_owner: boolean }>(
       `SELECT p.id AS project_id, u.id, COALESCE(u.name, u.email) AS name, u.avatar, false AS is_owner FROM projects p JOIN users u ON u.id = p.user_id WHERE p.id = ANY($1::uuid[])
@@ -125,7 +158,7 @@ projectsRouter.get('/', async (req: Request, res: Response, next) => {
     const by = new Map<string, Array<{ id: string; name: string; avatar: string | null; is_owner: boolean }>>();
     for (const m of mem.rows) {
       const l = by.get(m.project_id) ?? [];
-      l.push({ id: m.id, name: m.name, avatar: m.avatar && m.avatar.length < 60000 ? m.avatar : null, is_owner: m.is_owner });
+      l.push({ id: m.id, name: m.name, avatar: m.avatar && m.avatar.length < 3_000_000 ? m.avatar : null, is_owner: m.is_owner });
       by.set(m.project_id, l);
     }
     const projects = r.rows.map((p) => {
@@ -139,6 +172,7 @@ projectsRouter.get('/', async (req: Request, res: Response, next) => {
 projectsRouter.post('/', async (req: Request, res: Response, next) => {
   try {
     const b = createSchema.parse(req.body);
+    await assertUniqueName(req.user!.userId, b.name, null);
     const ins = await query<{ id: string }>(
       'INSERT INTO projects (user_id, name, color, icon, instructions) VALUES ($1,$2,$3,$4,$5) RETURNING id',
       [req.user!.userId, b.name, b.color ?? 'terracotta', b.icon ?? 'folder', b.instructions ?? ''],
@@ -155,7 +189,10 @@ projectsRouter.post('/', async (req: Request, res: Response, next) => {
 projectsRouter.put('/:id', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
+    if (!canManage(await teamRole(a.id, req.user!.userId))) throw new AppError(403, 'Alleen de eigenaar of een beheerder wijzigt het team');
     const b = updateSchema.parse(req.body);
+    // only a real rename is checked, so projects that already share a name stay editable
+    if (b.name !== undefined && b.name.trim().toLowerCase() !== a.name.trim().toLowerCase()) await assertUniqueName(a.ownerId, b.name, a.id);
     const sets: string[] = [];
     const vals: unknown[] = [];
     let i = 1;
@@ -180,6 +217,7 @@ projectsRouter.put('/:id', async (req: Request, res: Response, next) => {
 projectsRouter.delete('/:id', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
+    if ((await teamRole(a.id, req.user!.userId)) !== 'owner') throw new AppError(403, 'Alleen de eigenaar verwijdert het team');
     const ids = await projectMemberIds(a.id);
     // everyone keeps his own chats as loose chats
     await query('DELETE FROM projects WHERE id = $1', [a.id]);
@@ -199,6 +237,7 @@ projectsRouter.get('/unread', async (req: Request, res: Response, next) => {
        LEFT JOIN conversation_reads cr ON cr.conversation_id = c.id AND cr.user_id = $1
        WHERE c.status != 'deleted'
          AND (p.user_id = $1 OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = $1))
+         AND ${tpVisibleSql('c', '$1')}
          AND m.created_at > COALESCE(cr.last_read_at, (SELECT min(created_at) FROM project_members WHERE project_id = p.id))
        GROUP BY c.id, c.project_id`, [req.user!.userId]);
     const conversations: Record<string, number> = {};
@@ -245,11 +284,12 @@ projectsRouter.get('/:id/candidates', async (req: Request, res: Response, next) 
 projectsRouter.post('/:id/members', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
-    const { userId } = z.object({ userId: z.string().uuid() }).parse(req.body);
+    if (!canManage(await teamRole(a.id, req.user!.userId))) throw new AppError(403, 'Alleen de eigenaar of een beheerder voegt leden toe');
+    const { userId, role } = z.object({ userId: z.string().uuid(), role: z.enum(['admin', 'member']).optional() }).parse(req.body);
     const u = await query('SELECT id FROM users WHERE id = $1 AND is_active', [userId]);
     if (!u.rows[0]) throw new AppError(404, 'Gebruiker niet gevonden');
     if (userId !== a.ownerId) {
-      await query('INSERT INTO project_members (project_id, user_id, added_by) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [a.id, userId, req.user!.userId]);
+      await query('INSERT INTO project_members (project_id, user_id, added_by, role) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [a.id, userId, req.user!.userId, role ?? 'member']);
     }
     await ensureProjectGid(a.id);
     // from now on the project has a shared dir: build it (moves the owner's files) with the owner's view
@@ -268,6 +308,12 @@ projectsRouter.delete('/:id/members/:userId', async (req: Request, res: Response
   try {
     const a = await need(req);
     const target = String(req.params.userId);
+    if (target !== req.user!.userId) {
+      const mine = await teamRole(a.id, req.user!.userId);
+      if (!canManage(mine)) throw new AppError(403, 'Alleen de eigenaar of een beheerder verwijdert leden');
+      if (target === a.ownerId) throw new AppError(403, 'De eigenaar kan alleen zelf weggaan');
+      if (mine === 'admin' && (await teamRole(a.id, target)) === 'admin') throw new AppError(403, 'Alleen de eigenaar verwijdert een beheerder');
+    }
     const before = await projectMemberIds(a.id);
     const name = (await projectMembers(a.id)).find((m) => m.id === target)?.name ?? target;
     try { await leaveProject(a.id, target); } catch (e) { throw new AppError(e instanceof Error && e.message === 'Geen lid' ? 404 : 400, (e as Error).message); }
@@ -294,6 +340,7 @@ projectsRouter.get('/:id/connectors', async (req: Request, res: Response, next) 
 projectsRouter.put('/:id/connectors', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
+    if (!canManage(await teamRole(a.id, req.user!.userId))) throw new AppError(403, 'Alleen de eigenaar of een beheerder mag koppelingen delen');
     const uid = req.user!.userId;
     const { connectorIds } = z.object({ connectorIds: z.array(z.string().uuid()).max(100) }).parse(req.body);
     const mine = (await query<{ id: string; name: string }>('SELECT id, name FROM connectors WHERE user_id = $1 AND is_active', [uid])).rows;
@@ -379,34 +426,78 @@ projectsRouter.get('/:id/events', async (req: Request, res: Response, next) => {
 projectsRouter.get('/:id/memory', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
-    res.json({ memories: await listProjectMemory(a.id, String(req.query.q ?? '')) });
+    const t = await resolveTp(a.id, req.query.tp, req.user!.userId);
+    if (!t.ok) throw new AppError(404, 'Project niet gevonden');
+    res.json({ memories: await listProjectMemory(a.id, String(req.query.q ?? ''), 200, t.tp) });
   } catch (err) { next(err); }
 });
 projectsRouter.post('/:id/memory', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
     const b = memSchema.parse(req.body);
-    await addProjectMemory(a.id, b, { userId: req.user!.userId, via: 'person' });
+    const t = await resolveTp(a.id, req.query.tp, req.user!.userId);
+    if (!t.ok) throw new AppError(404, 'Project niet gevonden');
+    await addProjectMemory(a.id, b, { userId: req.user!.userId, via: 'person' }, t.tp);
     await logProjectEvent(a.id, req.user!.userId, 'memory.add', b.content.slice(0, 80), { via: 'person', topic: b.topic ?? 'algemeen' });
-    res.json({ memories: await listProjectMemory(a.id) });
+    res.json({ memories: await listProjectMemory(a.id, '', 200, t.tp) });
   } catch (err) { next(err); }
 });
 projectsRouter.patch('/:id/memory/:mid', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
     const b = memSchema.partial().parse(req.body);
-    if (!isId(String(req.params.mid)) || !await updateProjectMemory(a.id, String(req.params.mid), b)) throw new AppError(404, 'Niet gevonden');
+    const t = await resolveTp(a.id, req.query.tp, req.user!.userId);
+    if (!t.ok) throw new AppError(404, 'Project niet gevonden');
+    if (!isId(String(req.params.mid)) || !await updateProjectMemory(a.id, String(req.params.mid), b, t.tp)) throw new AppError(404, 'Niet gevonden');
     await logProjectEvent(a.id, req.user!.userId, b.pinned !== undefined && b.content === undefined ? 'memory.pin' : 'memory.update', (b.content ?? '').slice(0, 80) || String(req.params.mid), { via: 'person', id: req.params.mid, pinned: b.pinned });
-    res.json({ memories: await listProjectMemory(a.id) });
+    res.json({ memories: await listProjectMemory(a.id, '', 200, t.tp) });
   } catch (err) { next(err); }
 });
 projectsRouter.delete('/:id/memory/:mid', async (req: Request, res: Response, next) => {
   try {
     const a = await need(req);
+    const t = await resolveTp(a.id, req.query.tp, req.user!.userId);
+    if (!t.ok) throw new AppError(404, 'Project niet gevonden');
     const old = isId(String(req.params.mid)) ? (await query<{ content: string }>('SELECT content FROM project_memory WHERE id = $1 AND project_id = $2', [String(req.params.mid), a.id])).rows[0]?.content : undefined;
-    if (!isId(String(req.params.mid)) || !await deleteProjectMemory(a.id, String(req.params.mid))) throw new AppError(404, 'Niet gevonden');
+    if (!isId(String(req.params.mid)) || !await deleteProjectMemory(a.id, String(req.params.mid), t.tp)) throw new AppError(404, 'Niet gevonden');
     await logProjectEvent(a.id, req.user!.userId, 'memory.delete', (old ?? '').slice(0, 80), { via: 'person' });
-    res.json({ memories: await listProjectMemory(a.id) });
+    res.json({ memories: await listProjectMemory(a.id, '', 200, t.tp) });
+  } catch (err) { next(err); }
+});
+// ── Team learning: automatic (per team, owner/admin) and manual from the member's own chats ──
+projectsRouter.get('/:id/learn', async (req: Request, res: Response, next) => {
+  try { const a = await need(req); res.json(await teamLearnStatus(a.id)); } catch (err) { next(err); }
+});
+projectsRouter.put('/:id/learn', async (req: Request, res: Response, next) => {
+  try {
+    const a = await need(req);
+    if (!canManage(await teamRole(a.id, req.user!.userId))) throw new AppError(403, 'Alleen de eigenaar of een beheerder zet het team-leren aan of uit');
+    const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
+    await setTeamLearning(a.id, enabled);
+    await logProjectEvent(a.id, req.user!.userId, 'learn.toggle', enabled ? 'aan' : 'uit', {});
+    res.json(await teamLearnStatus(a.id));
+  } catch (err) { next(err); }
+});
+projectsRouter.post('/:id/learn/mine', async (req: Request, res: Response, next) => {
+  try {
+    const a = await need(req);
+    const t = await resolveTp(a.id, req.query.tp, req.user!.userId);
+    if (!t.ok) throw new AppError(404, 'Project niet gevonden');
+    const r = await learnFromMyChats(a.id, t.tp, req.user!.userId);
+    if (r.added) {
+      await logProjectEvent(a.id, req.user!.userId, 'learn.mine', `${r.added} punten uit eigen chats`, { chats: r.chats });
+      void notifyMembers(a.id, { action: 'memory' });
+    }
+    res.json(r);
+  } catch (err) { next(err); }
+});
+projectsRouter.post('/:id/learn/undo', async (req: Request, res: Response, next) => {
+  try {
+    const a = await need(req);
+    if (!canManage(await teamRole(a.id, req.user!.userId))) throw new AppError(403, 'Alleen de eigenaar of een beheerder draait leren terug');
+    const n = await revertTeamLearning(a.id);
+    void notifyMembers(a.id, { action: 'memory' });
+    res.json({ removed: n, ...(await teamLearnStatus(a.id)) });
   } catch (err) { next(err); }
 });
 // Technical rule to the shared lessons: only after confirmation by a member, with the text he checked (no names or customers)

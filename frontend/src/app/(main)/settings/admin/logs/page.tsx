@@ -1,7 +1,6 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
-import Link from 'next/link';
 import { admin } from '@/lib/api';
 import type { AuditLog } from '@/types';
 
@@ -33,9 +32,6 @@ export default function AuditLogsPage() {
     <div className="pf">
       <div className="flex items-center justify-between mb-4">
         <h1 className="text-xl font-semibold text-(--text)">Auditlog</h1>
-        <Link href="/settings/admin" className="text-xs text-(--accent) hover:underline">
-          ← Terug naar admin
-        </Link>
       </div>
 
       {error && (

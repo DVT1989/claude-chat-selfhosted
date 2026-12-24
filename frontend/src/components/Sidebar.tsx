@@ -1,14 +1,15 @@
 'use client';
 
-import { useEffect, useCallback, useState } from 'react';
+import { useEffect, useCallback, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import clsx from 'clsx';
 import { useChatStore, useAuthStore } from '@/lib/store';
-import { conversations as convApi, auth as authApi, projectsApi } from '@/lib/api';
+import { conversations as convApi, auth as authApi, projectsApi, teamsApi } from '@/lib/api';
 import { AvatarTile } from '@/components/UserAvatar';
 import ConversationList from '@/components/ConversationList';
+import RailBadge from '@/components/RailBadge';
 import { NavIcons, isNavActive, isItemActive, navColor, BEHEER_HREF, type NavItem } from '@/components/navItems';
 import { useTranslations } from '@/lib/i18n';
 import { useNav } from '@/components/useNav';
@@ -24,7 +25,7 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
   const t = useTranslations('sidebar');
   const router = useRouter();
   const pathname = usePathname() ?? '';
-  const { setConversations, setProjects, setRefreshConversationId } = useChatStore();
+  const { setConversations, setProjects, setTeams, setRefreshConversationId } = useChatStore();
   const { setUser } = useAuthStore();
   const { top, groups } = useNav();
   // gliding marker on the rail's left edge, in the active section's colour
@@ -44,16 +45,36 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
     onMouseLeave: () => setTip(null),
   });
 
+  const loadSeq = useRef(0);
+  const fullLoaded = useRef(false);
   const loadConversations = useCallback(async () => {
     try {
-      const res = await convApi.list();
-      setConversations(res.conversations);
+      // First load: main list first (the rest of the app waits for it); automatic and archived follow.
+      // Refreshes (SSE, e.g. after 'read') fetch all three and set the store once: setting the main
+      // list alone would drop open automatic/archived chats for a moment (flicker in that chat).
+      // A newer load wins: an older response that arrives later is ignored.
+      const seq = ++loadSeq.current;
+      const first = !fullLoaded.current;
+      const mainP = convApi.list();
+      const restP = Promise.all([convApi.list(100, 0, 'auto'), convApi.list(100, 0, 'archive')]);
+      const res = await mainP;
+      if (seq !== loadSeq.current) return;
+      useChatStore.getState().setUnread(res.unread_total ?? 0, res.unread_projects ?? {}, res.unread_auto ?? 0, res.unread_teams ?? 0, res.unread_admin ?? 0);
+      if (first) setConversations(res.conversations);
+      const [auto, arch] = await restP;
+      if (seq !== loadSeq.current) return;
+      setConversations([...res.conversations, ...auto.conversations, ...arch.conversations]);
+      fullLoaded.current = true;
     } catch { /* ignore */ }
     try {
       const pr = await projectsApi.list();
       setProjects(pr.projects);
     } catch { /* ignore */ }
-  }, [setConversations, setProjects]);
+    try {
+      const tr = await teamsApi.list();
+      setTeams(tr.teams, tr.mentions);
+    } catch { /* ignore */ }
+  }, [setConversations, setProjects, setTeams]);
 
   // Keep user store fresh (persist provides instant load; this syncs latest from server)
   useEffect(() => {
@@ -79,6 +100,8 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
         loadConversations();
         try {
           const data = JSON.parse(e.data) as { action?: string; conversationId?: string; memberIds?: string[]; userId?: string };
+          // workplace cards (DelegationCard) wake up when their conversation starts or ends a run
+          if (data.conversationId) window.dispatchEvent(new CustomEvent('cc:conv-update', { detail: data }));
           if (data.action === 'resumed' && data.conversationId) {
             setRefreshConversationId(data.conversationId);
           }
@@ -103,6 +126,9 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
         try { window.dispatchEvent(new CustomEvent('cc:hello', { detail: JSON.parse(e.data) })); } catch { /* ignore */ }
       });
       // a device came online or went offline: device pages reload their list
+      src.addEventListener('team_takeover', (e: MessageEvent) => {
+        try { window.dispatchEvent(new CustomEvent('cc:team-takeover', { detail: JSON.parse(e.data) })); } catch { /* ignore */ }
+      });
       src.addEventListener('deploy-queue', () => { window.dispatchEvent(new CustomEvent('cc:deploy-queue')); });
       src.addEventListener('devices-changed', () => { window.dispatchEvent(new CustomEvent('cc:devices-changed')); });
       src.addEventListener('server-restart', (e: MessageEvent) => {
@@ -134,6 +160,7 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
         {...tipProps(item.label)}
       >
         <span className="rail-tile">{icon('w-6 h-6')}</span>
+        {!!item.badge && item.badge > 0 && <RailBadge n={item.badge} label={item.badgeLabel ?? t('mentionsCount', { n: item.badge })} />}
       </Link>
     );
   }

@@ -37,10 +37,11 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
   // Beheer: the overview page, and every page under it gets a back arrow to it (phone and desktop)
   const isAdminTools = pathname.startsWith(BEHEER_HREF);
   const isAdminSection = current?.href === BEHEER_HREF && !isAdminTools;
-  // the admin chat is a full chat with its own header: no tab strip above it
-  const tabs = ownHeader ? [] : visibleTabs(current, pathname);
+  // the admin chat also gets the Beheer tab strip, above its own chat header
+  const tabs = visibleTabs(current, pathname);
   // Desktop: a readable column of at most 880px; wide tables keep the full width (Swarm follows the other Geheugen tabs)
-  const fullWidth = ['/settings/apparaten', '/settings/admin/logs'].some((h) => isNavActive(pathname, h));
+  const wide = isNavActive(pathname, '/settings/taken');
+  const fullWidth = ['/settings/admin/logs'].some((h) => isNavActive(pathname, h));
 
   // the highlighted pill glides from tab to tab
   const { ref: tabsRef, box: tabBox } = useNavIndicator<HTMLElement>(`${pathname}:${tabs.length}`);
@@ -100,7 +101,10 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
 
   return (
     <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-      {!ownHeader && (
+      {ownHeader ? (
+        // the page portals its actions (deploy, bell, reset) into #admin-bar-right
+        <MobileTopBar title={n('adminChat')} back={{ href: BEHEER_HREF, label: n('backToAdmin') }} right={<span id="admin-bar-right" className="contents" />} />
+      ) : (
         <MobileTopBar
           title={pathname.startsWith('/settings/admin/logs') ? 'Auditlog' : isAdminTools ? n('adminTools') : (currentChild?.label ?? current?.label ?? t('title'))}
           back={isAdminSection ? { href: BEHEER_HREF, label: n('backToAdmin') } : undefined}
@@ -108,11 +112,11 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
       )}
 
       <WatchdogMailBanner />
-      <main className="flex-1 overflow-y-auto overflow-x-clip min-h-0">
-        <div className={clsx(!ownHeader && 'settings-body', 'w-full px-4 md:px-10 py-6 md:py-8', !ownHeader && !fullWidth && 'md:max-w-[960px] md:mx-auto')}>
+      <main className={clsx('flex-1 min-h-0', ownHeader ? 'flex flex-col overflow-hidden' : 'overflow-y-auto overflow-x-clip')}>
+        <div className={clsx('w-full', ownHeader ? 'admin-col flex-1 min-h-0 flex flex-col' : ['settings-body px-4 md:px-10 py-6 md:py-8', !fullWidth && (wide ? 'md:max-w-[1240px] md:mx-auto' : 'md:max-w-[960px] md:mx-auto')])}>
           {/* Desktop: back to the Beheer overview (phones have it in the top bar); next to the tab strip, so the column does not jump */}
           {(() => {
-            const back = isAdminSection && !ownHeader ? (
+            const back = isAdminSection && !ownHeader && tabs.length === 0 ? (
               <Link href={BEHEER_HREF} className="settings-back hidden md:inline-flex">
                 {NavIcons.back('w-4 h-4')}<span>{n('adminTools')}</span>
               </Link>
@@ -139,12 +143,12 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
                 })}
               </nav></div>
             ) : null;
-            if (strip) return <div className="sub-row">{strip}{back}</div>;
+            if (strip) return <div className={clsx('sub-row', ownHeader && 'sub-row-own')}>{strip}{ownHeader && <div id="admin-head-actions" className="admin-head-actions" />}</div>;
             return back ? <div className="hidden md:block">{back}</div> : null;
           })()}
           {/* a real page change fades in; switching tabs inside a group (Koppelingen, Assistent, Geheugen) does not,
               the sliding tab pill is the transition there (key = the group, not the tab) */}
-          <div key={tabs.length ? `${current?.href}:${tabs[0].href}` : pathname} className="page-in">{children}</div>
+          <div key={tabs.length ? `${current?.href}:${tabs[0].href}` : pathname} className={clsx('page-in', ownHeader && 'flex-1 min-h-0 flex flex-col')}>{children}</div>
         </div>
       </main>
     </div>

@@ -9,11 +9,13 @@ import type { Response } from 'express';
 import { query } from '../db';
 import { NAS_NAME } from './browserSkill';
 import { redis } from '../redis';
+import { isAdminRole } from '../roles';
+import { currentDeviceAuditCtx, auditDeviceResult, type DeviceJobAudit } from './agentAuditHooks';
 
 export const ONLINE_MS = 75_000;          // a poll at least every ~50s keeps a device online
 const POLL_HOLD_MS = 25_000;
 const CODE_TTL_MIN = 30;
-const CLAUDE_TOKEN_TTL_SEC = 6 * 3600;
+const CLAUDE_TOKEN_TTL_SEC = 24 * 3600;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
 
 export const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -183,7 +185,7 @@ export interface JobResult { id: string; ok: boolean; exitCode?: number; output?
 
 const queued = new Map<string, Job[]>();                       // deviceId -> jobs not yet handed out
 const waiting = new Map<string, { res: Response; timer: NodeJS.Timeout }>(); // deviceId -> open poll
-const pending = new Map<string, { deviceId: string; resolve: (r: JobResult) => void; timer: NodeJS.Timeout }>();
+const pending = new Map<string, { deviceId: string; resolve: (r: JobResult) => void; timer: NodeJS.Timeout; audit?: DeviceJobAudit }>();
 
 function flush(deviceId: string): void {
   const w = waiting.get(deviceId);
@@ -212,14 +214,18 @@ export function holdPoll(deviceId: string, res: Response): void {
 
 export function runJob(deviceId: string, job: Omit<Job, 'id'>, waitMs: number): Promise<JobResult> {
   const id = randomUUID();
+  // audit log: remember the original request (if any) to link the result to it; never blocks
+  let audit: DeviceJobAudit | undefined;
+  try { const c = currentDeviceAuditCtx(); audit = { requestId: c.requestId, req: c.req, deviceId, type: job.type, command: job.command ?? null, path: job.path ?? null, cmd: job.cmd ?? null, startedAt: Date.now() }; } catch { /* no audit */ }
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       pending.delete(id);
+      if (audit) auditDeviceResult(audit, null, true);
       const q = queued.get(deviceId);
       if (q) queued.set(deviceId, q.filter((j) => j.id !== id));
       resolve({ id, ok: false, error: 'geen antwoord van het apparaat (time-out)' });
     }, waitMs);
-    pending.set(id, { deviceId, resolve, timer });
+    pending.set(id, { deviceId, resolve, timer, audit });
     queued.set(deviceId, [...(queued.get(deviceId) ?? []), { id, ...job }]);
     flush(deviceId);
   });
@@ -230,6 +236,7 @@ export function deliverResult(deviceId: string, r: JobResult): boolean {
   if (!p || p.deviceId !== deviceId) return false;
   pending.delete(r.id);
   clearTimeout(p.timer);
+  if (p.audit) auditDeviceResult(p.audit, r);
   p.resolve(r);
   return true;
 }
@@ -285,7 +292,7 @@ export type Scope = string | null;
 export function requestScope(req: { user?: { userId: string; role: string }; headers: Record<string, unknown>; query: Record<string, unknown> }): Scope {
   const u = req.user!;
   const all = String(req.headers['x-devices-all'] ?? '') === '1' || String(req.query.all ?? '') === '1';
-  return u.role === 'admin' && all ? null : u.userId;
+  return isAdminRole(u.role) && all ? null : u.userId;
 }
 
 export async function listDevices(scope: Scope, viewer: string | null = null): Promise<Array<DeviceRow & { online: boolean }>> {
@@ -333,7 +340,7 @@ export async function issueClaudeToken(userId: string): Promise<{ token: string;
 
 export async function userForClaudeToken(token: string): Promise<{ userId: string; scope: Scope } | null> {
   if (!token || token.length < 20) return null;
-  const v = await redis.get(tokenKey(token));
+  const v = await redis.getex(tokenKey(token), "EX", CLAUDE_TOKEN_TTL_SEC);
   if (!v) return null;
   try {
     const o = JSON.parse(v) as { userId: string };

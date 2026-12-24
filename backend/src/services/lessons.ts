@@ -10,7 +10,7 @@ import { redis } from '../redis';
 export interface Lesson { id: string; topic: string; lesson: string; created_at: string; author: string | null }
 
 const MAX_PER_RUN = 40;
-const TOKEN_TTL_SEC = 6 * 3600;
+const TOKEN_TTL_SEC = 24 * 3600;
 const tokenKey = (t: string) => `lessons:claude:${t}`;
 
 /** Topics that always apply; the rest only when the run has that connector. */
@@ -71,5 +71,5 @@ export async function issueLessonToken(userId: string): Promise<string> {
 
 export async function userForLessonToken(token: string): Promise<string | null> {
   if (!token || token.length < 20) return null;
-  return redis.get(tokenKey(token));
+  return redis.getex(tokenKey(token), "EX", TOKEN_TTL_SEC);
 }

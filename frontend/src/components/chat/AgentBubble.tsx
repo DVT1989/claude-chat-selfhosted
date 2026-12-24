@@ -4,7 +4,8 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { AgentGlow } from './AgentGlow';
 import { glowColor } from './agentGlowUtils';
 import clsx from 'clsx';
-import { agentsApi, type AgentDef } from '@/lib/api';
+import { agentsApi, type AgentDef, type BusyWho } from '@/lib/api';
+import { useBusyRing } from '@/components/ConvAvatar';
 import { MarkdownBlock } from './MessageBubble';
 import { LimitIcon, limitTime, nogText, useTick } from './LimitNotice';
 
@@ -81,19 +82,17 @@ export function agentInitials(name: string): string {
   return s.toUpperCase();
 }
 
-export function AgentAvatar({ name, avatar, color, className = 'w-8 h-8 text-xs' }: { name: string; avatar?: string | null; color?: string; className?: string }) {
-  if (avatar) {
-    return (
-      <span className={clsx(className, 'rounded-full shrink-0 overflow-hidden block')}>
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={avatar} alt="" className="w-full h-full object-cover" />
-      </span>
-    );
-  }
+export function AgentAvatar({ name, avatar, color, className = 'w-8 h-8 text-xs', busy, who }: { name: string; avatar?: string | null; color?: string; className?: string; busy?: boolean; who?: BusyWho[] }) {
+  // busy ring (same as ConvAvatar); in a direct chat the agent's own colour is the base of the ring
+  const { busyClass, ringEl } = useBusyRing(busy, who, color ?? '#6366f1');
+  const inner = avatar
+    // eslint-disable-next-line @next/next/no-img-element
+    ? <img src={avatar} alt="" className="w-full h-full object-cover rounded-full" />
+    : agentInitials(name);
   return (
-    <span className={clsx(className, 'rounded-full shrink-0 flex items-center justify-center font-semibold text-white')}
-      style={{ backgroundColor: color ?? '#6366f1' }}>
-      {agentInitials(name)}
+    <span className={clsx(className, 'relative rounded-full shrink-0 flex items-center justify-center font-semibold', !avatar && 'text-white', busyClass)}
+      style={avatar ? undefined : { backgroundColor: color ?? '#6366f1' }}>
+      {ringEl}{inner}
     </span>
   );
 }
@@ -352,7 +351,7 @@ export function AgentBubble({ agentId, agentName, task, content, isError, activi
     <div className={clsx('ag-row msg-in flex justify-start items-start gap-2 px-4 md:px-6', chain && (chain.railUp || chain.railDown) ? 'py-0.5' : 'py-1.5', chain?.railUp && 'rail-up', chain?.railDown && 'rail-down')}
       style={{ '--ag': color, '--ag-next': findAgent(agents, nextAgentId, nextAgentName)?.color ?? color } as React.CSSProperties}>
       <AgentAvatar name={name} avatar={a?.avatar} color={color} className="w-8 h-8 text-xs mt-0.5 relative z-[1]" />
-      <div className={clsx('wa-bubble wa-in min-w-0 max-w-[85%] md:max-w-[75%]', busy && !activity && !showResumed && 'typing-bubble')}>
+      <div className={clsx('wa-bubble wa-in min-w-0 w-full max-w-[calc(92%-40px)] md:max-w-[calc(80%-40px)]', busy && !activity && !showResumed && 'typing-bubble')}>
         <AgentGlow colors={busy ? [glowColor(color)] : []} />
         <div className="wa-body">
           <div className={clsx('min-w-0', sub ? 'mb-1.5' : 'mb-1')}>

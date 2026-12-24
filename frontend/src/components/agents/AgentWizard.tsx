@@ -78,7 +78,7 @@ function QuestionCard({ q, a, onChange, index }: { q: AssistQuestion; a: Answer;
       style={{ background: 'color-mix(in srgb, var(--g-bg-base) 70%, transparent)' }}>
       <div className="flex gap-3">
         <span className={clsx('w-6 h-6 rounded-full text-[11px] font-semibold flex items-center justify-center shrink-0 mt-0.5',
-          done ? 'bg-(--accent-strong) text-white' : 'bg-(--border) text-(--muted)')}>{index + 1}</span>
+          done ? 'sel-on' : 'bg-(--border) text-(--muted)')}>{index + 1}</span>
         <div className="min-w-0">
           <p className="text-sm font-medium text-(--text)">{q.question}</p>
           {q.why && <p className="text-xs text-(--muted) mt-0.5">{q.why}</p>}

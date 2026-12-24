@@ -27,7 +27,7 @@ export function getMe(token: string): Promise<{ id: number; username: string; fi
 }
 
 export function getUpdates(token: string, offset: number, timeoutSec: number, signal?: AbortSignal): Promise<TgUpdate[]> {
-  return call(token, 'getUpdates', { offset, timeout: timeoutSec, allowed_updates: ['message', 'callback_query'] }, (timeoutSec + 15) * 1000, signal);
+  return call(token, 'getUpdates', { offset, timeout: timeoutSec, allowed_updates: ['message', 'callback_query', 'my_chat_member'] }, (timeoutSec + 15) * 1000, signal);
 }
 
 export async function sendMessage(token: string, chatId: number, text: string, html = false): Promise<void> {

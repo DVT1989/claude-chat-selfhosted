@@ -6,7 +6,8 @@ import { AppError } from '../middleware/errorHandler';
 import { encrypt } from '../services/crypto';
 import { getMe } from '../services/telegram/api';
 import { listAgents } from '../services/agents';
-import { reloadAgentBot, stopAgentBot, notifyChatter, newBotCode } from '../services/telegram/agentBots';
+import { toDataURL } from 'qrcode';
+import { reloadAgentBot, stopAgentBot, notifyChatter, newBotCode, type InviteTtl } from '../services/telegram/agentBots';
 
 /** All Telegram bots of the logged-in user (the old personal bot was migrated into these). */
 export const telegramBotsRouter = Router();
@@ -48,25 +49,35 @@ async function overview(userId: string) {
   const bots = (await query<{
     id: string; name: string; bot_username: string | null; enabled: boolean; rate_per_hour: number; status: string | null; status_message: string | null;
     avatar: string | null; opt_commands: boolean; opt_full: boolean; opt_messenger: boolean; opt_pre_message: boolean; leader_agent_id: string | null; invite_code: string | null; invite_code_expires: string | null;
+    opt_groups: boolean; opt_group_read: boolean; group_rate_per_hour: number; invite_code_uses: number; invite_code_max_uses: number | null;
   }>(`SELECT id, name, bot_username, enabled, rate_per_hour, status, status_message, avatar, opt_commands, opt_full, opt_messenger, opt_pre_message, leader_agent_id,
-             CASE WHEN invite_code_expires > now() THEN invite_code END AS invite_code,
-             CASE WHEN invite_code_expires > now() THEN invite_code_expires END AS invite_code_expires
+             opt_groups, opt_group_read, group_rate_per_hour, invite_code_uses, invite_code_max_uses,
+             CASE WHEN invite_code IS NOT NULL AND (invite_code_expires IS NULL OR invite_code_expires > now())
+                   AND (invite_code_max_uses IS NULL OR invite_code_uses < invite_code_max_uses) THEN invite_code END AS invite_code,
+             invite_code_expires
         FROM telegram_agent_bots WHERE user_id = $1 ORDER BY opt_messenger DESC, created_at`, [userId])).rows;
   const ids = bots.map((b) => b.id);
   const links = ids.length ? (await query<{ bot_id: string; agent_id: string }>('SELECT bot_id, agent_id FROM telegram_agent_bot_agents WHERE bot_id = ANY($1::uuid[])', [ids])).rows : [];
   const chatters = ids.length ? (await query<{
-    id: string; bot_id: string; name: string; username: string | null; status: string; is_owner: boolean; conversation_id: string | null; requested_at: string; decided_at: string | null; last_active: string | null;
-  }>(`SELECT c.id, c.bot_id, c.name, c.username, c.status, c.is_owner, c.conversation_id, c.requested_at, c.decided_at,
+    id: string; bot_id: string; name: string; username: string | null; status: string; kind: string; is_owner: boolean; conversation_id: string | null; requested_at: string; decided_at: string | null; last_active: string | null;
+  }>(`SELECT c.id, c.bot_id, c.name, c.username, c.status, c.kind, c.is_owner, c.conversation_id, c.requested_at, c.decided_at,
              (SELECT max(at) FROM telegram_agent_hits h WHERE h.chatter_id = c.id) AS last_active
         FROM telegram_agent_chatters c WHERE c.bot_id = ANY($1::uuid[]) ORDER BY c.requested_at DESC`, [ids])).rows : [];
   const agents = (await listAgents(userId)).map((a) => ({ id: a.id, name: a.name, color: a.color, avatar: a.avatar, shared_by: a.shared_by, is_active: a.is_active }));
+  const qrs = new Map<string, string>();
+  for (const b of bots) {
+    if (b.invite_code && b.bot_username) {
+      qrs.set(b.id, await toDataURL(`https://t.me/${b.bot_username}?start=${b.invite_code}`, { margin: 1, width: 240, errorCorrectionLevel: 'M' }).catch(() => ''));
+    }
+  }
   return {
     agents,
     bots: bots.map((b) => ({
       id: b.id, name: b.name, botUsername: b.bot_username, enabled: b.enabled, ratePerHour: b.rate_per_hour,
       status: b.status ?? 'off', statusMessage: b.status_message, avatar: b.avatar,
       optCommands: b.opt_commands, optFull: b.opt_full, optMessenger: b.opt_messenger, optPreMessage: b.opt_pre_message, leaderAgentId: b.leader_agent_id,
-      invite: b.invite_code && b.bot_username ? { link: `https://t.me/${b.bot_username}?start=${b.invite_code}`, expiresAt: b.invite_code_expires } : null,
+      optGroups: b.opt_groups, optGroupRead: b.opt_group_read, groupRatePerHour: b.group_rate_per_hour,
+      invite: b.invite_code && b.bot_username ? { link: `https://t.me/${b.bot_username}?start=${b.invite_code}`, expiresAt: b.invite_code_expires, uses: b.invite_code_uses, maxUses: b.invite_code_max_uses, qr: qrs.get(b.id) || null } : null,
       agentIds: links.filter((l) => l.bot_id === b.id).map((l) => l.agent_id),
       chatters: chatters.filter((c) => c.bot_id === b.id).map(({ bot_id, is_owner, conversation_id, requested_at, decided_at, last_active, ...c }) => ({
         ...c, isOwner: is_owner, conversationId: conversation_id, requestedAt: requested_at, decidedAt: decided_at, lastActive: last_active })),
@@ -117,6 +128,9 @@ const updateSchema = z.object({
   optMessenger: z.boolean().optional(),
   optPreMessage: z.boolean().optional(),
   leaderAgentId: z.string().uuid().nullable().optional(),
+  optGroups: z.boolean().optional(),
+  optGroupRead: z.boolean().optional(),
+  groupRatePerHour: z.number().int().min(0).max(1000).optional(),
 });
 
 telegramBotsRouter.put('/:id', async (req: Request, res: Response, next: NextFunction) => {
@@ -132,6 +146,9 @@ telegramBotsRouter.put('/:id', async (req: Request, res: Response, next: NextFun
     if (b.avatar !== undefined) await query('UPDATE telegram_agent_bots SET avatar = $2, updated_at = now() WHERE id = $1', [id, b.avatar || null]);
     if (b.optCommands !== undefined) await query('UPDATE telegram_agent_bots SET opt_commands = $2, updated_at = now() WHERE id = $1', [id, b.optCommands]);
     if (b.optFull !== undefined) await query('UPDATE telegram_agent_bots SET opt_full = $2, updated_at = now() WHERE id = $1', [id, b.optFull]);
+    if (b.optGroups !== undefined) await query('UPDATE telegram_agent_bots SET opt_groups = $2, updated_at = now() WHERE id = $1', [id, b.optGroups]);
+    if (b.optGroupRead !== undefined) await query('UPDATE telegram_agent_bots SET opt_group_read = $2, updated_at = now() WHERE id = $1', [id, b.optGroupRead]);
+    if (b.groupRatePerHour !== undefined) await query('UPDATE telegram_agent_bots SET group_rate_per_hour = $2, updated_at = now() WHERE id = $1', [id, b.groupRatePerHour]);
     if (b.optPreMessage !== undefined) await query('UPDATE telegram_agent_bots SET opt_pre_message = $2, updated_at = now() WHERE id = $1', [id, b.optPreMessage]);
     if (b.leaderAgentId !== undefined) await query('UPDATE telegram_agent_bots SET leader_agent_id = $2, updated_at = now() WHERE id = $1', [id, b.leaderAgentId]);
     // the leader must be one of the bot's agents: otherwise back to Claude
@@ -158,17 +175,21 @@ telegramBotsRouter.put('/:id', async (req: Request, res: Response, next: NextFun
   } catch (err) { next(err); }
 });
 
-const codeSchema = z.object({ kind: z.enum(['owner', 'invite']) });
+const codeSchema = z.object({
+  kind: z.enum(['owner', 'invite']),
+  ttl: z.enum(['1h', '24h', '7d', 'none']).optional(),
+  maxUses: z.number().int().min(1).max(1000).nullable().optional(),
+});
 
-/** Link that sends "/start CODE": owner = you yourself (15 min, once), invite = others without approval (24 h). */
+/** Link that sends "/start CODE": owner = you yourself (15 min, once), invite = others without approval (1 h, 24 h, 7 days or no end; optional maximum number of uses). */
 telegramBotsRouter.post('/:id/code', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.user!.userId;
     const id = String(req.params.id);
     await ownBot(userId, id);
-    const { kind } = codeSchema.parse(req.body);
+    const { kind, ttl, maxUses } = codeSchema.parse(req.body);
     const u = (await query<{ bot_username: string | null }>('SELECT bot_username FROM telegram_agent_bots WHERE id = $1', [id])).rows[0];
-    const { code, expiresAt } = await newBotCode(id, kind);
+    const { code, expiresAt } = await newBotCode(id, kind, { ttl: ttl as InviteTtl | undefined, maxUses });
     await auditLog(userId, `telegram.agentbot.code.${kind}`, 'telegram_agent_bot', id, '', {});
     res.json({ code, expiresAt, link: u?.bot_username ? `https://t.me/${u.bot_username}?start=${code}` : null });
   } catch (err) { next(err); }
@@ -195,16 +216,16 @@ telegramBotsRouter.put('/:id/chatters/:cid', async (req: Request, res: Response,
     const id = String(req.params.id);
     await ownBot(userId, id);
     const { action } = decideSchema.parse(req.body);
-    const r = await query<{ chat_id: string; status: string }>(
-      'SELECT chat_id, status FROM telegram_agent_chatters WHERE id = $1 AND bot_id = $2', [uuid.parse(String(req.params.cid)), id]);
+    const r = await query<{ chat_id: string; status: string; kind: string }>(
+      'SELECT chat_id, status, kind FROM telegram_agent_chatters WHERE id = $1 AND bot_id = $2', [uuid.parse(String(req.params.cid)), id]);
     const row = r.rows[0];
     if (!row) throw new AppError(404, 'Chatter niet gevonden');
     if (action === 'revoke' && row.status !== 'approved') throw new AppError(409, 'Alleen goedgekeurde chatters kun je intrekken');
     if (action !== 'revoke' && row.status === 'approved') throw new AppError(409, 'Deze chatter is al goedgekeurd');
     await query('UPDATE telegram_agent_chatters SET status = $2, decided_at = now() WHERE id = $1', [String(req.params.cid), NEXT[action]]);
     await auditLog(userId, `telegram.agentbot.chatter.${action}`, 'telegram_agent_chatter', String(req.params.cid), '', { bot: id });
-    if (action === 'approve') void notifyChatter(id, Number(row.chat_id), 'Je bent goedgekeurd. Je kunt nu je vraag sturen.');
-    else if (action === 'deny') void notifyChatter(id, Number(row.chat_id), 'Je aanvraag is helaas niet goedgekeurd.');
+    if (action === 'approve') void notifyChatter(id, Number(row.chat_id), row.kind === 'group' ? 'Deze groep is goedgekeurd. Roep me aan met @naam, reageer op een bericht van mij of gebruik een commando.' : 'Je bent goedgekeurd. Je kunt nu je vraag sturen.');
+    else if (action === 'deny') void notifyChatter(id, Number(row.chat_id), row.kind === 'group' ? 'De aanvraag voor deze groep is niet goedgekeurd.' : 'Je aanvraag is helaas niet goedgekeurd.');
     res.json(await overview(userId));
   } catch (err) { next(err); }
 });

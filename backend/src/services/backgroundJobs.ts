@@ -8,10 +8,10 @@
  */
 import { accountsOverview, type AccountOverview } from './claudeAccounts';
 
-export type JobKind = 'leerlus' | 'inhalen' | 'opruimen' | 'training';
+export type JobKind = 'leerlus' | 'inhalen' | 'opruimen' | 'training' | 'agentleren';
 
 const LABEL: Record<JobKind, string> = {
-  leerlus: 'de leerlus is bezig', inhalen: 'de inhaalslag is bezig', opruimen: 'het opruimen is bezig', training: 'een training loopt',
+  leerlus: 'de leerlus is bezig', inhalen: 'de inhaalslag is bezig', opruimen: 'het opruimen is bezig', training: 'een training loopt', agentleren: 'het agent-leren is bezig',
 };
 
 let holder: JobKind | null = null;

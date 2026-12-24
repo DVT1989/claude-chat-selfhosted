@@ -1,10 +1,22 @@
 import type { Response } from 'express';
 
 const clients = new Set<Response>();
+const clientUser = new WeakMap<Response, string>();
 
-export function addSseClient(res: Response): () => void {
+export function addSseClient(res: Response, userId?: string): () => void {
   clients.add(res);
+  if (userId) clientUser.set(res, userId);
   return () => clients.delete(res);
+}
+
+/** Only to the open app windows of these users (events with file names must not reach other people). */
+export function broadcastSseTo(userIds: string[], event: string, data: unknown): void {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of clients) {
+    const u = clientUser.get(res);
+    if (!u || !userIds.includes(u)) continue;
+    try { res.write(payload); } catch { clients.delete(res); }
+  }
 }
 
 export function broadcastSse(event: string, data: unknown): void {

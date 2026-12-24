@@ -31,6 +31,7 @@ type Peer = {
   last_result: Record<string, { created: number; updated: number; conflicts: number; errors: number; pushed: number }> | null; open_conflicts: number;
 };
 type Key = { id: string; name: string; direction: 'read' | 'readwrite'; key_prefix: string; created_at: string; last_used_at: string | null; revoked_at: string | null };
+type Emg = { id: string; peer_id: string | null; key_id: string | null; label: string | null; enabled: boolean; status: string; status_message: string | null; checked_at: string | null; remote_state: string | null; linked: boolean };
 type Conflict = { id: string; install_name: string | null; kind: string; name: string; remote: unknown; local: unknown };
 type Dlg = { title: string; text: string; label: string; danger?: boolean; onOk: () => void };
 
@@ -84,6 +85,22 @@ function Chip({ p }: { p: Peer }) {
   return <span className={`in-st ${cls}`}>{t}</span>;
 }
 
+function emgState(e: Emg, testing = false): { tone: 'ok' | 'err' | 'off' | 'busy'; t: string } {
+  if (testing) return { tone: 'busy', t: 'Testen…' };
+  if (!e.enabled) return { tone: 'off', t: 'Uit' };
+  if (e.status === 'ok') return { tone: 'ok', t: 'Kanaal actief' };
+  if (e.status === 'error') return { tone: 'err', t: 'Kanaal fout' };
+  if (e.status === 'remote-off') return { tone: 'off', t: 'Andere kant staat uit' };
+  if (e.status === 'readonly') return { tone: 'off', t: 'Alleen-lezen sleutel' };
+  if (e.status === 'unsupported') return { tone: 'off', t: 'Andere kant te oud' };
+  return { tone: 'off', t: 'Wacht op koppeling' };
+}
+
+function EmgLabel({ e, testing = false }: { e: Emg; testing?: boolean }) {
+  const st = emgState(e, testing);
+  return <span className={`in-emg-l ${st.tone}`}><i aria-hidden="true" /><span key={st.t}>{st.t}</span></span>;
+}
+
 function Fold({ open, children, className = '' }: { open: boolean; children: ReactNode; className?: string }) {
   return <div className={`in-fold ${open ? 'open' : ''} ${className}`} aria-hidden={!open}><div>{children}</div></div>;
 }
@@ -113,6 +130,7 @@ export default function InstallatiesPage() {
   const [peerErr, setPeerErr] = useState<{ f: 'name' | 'url' | 'apiKey'; m: string } | null>(null);
   const [linkOpen, setLinkOpen] = useState(false);
   const [menu, setMenu] = useState<string | null>(null);
+  const [emg, setEmg] = useState<Emg[]>([]);
   const [selfName, setSelfName] = useState('');
   const [editSelf, setEditSelf] = useState(false);
   const [leaving, setLeaving] = useState<Set<string>>(new Set());
@@ -138,7 +156,8 @@ export default function InstallatiesPage() {
       const [s, p, k, c] = await Promise.all([
         api<{ id: string; name: string }>('/self'), api<{ peers: Peer[] }>('/peers'), api<{ keys: Key[] }>('/keys'), api<{ conflicts: Conflict[] }>('/conflicts'),
       ]);
-      setSelf(s); setSelfName((v) => v || s.name); setPeers(p.peers); setKeys(k.keys); setConflicts(c.conflicts); setLoadErr('');
+      setSelf(s); setSelfName((v) => v || s.name);
+      api<{ links: Emg[] }>('/emergency').then((e) => setEmg(e.links)).catch(() => {}); setPeers(p.peers); setKeys(k.keys); setConflicts(c.conflicts); setLoadErr('');
     } catch (e) { setLoadErr((e as Error).message); } finally { setLoading(false); }
   }, []);
   useEffect(() => { void load(); }, [load]);
@@ -169,6 +188,34 @@ export default function InstallatiesPage() {
     setPeers((l) => l.map((x) => x.id === p.id ? { ...x, kinds: { ...x.kinds, [k]: on } } : x));
     try { await api(`/peers/${p.id}`, 'PATCH', { kinds: { [k]: on } }); say(`${label} staan nu ${on ? 'aan' : 'uit'} voor ${p.name}`); }
     catch (e) { setPeers((l) => l.map((x) => x.id === p.id ? { ...x, kinds: prev } : x)); say((e as Error).message, true); }
+  }
+  async function setEmgOn(e: Emg, on: boolean) {
+    setEmg((l) => l.map((x) => x.id === e.id ? { ...x, enabled: on } : x));
+    try { await api(`/emergency/${e.id}`, 'PATCH', { enabled: on }); say(on ? 'Noodherstel staat aan' : 'Noodherstel staat uit, sleutel is ingetrokken'); void load(); }
+    catch (er) { setEmg((l) => l.map((x) => x.id === e.id ? { ...x, enabled: e.enabled } : x)); say((er as Error).message, true); }
+  }
+  function EmgRow({ e }: { e: Emg }) {
+    return (
+      <>
+        <SettingRow label title="Noodherstel" desc="De admin-chat van de andere kant kan diagnose en herstel doen via de watchdog">
+          <Toggle checked={e.enabled} label="Noodherstel" onChange={(v) => {
+            if (v) { void setEmgOn(e, true); return; }
+            confirm({ title: 'Noodherstel uitzetten?', text: 'De noodsleutel wordt aan beide kanten ingetrokken. Daarna is herstel op afstand niet meer mogelijk.', label: 'Uitzetten', danger: true, onOk: () => void setEmgOn(e, false) });
+          }} />
+        </SettingRow>
+        <div className="in-emg">
+          <div className="in-emg-t">
+            <EmgLabel e={e} testing={busy === `emg-${e.id}`} />
+            <small>{e.checked_at ? `Gecontroleerd ${rel(e.checked_at)}` : 'Nog niet gecontroleerd'}</small>
+          </div>
+          <button type="button" className="pf-btn sm" disabled={!e.enabled || busy === `emg-${e.id}`}
+            onClick={() => void run(`emg-${e.id}`, () => api(`/emergency/${e.id}/test`, 'POST', {}), 'Kanaal getest')}>
+            Test kanaal
+          </button>
+        </div>
+        <Fold open={e.enabled && e.status === 'error' && !!e.status_message}><div className="in-err" role="alert">{e.status_message}</div></Fold>
+      </>
+    );
   }
   async function setFlag(p: Peer, patch: { nightly: boolean } | { allUsers: boolean }, ok: string) {
     const prev = { nightly: p.nightly, all_users: p.all_users };
@@ -334,6 +381,7 @@ export default function InstallatiesPage() {
                     <SettingRow label title="Elke nacht synchroniseren" desc="Automatisch rond 03:00">
                       <Toggle checked={p.nightly} label="Elke nacht synchroniseren" onChange={(v) => void setFlag(p, { nightly: v }, v ? 'Nachtelijke sync staat aan' : 'Nachtelijke sync staat uit')} />
                     </SettingRow>
+                    {emg.filter((x) => x.peer_id === p.id).map((x) => <div key={x.id}>{EmgRow({ e: x })}</div>)}
                     <SettingRow label title="Ook andere gebruikers" desc="Standaard gaan alleen jouw eigen items mee">
                       <Toggle checked={p.all_users} label="Ook andere gebruikers" onChange={(v) => {
                         if (!v) { void setFlag(p, { allUsers: false }, 'Alleen jouw items gaan mee'); return; }
@@ -378,6 +426,7 @@ export default function InstallatiesPage() {
               {live.map((k) => (
                 <div key={k.id} className="in-key">
                   <span className="pf-t"><b>{k.name}</b><small>{k.key_prefix}… · {k.direction === 'readwrite' ? 'tweerichting' : 'alleen lezen'} · {k.last_used_at ? `gebruikt ${rel(k.last_used_at)}` : 'nog niet gebruikt'}</small></span>
+                  {emg.filter((x) => x.key_id === k.id).map((x) => <EmgLabel key={x.id} e={x} />)}
                   <button type="button" className="pf-btn link bad" onClick={() => confirm({ title: 'Sleutel intrekken?', text: `Sleutel ${k.name} intrekken? De andere kant kan daarna niet meer verbinden.`, label: 'Intrekken', danger: true, onOk: () => void run(k.id, () => api(`/keys/${k.id}`, 'DELETE'), 'Sleutel ingetrokken') })}>Intrekken</button>
                 </div>
               ))}

@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { auditFederation } from '../services/agentAuditHooks';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { createReadStream } from 'fs';
@@ -9,6 +10,7 @@ import { AppError } from '../middleware/errorHandler';
 import { userForMemoryToken } from '../services/memory';
 import * as fed from '../services/federation';
 import * as chat from '../services/federationChat';
+import * as emg from '../services/federationEmergency';
 
 export const federationRouter = Router();
 federationRouter.use(rateLimit({ windowMs: 60_000, limit: 1200, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many requests' } }));
@@ -35,7 +37,9 @@ federationRouter.get('/manifest', keyAuth, async (req, res, next) => {
 federationRouter.get('/export/:kind', keyAuth, async (req, res, next) => {
   try {
     const owner = typeof req.query.owner === 'string' ? req.query.owner : undefined;
-    res.json(await fed.exportPage(String(req.params.kind), fed.parseCursor(req.query.after), Number(req.query.limit) || 20, (req as FReq).fedInstall ?? null, owner));
+    const page = await fed.exportPage(String(req.params.kind), fed.parseCursor(req.query.after), Number(req.query.limit) || 20, (req as FReq).fedInstall ?? null, owner);
+    if (page.items.length) auditFederation({ direction: 'uit', via: 'peer-lezen', installationId: (req as FReq).fedInstall ?? null, keyId: (req as FReq).fedKey?.id ?? null, kind: String(req.params.kind), count: page.items.length, changed: [], result: 'ok', userId: (req as FReq).fedKey?.created_by ?? null });
+    res.json(page);
   } catch (e) { next(e); }
 });
 
@@ -85,6 +89,29 @@ federationRouter.get('/consult/:id', keyAuth, writeOnly, async (req, res, next) 
   try { res.json(await chat.consultStatus(String(req.params.id))); } catch (e) { next(e); }
 });
 
+// noodherstel (services/federationEmergency.ts): sleutelwissel voor het watchdog-noodkanaal; opent alleen met een sleutel met schrijfrechten
+const keyOwner = async (k: { created_by: string | null }) => k.created_by ?? (await query<{ id: string }>(`SELECT id FROM users WHERE role='admin' AND is_active ORDER BY created_at LIMIT 1`)).rows[0]?.id;
+federationRouter.get('/emergency', keyAuth, async (req, res, next) => {
+  try { res.json(await emg.linkState((req as FReq).fedKey!.id)); } catch (e) { next(e); }
+});
+federationRouter.post('/emergency/link', keyAuth, writeOnly, express.json({ limit: '10kb' }), async (req, res, next) => {
+  try {
+    const b = z.object({ label: z.string().min(1).max(60), url: z.string().min(8).max(300), key: z.string().length(64) }).parse(req.body);
+    const k = (req as FReq).fedKey!;
+    const out = await emg.receiveLink(k.id, (req as FReq).fedInstall, b);
+    await auditLog(await keyOwner(k), 'federation.emergency.link', 'federation_key', k.id, req.ip ?? '', { label: b.label });
+    res.json(out);
+  } catch (e) { next(e); }
+});
+federationRouter.delete('/emergency', keyAuth, writeOnly, async (req, res, next) => {
+  try {
+    const k = (req as FReq).fedKey!;
+    await emg.releaseLink(k.id);
+    await auditLog(await keyOwner(k), 'federation.emergency.release', 'federation_key', k.id, req.ip ?? '');
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
 const importSchema = z.object({
   install: z.object({ id: z.string().uuid(), name: z.string().max(100) }),
   items: z.array(z.object({
@@ -100,7 +127,7 @@ federationRouter.post('/import/:kind', keyAuth, writeOnly, express.json({ limit:
     if (!admin) throw new AppError(500, 'Geen beheerder gevonden');
     const results = [];
     for (const item of body.items) {
-      const r = await fed.applyIncoming({ install: body.install, kind: String(req.params.kind), item: item as fed.Item, fallbackAdmin: admin, peerId: null, pushed: false });
+      const r = await fed.applyIncoming({ install: body.install, kind: String(req.params.kind), item: item as fed.Item, fallbackAdmin: admin, peerId: null, pushed: false, keyId: key.id });
       results.push({ id: item.id, ...r });
     }
     res.json({ results });
@@ -145,6 +172,7 @@ admin.post('/keys', async (req, res, next) => {
 admin.delete('/keys/:id', async (req, res, next) => {
   try {
     if (!(await fed.revokeKey(String(req.params.id)))) throw new AppError(404, 'Sleutel niet gevonden');
+    await emg.dropByKey(String(req.params.id));
     await auditLog(req.user!.userId, 'federation.key.revoke', 'federation_key', String(req.params.id), req.ip ?? '');
     res.json({ ok: true });
   } catch (e) { next(e); }
@@ -155,6 +183,7 @@ admin.post('/peers', async (req, res, next) => {
   try {
     const b = z.object({ name: z.string().min(1).max(80), url: z.string().min(8).max(300), apiKey: z.string().min(10).max(200), allUsers: z.boolean().optional() }).parse(req.body);
     const id = await fed.createPeer(req.user!.userId, b);
+    void emg.checkPeer(id).catch((e) => console.error('[noodherstel] koppelen mislukt:', (e as Error).message)); // standaard aan; status verschijnt in Installaties
     await auditLog(req.user!.userId, 'federation.peer.create', 'federation_peer', id, req.ip ?? '');
     res.status(201).json({ id });
   } catch (e) { next(e); }
@@ -169,11 +198,24 @@ admin.patch('/peers/:id', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 admin.delete('/peers/:id', async (req, res, next) => {
-  try { const p = await fed.getPeer(String(req.params.id)); await fed.deletePeer(p.id); await auditLog(req.user!.userId, 'federation.peer.delete', 'federation_peer', p.id, req.ip ?? ''); res.json({ ok: true }); } catch (e) { next(e); }
+  try { const p = await fed.getPeer(String(req.params.id)); await emg.beforeDeletePeer(p.id); await fed.deletePeer(p.id); await emg.afterDeletePeer(); await auditLog(req.user!.userId, 'federation.peer.delete', 'federation_peer', p.id, req.ip ?? ''); res.json({ ok: true }); } catch (e) { next(e); }
 });
 admin.post('/peers/:id/test', async (req, res, next) => {
   try { const p = await fed.getPeer(String(req.params.id)); res.json(await fed.testPeer(p.id)); } catch (e) { next(e); }
 });
+admin.get('/emergency', async (_req, res, next) => { try { res.json({ links: await emg.listLinks(), self: emg.selfLink() }); } catch (e) { next(e); } });
+admin.patch('/emergency/:id', async (req, res, next) => {
+  try {
+    const b = z.object({ enabled: z.boolean() }).parse(req.body);
+    const row = await emg.setEnabled(String(req.params.id), b.enabled);
+    await auditLog(req.user!.userId, b.enabled ? 'federation.emergency.on' : 'federation.emergency.off', 'federation_emergency', String(req.params.id), req.ip ?? '');
+    res.json({ link: row.id, status: row.status });
+  } catch (e) { next(e); }
+});
+admin.post('/emergency/:id/test', async (req, res, next) => {
+  try { const r = await emg.testLink(String(req.params.id)); res.json({ status: r.status, message: r.status_message, remote_state: r.remote_state }); } catch (e) { next(e); }
+});
+
 admin.post('/peers/:id/sync', async (req, res, next) => {
   try {
     const b = z.object({ kinds: z.array(z.string()).optional(), owner: z.string().optional(), push: z.boolean().optional() }).parse(req.body ?? {});

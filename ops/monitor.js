@@ -3,7 +3,7 @@
 // Status staat in STATE_FILE (volume), zodat een herstart van de watchdog niet opnieuw mailt.
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
+const core = require('./core');
 
 const E = process.env;
 const STATE_DIR = E.WATCHDOG_DATA || '/data';
@@ -11,39 +11,24 @@ const STATE_FILE = path.join(STATE_DIR, 'monitor.json');
 const INTERVAL = (+E.MONITOR_INTERVAL_SEC || 300) * 1000;
 const REDS = +E.MONITOR_REDS_BEFORE_RESTART || 3;
 const REMIND = (+E.MONITOR_REMIND_SEC || 4 * 3600) * 1000;
-const TOKEN_TTL = 24 * 3600 * 1000;
 const gmail = require('./gmail');
 const { renderMail } = require('./mail-template');
 const { friendly } = require('./names');
 const DRY = E.ALERT_DRY_RUN === '1';
 const log = (m) => console.log(`${new Date().toISOString()} monitor: ${m}`);
 
-const sha = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 function load() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return { redCount: 0, restartDone: false, mailSent: false, lastMailAt: 0, outageStart: 0, tokens: [], lastCheck: null }; }
+  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return { redCount: 0, restartDone: false, mailSent: false, lastMailAt: 0, outageStart: 0, lastCheck: null }; }
 }
 function save(s) {
   try { fs.mkdirSync(STATE_DIR, { recursive: true }); fs.writeFileSync(STATE_FILE + '.tmp', JSON.stringify(s, null, 1), { mode: 0o600 }); fs.renameSync(STATE_FILE + '.tmp', STATE_FILE); }
   catch (e) { log('status opslaan mislukt: ' + e.message); }
 }
 
-// ---------- tokens (willekeurig, gehasht opgeslagen, 24 uur geldig)
-function newToken(s) {
-  const t = crypto.randomBytes(24).toString('hex');
-  s.tokens = (s.tokens || []).filter((x) => x.exp > Date.now()).slice(-9);
-  s.tokens.push({ h: sha(t), exp: Date.now() + TOKEN_TTL });
-  return t;
-}
-function validToken(t) {
-  if (!t || typeof t !== 'string' || t.length > 200) return false;
-  const h = sha(t);
-  return (load().tokens || []).some((x) => x.exp > Date.now() && x.h === h);
-}
-
 // ---------- mail
 function alertConfig() {
   const transport = String(E.WATCHDOG_MAIL_TRANSPORT || 'gmail').toLowerCase() === 'graph' ? 'graph' : 'gmail';
-  const base = (E.RECOVERY_BASE_URL || (E.APP_URL ? E.APP_URL.replace(/\/+$/, '') + '/herstel' : '')).replace(/\/+$/, '');
+  const base = (E.RECOVERY_BASE_URL || (E.APP_URL ? E.APP_URL.replace(/\/+$/, '') + '/watchdog' : '')).replace(/\/+$/, '');
   const c = { transport, base };
   if (transport === 'graph') {
     Object.assign(c, { tenant: E.ALERT_TENANT_ID, id: E.ALERT_CLIENT_ID, secret: E.ALERT_CLIENT_SECRET, from: E.ALERT_FROM, to: E.ALERT_TO });
@@ -58,6 +43,13 @@ function alertConfig() {
   return c;
 }
 async function sendMail(subject, body) {
+  const ok = await sendMailRaw(subject, body);
+  const c = alertConfig();
+  core.appendLine('mails.jsonl', { at: new Date().toISOString(), subject, to: String(c.to || '').split(/[,;]\s*/).filter(Boolean), ok, dry: DRY });
+  return ok;
+}
+async function sendMailRaw(subject, body) {
+  if (typeof body === 'string') body = { text: body };
   const text = body.text, html = body.html;
   const c = alertConfig();
   if (!c.ok) { log(`geen mail, alleen loggen (${c.transport}: ${c.missing.length ? c.missing.join(', ') + ' ontbreekt' : 'uitgeschakeld'}): ${subject}`); return false; }
@@ -136,9 +128,8 @@ async function tick(api) {
     } else {
       const due = !s.mailSent || Date.now() - s.lastMailAt >= REMIND;
       if (due) {
-        const tok = newToken(s);
         const c = alertConfig();
-        const link = c.base ? `${c.base}?t=${tok}` : '';
+        const link = c.base || '';
         if (!link) log('RECOVERY_BASE_URL ontbreekt in .env: mail zonder herstellink');
         const first = !s.mailSent;
         const ok = await sendKind(first ? 'storing' : 'herinnering', d, s, { link });
@@ -153,4 +144,4 @@ function start(api) {
   log(`actief: interval ${INTERVAL / 1000}s, herstart na ${REDS}x rood${alertConfig().ok ? '' : ', geen mail, alleen loggen (' + alertConfig().transport + ' niet geconfigureerd)'}${DRY ? ', dry-run' : ''}`);
   setTimeout(() => tick(api), Math.min(INTERVAL, 30000)); setInterval(() => tick(api), INTERVAL);
 }
-module.exports = { buildMail, sendKind, start, validToken, load, tick, alertConfig, sendMail };
+module.exports = { buildMail, sendKind, start, load, tick, alertConfig, sendMail };

@@ -13,6 +13,7 @@ import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { PW_BINDING, PW_SCRIPT } from './nasPasswordScript';
 import * as pwStore from './nasPasswords';
+import { AppError } from '../middleware/errorHandler';
 
 const ROOT = process.env.NAS_BROWSER_DIR || '/data/browser';
 export const VIEW_W = 1280;
@@ -110,6 +111,9 @@ function keepSessions(dir: string): void {
   } catch { /* profile unreadable: start as is */ }
 }
 
+/** No usable tab (and none could be opened): callers answer 409 instead of 500. */
+export class NoTabError extends Error { constructor(msg = 'Geen open tabblad') { super(msg); this.name = 'NoTabError'; } }
+
 export class NasBrowser {
   readonly userId: string;
   lastUse = Date.now();
@@ -166,14 +170,48 @@ export class NasBrowser {
     await this.ctx.addInitScript(PW_SCRIPT);
     this.ctx.on('page', (p) => { this.watch(p); void this.focus(p); });
     this.ctx.on('close', () => { if (!this.closed) void this.close('browser gesloten'); });
-    const first = this.ctx.pages()[0] ?? await this.ctx.newPage();
+    // session restore brings back old tabs, including dead chrome-error pages: drop those and extra blank tabs
+    let blanks = 0;
+    for (const p of this.ctx.pages()) {
+      const u = p.url();
+      if (u.startsWith('chrome-error://') || (u === 'about:blank' && ++blanks > 1)) await p.close().catch(() => undefined);
+    }
     for (const p of this.ctx.pages()) this.watch(p);
+    const first = this.livePages()[0] ?? await this.ctx.newPage();
     await this.focus(first);
     this.poll = setInterval(() => {
       if (this.subs.size) { this.touch(); this.pushState(); }
       else if (Date.now() - this.lastUse > IDLE_MS) void this.close('inactief');
     }, 2_000);
     this.poll.unref();
+  }
+
+  private livePages(): Page[] { return (this.ctx?.pages() ?? []).filter((p) => !p.isClosed()); }
+
+  /** Browser process still connected and able to give a tab. Opens a tab when none is left. */
+  async alive(): Promise<boolean> {
+    if (this.closed || !this.ctx) return false;
+    try {
+      const br = this.ctx.browser();
+      if (br && !br.isConnected()) return false;
+      await this.ensureTab();
+      return true;
+    } catch { return false; }
+  }
+
+  /** The active tab; falls back to another open one, or opens a new tab. Throws NoTabError when that fails. */
+  private async ensureTab(): Promise<Page> {
+    if (this.active && !this.active.isClosed()) return this.active;
+    const live = this.livePages();
+    let p: Page | undefined = live[live.length - 1];
+    if (!p) {
+      const ctx = this.ctx;
+      if (!ctx || this.closed) throw new NoTabError('Browser is niet gestart');
+      try { p = await Promise.race([ctx.newPage(), sleep(10_000).then(() => { throw new Error('time-out'); })]); }
+      catch (err) { throw new NoTabError(`Geen tabblad te openen: ${String((err as Error).message).split('\n')[0].slice(0, 150)}`); }
+    }
+    await this.focus(p);
+    return p;
   }
 
   private idOf(p: Page): number {
@@ -483,9 +521,10 @@ export class NasBrowser {
 
   async command(c: NasCommand): Promise<void> {
     this.touch();
-    const p = this.active;
     const ctx = this.ctx;
-    if (!ctx) return;
+    if (!ctx) throw new NoTabError('Browser is niet gestart');
+    const needsTab = c.cmd === 'navigate' || c.cmd === 'tab-new';
+    const p = needsTab && c.cmd === 'navigate' ? await this.ensureTab() : this.active;
     const byId = (id: number) => ctx.pages().find((x) => this.ids.get(x) === id);
     switch (c.cmd) {
       case 'back': await p?.goBack({ timeout: 15_000 }).catch(() => undefined); break;
@@ -507,7 +546,27 @@ export class NasBrowser {
     try { await p.goto(normalizeUrl(url), { timeout: 30_000, waitUntil: 'domcontentloaded' }); }
     catch (err) {
       // a navigation that is replaced by a redirect or a download is no failure for the caller
-      if (!/ERR_ABORTED|interrupted/i.test(String(err))) { this.loading = false; throw err; }
+      if (!/ERR_ABORTED|interrupted/i.test(String(err))) {
+        this.loading = false;
+        // the address could not be loaded (blocked, unreachable, DNS, timeout): the caller's problem, not an app crash
+        const first = String((err as Error)?.message ?? err).split('\n')[0];
+        const m = /net::(ERR_[A-Z_]+)/.exec(first);
+        if (m || /Timeout \d+ms exceeded/i.test(first)) {
+          const hints: Record<string, string> = {
+            ERR_ADDRESS_UNREACHABLE: 'adres onbereikbaar vanaf de NAS (geen route naar dat netwerk)',
+            ERR_NAME_NOT_RESOLVED: 'hostnaam niet gevonden (DNS)',
+            ERR_CONNECTION_REFUSED: 'verbinding geweigerd (geen dienst op die poort)',
+            ERR_CONNECTION_TIMED_OUT: 'verbinding verlopen',
+            ERR_TIMED_OUT: 'verbinding verlopen',
+            ERR_CONNECTION_RESET: 'verbinding verbroken door de server',
+            ERR_INTERNET_DISCONNECTED: 'de NAS heeft geen netwerkverbinding',
+          };
+          const why = m ? (hints[m[1]] ? `${hints[m[1]]}, ${m[1]}` : m[1]) : 'geen reactie binnen 30 seconden';
+          // expected target problem (409), not an app crash: not collected as an app error
+          throw new AppError(409, `Pagina laden mislukt (${why}): ${normalizeUrl(url).slice(0, 200)}`);
+        }
+        throw err;
+      }
     }
     this.loading = false;
   }
@@ -516,17 +575,42 @@ export class NasBrowser {
 
   async screenshot(): Promise<{ jpeg: Buffer; w: number; h: number }> {
     this.touch();
-    if (!this.active) throw new Error('Geen open tabblad');
-    const jpeg = await this.active.screenshot({ type: 'jpeg', quality: 70, timeout: 15_000 });
+    const p = await this.ensureTab();
+    const jpeg = await p.screenshot({ type: 'jpeg', quality: 70, timeout: 15_000 });
     return { jpeg, w: VIEW_W, h: VIEW_H };
   }
 
   /** Page text plus the visible interactive elements with click coordinates in screenshot pixels. */
+  /**
+   * Puts files in a file input of the active tab (Playwright uses CDP DOM.setFileInputFiles with local paths; input and
+   * change events fire). `click` [x,y] instead clicks a button and answers the file chooser it opens (pages that create the input on demand).
+   */
+  async uploadFiles(files: string[], o: { selector?: string; click?: [number, number] } = {}): Promise<{ via: 'input' | 'chooser'; count: number }> {
+    this.touch();
+    const p = await this.ensureTab();
+    if (o.click) {
+      const [fc] = await Promise.all([
+        p.waitForEvent('filechooser', { timeout: 10_000 }).catch(() => { throw new AppError(409, 'Er opende geen bestandskiezer na die klik'); }),
+        p.mouse.click(o.click[0], o.click[1]),
+      ]);
+      if (!fc.isMultiple() && files.length > 1) throw new AppError(400, 'Deze bestandskiezer accepteert maar een bestand');
+      await fc.setFiles(files, { timeout: 60_000 });
+      return { via: 'chooser', count: files.length };
+    }
+    const sel = o.selector || 'input[type=file]';
+    for (const f of p.frames()) {
+      const loc = f.locator(sel).first();
+      if (!(await loc.count().catch(() => 0))) continue;
+      await loc.setInputFiles(files, { timeout: 60_000 }).catch((err: Error) => { throw new AppError(409, `Uploaden mislukt: ${String(err.message).split('\n')[0].slice(0, 200)}`); });
+      return { via: 'input', count: files.length };
+    }
+    throw new AppError(404, o.selector ? `Geen element gevonden voor ${o.selector}` : 'Geen bestandsveld (input type=file) op de pagina; klik eerst op de uploadknop en geef dan click:[x,y] mee');
+  }
+
   async read(): Promise<{ url: string; title: string; text: string; elements: Array<{ tag: string; type?: string; label: string; x: number; y: number }> }> {
     this.touch();
-    const p = this.active;
-    if (!p) throw new Error('Geen open tabblad');
-    const data = await p.evaluate(() => {
+    let p = await this.ensureTab();
+    const scan = () => p.evaluate(() => {
       const label = (el: Element) => {
         const h = el as HTMLElement & { type?: string; value?: string; placeholder?: string; alt?: string };
         return (h.getAttribute('aria-label') || h.innerText || (h.type === 'password' ? '' : h.value) || h.placeholder || h.alt || h.getAttribute('title') || h.getAttribute('name') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -543,6 +627,16 @@ export class NasBrowser {
       }
       return { text: (document.body?.innerText || '').slice(0, 20000), elements: out };
     });
+    // The page may navigate (redirect, reload) while we evaluate: wait for the new document and retry.
+    let data: Awaited<ReturnType<typeof scan>> | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try { data = await scan(); break; } catch (err) {
+        const gone = /Execution context was destroyed|Target (page, context or browser )?has been closed|navigation/i.test(err instanceof Error ? err.message : String(err));
+        if (!gone || attempt >= 2) throw err;
+        await p.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => undefined);
+        p = await this.ensureTab();
+      }
+    }
     return { url: p.url(), title: await p.title().catch(() => ''), ...data };
   }
 
@@ -576,7 +670,11 @@ export function runningNas(userId: string): NasBrowser | null { return registry.
 /** The browser of this user; starts it when needed. Strictly per user: the key is the user id. */
 export async function getNas(userId: string): Promise<NasBrowser> {
   const have = registry.get(userId);
-  if (have && !have.closed) { have.touch(); return have; }
+  if (have && !have.closed) {
+    if (await have.alive()) { have.touch(); return have; }
+    // browser process gone or unable to open a tab: start fresh
+    await have.close('browser reageert niet').catch(() => undefined);
+  }
   const busy = starting.get(userId);
   if (busy) return busy;
   const p = (async () => {

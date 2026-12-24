@@ -11,6 +11,7 @@ import BrowserConnectorCard from '@/components/devices/BrowserConnectorCard';
 import GoogleSearchConsoleCard, { GoogleLogo } from '@/components/GoogleSearchConsoleCard';
 import { ConfirmInline, IconBtn, Ico, PfHead } from '@/components/settings/ui';
 import { api as devApi, ago, type Device } from '@/components/devices/shared';
+import { Toggle } from '@/components/settings/SettingRow';
 
 const CONNECTOR_TYPES = [
   { value: 'git',    label: 'Git',       fields: [{ key: 'url',  label: 'Repository URL', type: 'text' }],                                                                credFields: [{ key: 'token', label: 'Access Token', type: 'password' }, { key: 'username', label: 'Gebruikersnaam', type: 'text' }] },
@@ -24,7 +25,11 @@ const CONNECTOR_TYPES = [
       { key: 'region', label: 'Regio / instance', type: 'select', options: [['eu', 'EU (eu.ninjarmm.com)'], ['app', 'Global (app.ninjarmm.com)'], ['ca', 'Canada (ca.ninjarmm.com)'], ['oc', 'Oceanië (oc.ninjarmm.com)'], ['us2', 'US2 (us2.ninjarmm.com)'], ['custom', 'Eigen URL']] },
       { key: 'url', label: 'Eigen URL, bijv. https://tenant.rmmservice.eu', type: 'text', onlyRegion: 'custom' }],
     credFields: [{ key: 'client_id', label: 'Client ID (NinjaOne › Beheer › Apps › API › Client app-ID)', type: 'text' }, { key: 'client_secret', label: 'Client Secret', type: 'password' }] },
+  { value: 'agenthub', label: 'AgentHub', agents: true, fields: [{ key: 'url', label: 'Hub-adres (leeg = https://hub.example.com)', type: 'text' }, { key: 'ip', label: 'Intern IP van de hub (leeg = 172.21.16.55)', type: 'text' }], credFields: [{ key: 'token', label: 'Agent-token (AgentHub, scope purchase.intake)', type: 'password' }] },
   { value: 'm365app', label: 'Microsoft 365 (app: mailbox of OneDrive/SharePoint)', agents: true, fields: [{ key: 'target', label: 'Doel', type: 'select', options: [['mailbox', 'Mailbox'], ['drive', 'OneDrive/SharePoint (map)']] }, { key: 'tenantId', label: 'Tenant-ID (GUID)', type: 'text' }, { key: 'clientId', label: 'Client-ID van de Entra-app (GUID)', type: 'text' }, { key: 'mailbox', label: 'Mailbox, bijv. administratie@voorbeeld.nl', type: 'text', onlyTarget: 'mailbox' }, { key: 'siteId', label: 'Site-ID (bijv. host,guid,guid; of leeg met Drive-ID)', type: 'text', onlyTarget: 'drive' }, { key: 'driveId', label: 'Drive-ID (alternatief voor Site-ID)', type: 'text', onlyTarget: 'drive' }, { key: 'pathPrefix', label: 'Alleen deze map, bijv. Pocket/Conversations', type: 'text', onlyTarget: 'drive' }, { key: 'allowWrite', label: 'Schrijven toestaan (verwijderen kan nooit)', type: 'select', options: [['nee', 'Nee, alleen lezen'], ['ja', 'Ja, ook schrijven']], onlyTarget: 'drive' }], credFields: [{ key: 'client_secret', label: 'Client secret van de Entra-app', type: 'password' }] },
+  { value: 'unifi', label: 'UniFi', agents: true, fields: [], credFields: [] },
+  { value: 'snipeit', label: 'Snipe-IT', agents: true, fields: [], credFields: [] },
+  { value: 'api', label: 'REST API', agents: true, fields: [], credFields: [] },
   { value: 'gripp', label: 'GRIPP', agents: true, fields: [], credFields: [{ key: 'token', label: 'API-token (GRIPP › Instellingen › API)', type: 'password' }] },
   { value: 'python', label: 'Python',    fields: [],                                                                                                                       credFields: [] },
   // eigen flow (inloggen of koppelcode), geen formulier
@@ -33,6 +38,40 @@ const CONNECTOR_TYPES = [
   { value: 'aio', label: 'AIO Dashboard', fields: [], credFields: [] },
 ] as const;
 const SPECIAL_TYPES = ['google-search-console', 'browser', 'aio'];
+// Stap 1: gegroepeerde tegels (binnen een groep alfabetisch). badge: wat er na kiezen volgt.
+type Badge = 'google' | 'code';
+const TILE_GROUPS: { title: string; items: { value: string; label: string; hint: string; code: string; badge?: Badge }[] }[] = [
+  { title: 'Servers & bestanden', items: [
+    { value: 'ftp', label: 'FTP', hint: 'Bestanden op een FTP-server', code: 'FTP' },
+    { value: 'git', label: 'Git', hint: 'Een Git-repository via URL', code: 'GIT' },
+    { value: 'github', label: 'GitHub', hint: 'Repo\'s met token', code: 'GH' },
+    { value: 'sftp', label: 'SFTP', hint: 'Bestanden via SSH', code: 'SFT' },
+    { value: 'smb', label: 'SMB/Samba', hint: 'Netwerkshare', code: 'SMB' },
+    { value: 'ssh', label: 'SSH', hint: 'Shell en sudo op een server', code: 'SSH' },
+  ] },
+  { title: 'Microsoft & Google', items: [
+    { value: 'google-search-console', label: 'Google Search Console', hint: 'SEO-gegevens, alleen lezen', code: 'G', badge: 'google' },
+    { value: 'm365app', label: 'Microsoft 365', hint: 'Entra-app: mailbox of OneDrive/SharePoint', code: 'M365' },
+  ] },
+  { title: 'API\'s & apps', items: [
+    { value: 'focustrack', label: 'FocusTrack', hint: 'Tijdregistratie', code: 'FT' },
+    { value: 'gripp', label: 'GRIPP', hint: 'Projecten en uren', code: 'GRI' },
+    { value: 'ninjaone', label: 'NinjaOne', hint: 'RMM-beheer', code: 'NIN' },
+    { value: 'python', label: 'Python', hint: 'Scripts uitvoeren', code: 'PY' },
+    { value: 'api', label: 'REST API', hint: 'Elke API met sleutel of token', code: 'API' },
+    { value: 'snipeit', label: 'Snipe-IT', hint: 'Assetbeheer', code: 'SNI' },
+    { value: 'agenthub', label: 'AgentHub', hint: 'Inkoop-intake', code: 'HUB' },
+    { value: 'unifi', label: 'UniFi', hint: 'Netwerk, cloud of lokaal', code: 'UNI' },
+  ] },
+  { title: 'Apparaten & browsers', items: [
+    { value: 'aio', label: 'AIO Dashboard', hint: 'AIO en FocusTrack bedienen', code: 'AIO', badge: 'code' },
+    { value: 'browser', label: 'Browser (Chrome)', hint: 'Tabbladen lezen en bedienen', code: 'CHR', badge: 'code' },
+  ] },
+];
+const TILE_META = Object.fromEntries(TILE_GROUPS.flatMap((g) => g.items).map((it) => [it.value, it]));
+const BADGE_TEXT: Record<Badge, string> = { google: '↗ Google', code: 'Koppelcode' };
+const CONN_KEY = 'cc.connForm';
+const rowKey = (c: Connector) => (c.type === 'api' ? (c.config?.preset === 'unifi' ? 'unifi' : c.config?.preset === 'snipeit' ? 'snipeit' : 'api') : (c.type as string));
 const isAio = (d: Device) => /^AIO/i.test(d.os_name ?? '');
 
 const ChromeIcon = ({ className = 'w-4 h-4' }: { className?: string }) => (
@@ -83,6 +122,14 @@ function ConnectorsPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [type, setType] = useState<ConnectorTypeValue>('git');
+  const [step, setStep] = useState<'pick' | 'form'>('pick');
+  const [q, setQ] = useState('');
+  const [leaving, setLeaving] = useState(false);
+  const goStep = (next: 'pick' | 'form', before?: () => void) => {
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const apply = () => { before?.(); setStep(next); setLeaving(false); };
+    if (reduce) apply(); else { setLeaving(true); setTimeout(apply, 140); }
+  };
   const [configVals, setConfigVals] = useState<Record<string, string>>({});
   const [credVals, setCredVals] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
@@ -93,6 +140,8 @@ function ConnectorsPage() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [myAgents, setMyAgents] = useState<AgentDef[]>([]);
   const [agentIds, setAgentIds] = useState<string[]>([]);
+  const [notes, setNotes] = useState('');
+  const [adv, setAdv] = useState(false);
 
   async function load() {
     try {
@@ -109,16 +158,26 @@ function ConnectorsPage() {
     load(); loadBrowsers();
     agentsApi.list().then((r) => setMyAgents(r.agents.filter((a) => !a.shared_by))).catch(() => { /* ignore */ });
     // terugkeer van Google-login: formulier met de Google-kaart openen zodat de melding zichtbaar is
-    if (new URLSearchParams(window.location.search).get('google')) { setType('google-search-console'); setShowForm(true); }
+    let back = !!new URLSearchParams(window.location.search).get('google');
+    try { const st = JSON.parse(sessionStorage.getItem(CONN_KEY) || 'null'); if (st?.type === 'google-search-console' && Date.now() - st.at < 15 * 60_000) back = true; } catch { /* ignore */ }
+    if (back) { setType('google-search-console'); setStep('form'); setShowForm(true); }
   }, []);
   const special = SPECIAL_TYPES.includes(type);
 
   const selectedType = CONNECTOR_TYPES.find((ct) => ct.value === type);
 
   function resetForm() {
-    setName(''); setConfigVals({}); setCredVals({}); setAgentIds([]);
+    setName(''); setConfigVals({}); setCredVals({}); setAgentIds([]); setNotes(''); setAdv(false);
     setEditingId(null); setError('');
-    setType('git');
+    setType('git'); setStep('pick'); setQ(''); setLeaving(false); try { sessionStorage.removeItem(CONN_KEY); } catch { /* ignore */ }
+  }
+
+  function pickType(value: string, label: string, isSpecial: boolean) {
+    // vooringevulde naam; een bestaande naam krijgt een volgnummer
+    let n = label, i = 2;
+    while (!isSpecial && list.some((c) => c.name === n)) n = `${label} ${i++}`;
+    if (value === 'google-search-console') { try { sessionStorage.setItem(CONN_KEY, JSON.stringify({ type: value, at: Date.now() })); } catch { /* ignore */ } }
+    goStep('form', () => { setType(value as ConnectorTypeValue); setConfigVals({}); setCredVals({}); setAgentIds([]); setNotes(''); setAdv(false); setError(''); setName(isSpecial ? '' : n); });
   }
 
   function startEdit(conn: Connector) {
@@ -129,18 +188,27 @@ function ConnectorsPage() {
     }
     setEditingId(conn.id);
     setName(conn.name);
-    setType(conn.type as ConnectorTypeValue);
+    const isUnifi = conn.type === 'api' && conn.config?.preset === 'unifi';
+    const isSnipe = conn.type === 'api' && conn.config?.preset === 'snipeit';
+    setType((isUnifi ? 'unifi' : isSnipe ? 'snipeit' : conn.type) as ConnectorTypeValue);
+    setAdv(false);
     const cfg: Record<string, string> = {};
     Object.entries(conn.config ?? {}).forEach(([k, v]) => { if (k !== 'agent_ids') cfg[k] = String(v ?? ''); });
     setAgentIds(Array.isArray(conn.config?.agent_ids) ? (conn.config.agent_ids as string[]) : []);
+    if (conn.type === 'api') {
+      cfg.preset_sel = isUnifi ? (conn.config?.variant === 'local' ? 'unifi-local' : 'unifi-cloud') : '';
+      cfg.allow_self_signed = String(conn.config?.allow_self_signed === true);
+      setNotes(conn.notes ?? '');
+    }
     setConfigVals(cfg);
     setCredVals({}); // credentials never returned — empty means "keep existing"
-    setShowForm(true);
+    setStep('form'); setShowForm(true);
     setError('');
   }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (step === 'pick' && !editingId) return;
     setError('');
     try {
       const cfg: Record<string, unknown> = {};
@@ -148,21 +216,37 @@ function ConnectorsPage() {
       selectedType?.fields.forEach((f) => { if (configVals[f.key]) cfg[f.key] = configVals[f.key]; });
       if (type === 'm365app') { cfg.target = configVals.target || 'mailbox'; if (cfg.target === 'mailbox') { delete cfg.siteId; delete cfg.driveId; delete cfg.pathPrefix; delete cfg.allowWrite; } else { delete cfg.mailbox; cfg.allowWrite = configVals.allowWrite || 'nee'; } cfg.agent_ids = agentIds; }
       if (type === 'ninjaone') { cfg.region = configVals.region || 'eu'; if (cfg.region !== 'custom') delete cfg.url; cfg.agent_ids = agentIds; }
-      if (type === 'gripp' || type === 'm365app') cfg.agent_ids = agentIds;
+      if (type === 'api' || type === 'unifi' || type === 'snipeit') {
+        const snipe = type === 'snipeit';
+        const sel = type === 'unifi' ? (configVals.preset_sel || 'unifi-cloud') : '';
+        const unifi = sel.startsWith('unifi');
+        const auth = unifi ? 'header' : snipe ? 'bearer' : (configVals.auth_type || 'header');
+        Object.assign(cfg, {
+          preset: unifi ? 'unifi' : snipe ? 'snipeit' : '', variant: sel === 'unifi-local' ? 'local' : sel === 'unifi-cloud' ? 'cloud' : undefined,
+          host: sel === 'unifi-local' || snipe ? configVals.host : undefined, base_url: unifi || snipe ? undefined : configVals.base_url,
+          auth_type: auth, auth_name: auth === 'header' || auth === 'query' ? (unifi ? 'X-API-KEY' : configVals.auth_name) : undefined,
+          access: configVals.access || 'read', blocked: configVals.blocked || '', docs_url: configVals.docs_url || '',
+          allow_self_signed: sel === 'unifi-local' || (!unifi && configVals.allow_self_signed === 'true'), agent_ids: agentIds,
+        });
+        const keep: Record<string, string[]> = { header: ['value'], bearer: ['value'], query: ['value'], basic: ['username', 'password'], oauth2: ['client_id', 'client_secret', 'token_url', 'scope'] };
+        keep[auth].forEach((k) => { if (credVals[k]) credentials[k] = credVals[k]; });
+      }
+      if (type === 'gripp' || type === 'agenthub' || type === 'm365app') cfg.agent_ids = agentIds;
       selectedType?.credFields.forEach((f) => { if (credVals[f.key]) credentials[f.key] = credVals[f.key]; });
+      const extra = type === 'api' || type === 'unifi' || type === 'snipeit' ? { notes } : {};
 
       if (editingId) {
         // Edit: only send credentials if user filled at least one cred field
         const hasCreds = Object.keys(credentials).length > 0;
         await connApi.update(editingId, {
           name,
-          config: cfg,
+          config: cfg, ...extra,
           ...(hasCreds ? { credentials } : {}),
         });
         setNotice('Connector bijgewerkt');
       } else {
         await connApi.create({
-          name, type, config: cfg,
+          name, type: type === 'unifi' || type === 'snipeit' ? 'api' : type, config: cfg, ...extra,
           credentials: Object.keys(credentials).length > 0 ? credentials : undefined,
         });
         setNotice('Connector toegevoegd');
@@ -219,29 +303,71 @@ function ConnectorsPage() {
 
       {showForm && (
         <form onSubmit={handleSubmit} className="pf-in mb-6 bg-(--input) border border-(--border) rounded-card p-4 space-y-3">
-          <p className="text-xs text-(--muted) mb-3 ml-0.5">
-            {editingId ? 'Connector bewerken' : 'Nieuwe connector'}
-          </p>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className={special ? 'hidden' : ''}>
-              <label className="pf-lbl">{t('name')}</label>
-              <input type="text" value={name} onChange={(e) => setName(e.target.value)} required={!special}
-                className="pf-field"
-                placeholder={t('namePlaceholder')} />
+          {step === 'pick' && !editingId ? (
+            <div key="pick" className={`cn-step${leaving ? ' is-out' : ' pf-in'} space-y-1`}>
+              <p className="text-sm font-medium mb-2">Kies een type</p>
+              <div className="cn-search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Zoek een type" aria-label="Zoek een type" autoComplete="off"
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); if (e.key === 'Escape' && q) { e.preventDefault(); e.stopPropagation(); setQ(''); } }} />
+              </div>
+              {(() => {
+                const needle = q.trim().toLowerCase();
+                let n = 0;
+                const groups = TILE_GROUPS.map((g) => ({ ...g, items: g.items.filter((it) => !needle || `${it.label} ${it.hint} ${g.title}`.toLowerCase().includes(needle)) })).filter((g) => g.items.length > 0);
+                const total = groups.reduce((a, g) => a + g.items.length, 0);
+                return (
+                  <>
+                    <p className="sr-only" role="status" aria-live="polite">{total === 0 ? 'Geen types gevonden' : `${total} types`}</p>
+                    {total === 0 && <p className="text-sm text-(--muted) pf-in mt-4">Geen type gevonden voor &ldquo;{q}&rdquo;.</p>}
+                    {groups.map((g, gi) => (
+                      <section key={g.title} aria-labelledby={`cn-g${gi}`}>
+                        <h3 id={`cn-g${gi}`} className="cn-grp">{g.title}</h3>
+                        <div className="cn-grid">
+                          {g.items.map((it) => (
+                            <button type="button" key={it.value} onClick={() => pickType(it.value, it.label, SPECIAL_TYPES.includes(it.value))}
+                              className="cn-pick pf-in" style={{ '--i': Math.min(n++, 8) } as React.CSSProperties}>
+                              <span className="conn-type" aria-hidden>{it.value === 'google-search-console' ? <GoogleLogo className="w-4 h-4" /> : it.value === 'browser' ? <ChromeIcon /> : it.value === 'aio' ? <AioIcon /> : it.code}</span>
+                              <span className="cn-pick-t">
+                                <span className="cn-pick-n">{it.label}</span>
+                                <span className="cn-pick-h">{it.hint}</span>
+                                {it.badge && <span className="cn-pick-b">{BADGE_TEXT[it.badge]}</span>}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                  </>
+                );
+              })()}
             </div>
-            <div>
-              <label className="pf-lbl">{t('type')}</label>
-              <select value={type} disabled={!!editingId}
-                onChange={(e) => { setType(e.target.value as ConnectorTypeValue); setConfigVals({}); setCredVals({}); }}
-                className="pf-field disabled:opacity-60">
-                {CONNECTOR_TYPES.map((ct) => (
-                  <option key={ct.value} value={ct.value}>{ct.label}</option>
-                ))}
-              </select>
+          ) : (
+          <div key="form" className={`cn-step${leaving ? ' is-out' : ' pf-in'} space-y-3`}>
+          <div className="cn-head">
+            <span className="conn-type" aria-hidden>{type === 'google-search-console' ? <GoogleLogo className="w-4 h-4" /> : type === 'browser' ? <ChromeIcon /> : type === 'aio' ? <AioIcon /> : (TILE_META[type]?.code ?? type.slice(0, 3).toUpperCase())}</span>
+            <div className="cn-head-t">
+              <b>{selectedType ? (TILE_META[type]?.label ?? selectedType.label) : ''}</b>
+              <span>{editingId ? 'Connector bewerken' : 'Nieuwe connector'}</span>
             </div>
+            {!editingId && (
+              <button type="button" className="pf-btn link cn-back" onClick={() => goStep('pick', () => setError(''))}>
+                <span aria-hidden>‹ </span>Ander type
+              </button>
+            )}
           </div>
 
+          <div className={special ? 'hidden' : ''}>
+            <label className="pf-lbl">{t('name')}</label>
+            <input type="text" value={name} onChange={(e) => setName(e.target.value)} required={!special}
+              autoFocus={!editingId} onFocus={(e) => { if (!editingId) e.currentTarget.select(); }}
+              className="pf-field"
+              placeholder={t('namePlaceholder')} />
+          </div>
+
+          {type === 'google-search-console' && !editingId && (
+            <p className="text-xs text-(--muted)">Je gaat naar Google om in te loggen en komt hier terug.</p>
+          )}
           {type === 'google-search-console' && (
             <GoogleSearchConsoleCard embedded connected={list.some((c) => c.type === 'google-search-console')} onChanged={load} />
           )}
@@ -262,6 +388,97 @@ function ConnectorsPage() {
               )}
             </div>
           ))}
+
+          {(type === 'api' || type === 'unifi' || type === 'snipeit') && (() => {
+            const snipe = type === 'snipeit';
+            const sel = type === 'unifi' ? (configVals.preset_sel || 'unifi-cloud') : '';
+            const unifi = sel.startsWith('unifi');
+            const auth = unifi ? 'header' : snipe ? 'bearer' : (configVals.auth_type || 'header');
+            const cv = (k: string) => configVals[k] ?? '';
+            const setC = (k: string, v: string) => setConfigVals((x) => ({ ...x, [k]: v }));
+            const setK = (k: string, v: string) => setCredVals((x) => ({ ...x, [k]: v }));
+            const ph = editingId ? '••••••• (ongewijzigd)' : '';
+            const secret = (k: string, label: string, kind: 'password' | 'text' = 'password') => (
+              <div key={k} className="pf-in"><label className="pf-lbl">{label}</label>
+                <input type={kind} value={credVals[k] ?? ''} onChange={(e) => setK(k, e.target.value)} placeholder={ph} autoComplete="off" className="pf-field" /></div>
+            );
+            return (
+              <>
+                {unifi && (
+                  <div className="pf-in">
+                    <label className="pf-lbl">Soort</label>
+                    <select value={sel} onChange={(e) => setC('preset_sel', e.target.value)} className="pf-field">
+                      <option value="unifi-cloud">Cloud (api.ui.com)</option>
+                      <option value="unifi-local">Lokale console</option>
+                    </select>
+                  </div>
+                )}
+                {sel === 'unifi-local' && (
+                  <div className="pf-in"><label className="pf-lbl">IP-adres of hostnaam van de console</label>
+                    <input type="text" value={cv('host')} onChange={(e) => setC('host', e.target.value)} className="pf-field" required /></div>
+                )}
+                {snipe && (
+                  <div className="pf-in"><label className="pf-lbl">Adres van Snipe-IT, bijv. https://assets.voorbeeld.nl</label>
+                    <input type="url" value={cv('host')} onChange={(e) => setC('host', e.target.value)} className="pf-field" required /></div>
+                )}
+                {!unifi && !snipe && (
+                  <>
+                    <div className="pf-in"><label className="pf-lbl">Basis-URL, bijv. https://api.voorbeeld.nl/v1</label>
+                      <input type="url" value={cv('base_url')} onChange={(e) => setC('base_url', e.target.value)} className="pf-field" required /></div>
+                    <div className="pf-in"><label className="pf-lbl">Authenticatie</label>
+                      <select value={auth} onChange={(e) => setC('auth_type', e.target.value)} className="pf-field">
+                        <option value="header">Header met eigen naam en waarde</option>
+                        <option value="bearer">Bearer-token</option>
+                        <option value="basic">Basic (gebruikersnaam en wachtwoord)</option>
+                        <option value="query">Query-parameter</option>
+                        <option value="oauth2">OAuth2 client credentials</option>
+                      </select></div>
+                    {(auth === 'header' || auth === 'query') && (
+                      <div className="pf-in"><label className="pf-lbl">{auth === 'header' ? 'Headernaam, bijv. X-API-KEY' : 'Parameternaam, bijv. api_key'}</label>
+                        <input type="text" value={cv('auth_name')} onChange={(e) => setC('auth_name', e.target.value)} className="pf-field" required /></div>
+                    )}
+                  </>
+                )}
+                <p className="text-xs text-(--muted) border-t border-(--border) pt-2">
+                  {t('credentials')}
+                  {editingId && <span className="ml-2 italic">— leeg = ongewijzigd</span>}
+                </p>
+                {auth === 'basic' ? <>{secret('username', 'Gebruikersnaam', 'text')}{secret('password', 'Wachtwoord')}</>
+                  : auth === 'oauth2' ? <>{secret('client_id', 'Client ID', 'text')}{secret('client_secret', 'Client Secret')}{secret('token_url', 'Token-URL (leeg = basis-URL/oauth/token)', 'text')}{secret('scope', 'Scope (optioneel)', 'text')}</>
+                  : secret('value', unifi ? 'API-sleutel (UniFi › Instellingen › Integraties / API)' : snipe ? 'API-token (Snipe-IT › je profiel › API-sleutels beheren)' : auth === 'bearer' ? 'Token' : 'Waarde')}
+                <div className="pf-in border-t border-(--border) pt-2">
+                  <label className="pf-lbl">Toegang</label>
+                  <select value={cv('access') || 'read'} onChange={(e) => setC('access', e.target.value)} className="pf-field">
+                    <option value="read">Alleen lezen (alleen GET)</option>
+                    <option value="readwrite">Lezen en schrijven (POST, PUT, PATCH, DELETE)</option>
+                  </select>
+                </div>
+                <div className="border-t border-(--border) pt-1">
+                  <button type="button" className="tg-disc" style={{ paddingLeft: 2, paddingRight: 2 }} onClick={() => setAdv(!adv)} aria-expanded={adv}>Geavanceerd<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="m6 9 6 6 6-6" /></svg></button>
+                  <div className={`grid transition-[grid-template-rows] duration-300 ease-out motion-reduce:transition-none ${adv ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
+                    <div className="overflow-hidden" inert={!adv}>
+                      <div className="space-y-3 pt-1 pb-1">
+                      <div className="pf-in"><label className="pf-lbl">Geblokkeerd (een regel per item: DELETE, /pad of POST /pad)</label>
+                        <textarea rows={3} value={cv('blocked')} onChange={(e) => setC('blocked', e.target.value)} spellCheck={false}
+                          className="pf-field" style={{ height: 'auto', padding: '10px 14px', fontSize: 12, fontFamily: 'ui-monospace, monospace' }} /></div>
+                      <div className="pf-in"><label className="pf-lbl">OpenAPI- of docs-URL</label>
+                        <input type="url" value={cv('docs_url') || (unifi ? 'https://developer.ui.com/' : snipe ? 'https://snipe-it.readme.io/reference/api-overview' : '')} onChange={(e) => setC('docs_url', e.target.value)} className="pf-field" /></div>
+                      {sel !== 'unifi-cloud' && !unifi && (
+                        <div className="pf-in flex items-center justify-between gap-3">
+                          <span className="text-sm">Self-signed certificaat toestaan</span>
+                          <Toggle checked={cv('allow_self_signed') === 'true'} onChange={(v) => setC('allow_self_signed', String(v))} label="Self-signed certificaat toestaan" />
+                        </div>
+                      )}
+                      <div className="pf-in"><label className="pf-lbl">Notities voor Claude (vult de agent zelf aan){(unifi || snipe) && !editingId ? `, leeg = bekende ${unifi ? 'UniFi' : 'Snipe-IT'}-endpoints` : ''}</label>
+                        <textarea rows={5} maxLength={4000} value={notes} onChange={(e) => setNotes(e.target.value)} spellCheck={false}
+                          className="pf-field" style={{ height: 'auto', padding: '10px 14px', fontSize: 12, fontFamily: 'ui-monospace, monospace' }} /></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
 
           {(selectedType?.credFields.length ?? 0) > 0 && (
             <>
@@ -321,6 +538,8 @@ function ConnectorsPage() {
               {tCommon('cancel')}
             </button>
           </div>}
+          </div>
+          )}
         </form>
       )}
 
@@ -336,11 +555,11 @@ function ConnectorsPage() {
           const testing_ = testing === conn.id;
           return (
           <div key={conn.id} className="cn-row pf-in" style={{ '--i': Math.min(i, 10) } as React.CSSProperties}>
-            <span className="conn-type" aria-hidden>{conn.type === 'google-search-console' ? <GoogleLogo className="w-4 h-4" /> : conn.type.slice(0, 3).toUpperCase()}</span>
+            <span className="conn-type" aria-hidden>{conn.type === 'google-search-console' ? <GoogleLogo className="w-4 h-4" /> : (TILE_META[rowKey(conn)]?.code ?? conn.type.slice(0, 3).toUpperCase())}</span>
             <div className="cn-main">
               <div className="cn-name">
                 <b>{conn.name}</b>
-                <span className="cn-type">{conn.type}</span>
+                <span className="cn-type">{TILE_META[rowKey(conn)]?.label ?? conn.type}</span>
                 {Array.isArray(conn.config?.agent_ids) && (conn.config.agent_ids as string[]).length > 0 && (
                   <span className="inline-flex items-center gap-1" title="Agents met toegang">
                     {(conn.config.agent_ids as string[]).map((id) => myAgents.find((a) => a.id === id)).filter((a): a is AgentDef => !!a).map((a) => (

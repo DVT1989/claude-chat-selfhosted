@@ -1,11 +1,12 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { conversations as convApi } from '@/lib/api';
+import { conversations as convApi, type BusyWho } from '@/lib/api';
 import { useChatStore } from '@/lib/store';
 
 /** One shared poll for every avatar: which of my chats has a Claude run (or an agent for it) going on. */
 let ids = new Set<string>();
+let whoMap: Record<string, BusyWho[]> = {};
 const listeners = new Set<(s: Set<string>) => void>();
 let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -16,7 +17,11 @@ async function poll() {
     try {
       const r = await convApi.busy();
       const next = new Set(r.ids);
-      if (next.size !== ids.size || [...next].some((x) => !ids.has(x))) { ids = next; listeners.forEach((l) => l(ids)); }
+      const nextWho = r.who ?? {};
+      // who is busy changes the ring colours, so compare that as well
+      const sig = (w: Record<string, BusyWho[]>) => JSON.stringify(Object.keys(w).sort().map((k) => [k, w[k].map((x) => x.key + x.color)]));
+      const changed = next.size !== ids.size || [...next].some((x) => !ids.has(x)) || sig(nextWho) !== sig(whoMap);
+      if (changed) { ids = next; whoMap = nextWho; listeners.forEach((l) => l(ids)); }
     } catch { /* offline or restarting: keep the last state */ }
   }
   // quicker while something runs, so the ring stops soon after the answer
@@ -24,6 +29,12 @@ async function poll() {
 }
 
 function onVisible() { if (document.visibilityState === 'visible' && listeners.size) { if (timer) clearTimeout(timer); void poll(); } }
+
+/** Per busy chat: who is working in it (first starter first). Empty = only a run of this browser, colour is then the accent. */
+export function useBusyWho(): Record<string, BusyWho[]> {
+  useBusyConversations(); // keeps the poll alive and re-renders on a change
+  return whoMap;
+}
 
 export function useBusyConversations(): Set<string> {
   const [state, setState] = useState(ids);

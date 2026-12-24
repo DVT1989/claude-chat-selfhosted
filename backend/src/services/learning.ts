@@ -22,6 +22,7 @@ import { addLessonWithId, deleteLesson } from './lessons';
 import { runStructured, getAuthStatus, getUserHomeDir, getPrivilegedHomeDir } from './claudeCode';
 import { getActiveTask } from './streamBroker';
 import { tryAcquire, lockReason, roomBelow } from './backgroundJobs';
+import { loginExpired } from './claudeAccounts';
 import { buildSkillMd, deleteOwnSkill, isValidSkillName, listOwnSkills, saveOwnSkill, slugify } from './userSkills';
 
 const MODEL = 'haiku';
@@ -160,7 +161,7 @@ export interface AssistantSettings { learn: boolean; budgetTokens: number | null
 export async function getSettings(userId: string): Promise<AssistantSettings> {
   const r = await query<{ a: { learn?: boolean; budgetTokens?: number; autoSkills?: boolean; instructions?: string } | null }>(`SELECT preferences->'assistant' AS a FROM users WHERE id = $1`, [userId]);
   const a = r.rows[0]?.a ?? {};
-  return { learn: a.learn !== false, budgetTokens: typeof a.budgetTokens === 'number' ? a.budgetTokens : null, autoSkills: a.autoSkills === true, instructions: a.instructions === 'compact' ? 'compact' : 'full' };
+  return { learn: a.learn !== false, budgetTokens: typeof a.budgetTokens === 'number' ? a.budgetTokens : null, autoSkills: a.autoSkills === true, instructions: a.instructions === 'full' ? 'full' : 'compact' };
 }
 
 export async function setSettings(userId: string, patch: Partial<AssistantSettings>): Promise<AssistantSettings> {
@@ -179,6 +180,7 @@ export async function setSettings(userId: string, patch: Partial<AssistantSettin
 // Runs while the user chats, as long as the chosen account stays under 80% of its subscription.
 async function mayRun(userId: string): Promise<string | null> {
   if (await getAuthStatus(userId) !== 'authenticated') return 'geen Claude-account gekoppeld';
+  if (loginExpired(userId)) return 'Claude-login verlopen: opnieuw koppelen';
   if (!await roomBelow(userId)) return 'sessie boven 80% of week bijna op';
   return null;
 }

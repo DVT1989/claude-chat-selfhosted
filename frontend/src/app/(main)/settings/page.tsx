@@ -11,6 +11,7 @@ import UserAvatar from '@/components/UserAvatar';
 import AppUpdate from '@/components/settings/AppUpdate';
 import { Toggle, SettingRow } from '@/components/settings/SettingRow';
 import { syncDevicePush, subscribeDevice, setPushOptOut } from '@/lib/pushClient';
+import { gifAvatar } from '@/lib/avatarFile';
 
 const DEFAULT_ACCENT = '#CC785C';
 const THEME_MODES = [
@@ -21,6 +22,8 @@ const THEME_MODES = [
 type ThemeMode = typeof THEME_MODES[number]['id'];
 
 function resizeImageToDataUrl(file: File): Promise<string> {
+  const gif = gifAvatar(file);
+  if (gif) return gif;
   return new Promise((resolve, reject) => {
     const img = new Image();
     const url = URL.createObjectURL(file);
@@ -62,10 +65,12 @@ export default function ProfileSettings() {
   const [selectedModel, setSelectedModel] = useState<string>(user?.default_model ?? '');
   const [spellOn, setSpellOn] = useState(user?.preferences?.spellcheck !== false);
   const [spellLang, setSpellLang] = useState<'nl' | 'en' | 'auto'>(user?.preferences?.spell_lang ?? 'nl');
+  const [archiveDays, setArchiveDays] = useState<number>(user?.preferences?.archive_after_days ?? 30);
   const [bgMotion, setBgMotion] = useState<boolean>(user?.preferences?.bg_motion ?? true);
   const [tokenMeter, setTokenMeter] = useState<boolean>(user?.preferences?.token_meter ?? true);
   const [promptSuggest, setPromptSuggest] = useState<boolean>(user?.preferences?.prompt_suggestions ?? false);
   const [remoteNotice, setRemoteNotice] = useState<boolean>(user?.preferences?.remote_notice ?? true);
+  const [ownTools, setOwnTools] = useState<boolean>(user?.preferences?.own_tools_in_teams ?? true);
   const [renderHosts, setRenderHosts] = useState<string>(user?.preferences?.render_hosts ?? '');
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
   const [defaultModelId, setDefaultModelId] = useState<string>('sonnet');
@@ -279,7 +284,7 @@ export default function ProfileSettings() {
     try {
       const dataUrl = await resizeImageToDataUrl(file);
       setAvatarPreview(dataUrl);
-    } catch { /* ignore */ }
+    } catch (err) { setError((err as Error).message); }
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -296,7 +301,7 @@ export default function ProfileSettings() {
         accent_color: accentColor !== (user?.accent_color ?? DEFAULT_ACCENT) ? accentColor : undefined,
         avatar: avatarPreview !== user?.avatar ? (avatarPreview ?? null) : undefined,
         default_model: newDefaultModel !== currentDefaultModel ? newDefaultModel : undefined,
-        preferences: { spellcheck: spellOn, spell_lang: spellLang, bg_motion: bgMotion, remote_notice: remoteNotice, prompt_suggestions: promptSuggest, token_meter: tokenMeter, render_hosts: renderHosts },
+        preferences: { spellcheck: spellOn, spell_lang: spellLang, bg_motion: bgMotion, archive_after_days: archiveDays as 0 | 7 | 14 | 30 | 60 | 90, remote_notice: remoteNotice, own_tools_in_teams: ownTools, prompt_suggestions: promptSuggest, token_meter: tokenMeter, render_hosts: renderHosts },
       });
       const updated = (res as { ok: boolean; user?: User }).user;
       if (updated && user) setUser(updated);
@@ -317,10 +322,12 @@ export default function ProfileSettings() {
     selectedModel !== (user.default_model ?? '') ||
     spellOn !== (user.preferences?.spellcheck !== false) ||
     spellLang !== (user.preferences?.spell_lang ?? 'nl') ||
+    archiveDays !== (user.preferences?.archive_after_days ?? 30) ||
     bgMotion !== (user.preferences?.bg_motion ?? true) ||
     tokenMeter !== (user.preferences?.token_meter ?? true) ||
     promptSuggest !== (user.preferences?.prompt_suggestions ?? false) ||
     remoteNotice !== (user.preferences?.remote_notice ?? true) ||
+    ownTools !== (user.preferences?.own_tools_in_teams ?? true) ||
     renderHosts !== (user.preferences?.render_hosts ?? '') ||
     newPw !== '' || currentPw !== ''
   );
@@ -332,8 +339,8 @@ export default function ProfileSettings() {
     setAccentColor(ac); setHexInput(ac);
     setSelectedModel(user.default_model ?? '');
     setSpellOn(user.preferences?.spellcheck !== false); setSpellLang(user.preferences?.spell_lang ?? 'nl');
-    setBgMotion(user.preferences?.bg_motion ?? true); setTokenMeter(user.preferences?.token_meter ?? true);
-    setPromptSuggest(user.preferences?.prompt_suggestions ?? false); setRemoteNotice(user.preferences?.remote_notice ?? true);
+    setArchiveDays(user.preferences?.archive_after_days ?? 30); setBgMotion(user.preferences?.bg_motion ?? true); setTokenMeter(user.preferences?.token_meter ?? true);
+    setPromptSuggest(user.preferences?.prompt_suggestions ?? false); setRemoteNotice(user.preferences?.remote_notice ?? true); setOwnTools(user.preferences?.own_tools_in_teams ?? true);
     setRenderHosts(user.preferences?.render_hosts ?? '');
     setCurrentPw(''); setNewPw(''); setError('');
   }
@@ -426,7 +433,7 @@ export default function ProfileSettings() {
             <div className="pf-prev">
               <span className="sw" style={{ backgroundColor: accentColor }} />
               <p>Voorbeeld<b style={{ color: accentColor }}>Geaccentueerde tekst en knoppen</b></p>
-              <button type="button" disabled className="pf-btn pri" style={{ height: 34, backgroundColor: accentColor }}>Knop</button>
+              <button type="button" aria-hidden="true" tabIndex={-1} className="pf-btn pri pointer-events-none" style={{ height: 34, backgroundColor: accentColor }}>Knop</button>
             </div>
           </div>
           <SettingRow label title="Bewegende achtergrond" desc="De gekleurde bollen bewegen rustig.">
@@ -477,11 +484,22 @@ export default function ProfileSettings() {
               <option value="auto">Automatisch (taal van browser of toetsenbord)</option>
             </select>
           </div></div></div>
+          <div className="pf-row pf-stack"><div>
+            <label className="pf-lbl" htmlFor="pf-archive">Gesprekken archiveren na</label>
+            <select id="pf-archive" value={archiveDays} onChange={(e) => setArchiveDays(Number(e.target.value))} className="pf-field">
+              {[7, 14, 30, 60, 90].map((d) => <option key={d} value={d}>{d} dagen zonder activiteit</option>)}
+              <option value={0}>Nooit</option>
+            </select>
+            <p className="pf-sub">Oude gesprekken gaan naar het tabblad Archief en blijven leesbaar. Een korte samenvatting komt in je geheugen. Lopende en ongelezen gesprekken blijven staan.</p>
+          </div></div>
           <SettingRow label title="Promptsuggesties" desc="Na een antwoord verschijnt een voorstel in het invoerveld. Tab of tik om over te nemen.">
             <Toggle checked={promptSuggest} onChange={setPromptSuggest} label="Promptsuggesties" />
           </SettingRow>
           <SettingRow label title="Tokenteller" desc="Toont boven het invoerveld hoeveel context en tokens dit gesprek gebruikt.">
             <Toggle checked={tokenMeter} onChange={setTokenMeter} label="Tokenteller" />
+          </SettingRow>
+          <SettingRow label title="Eigen agents en koppelingen in gedeelde chats" desc="In Teams-chats gebruik je je eigen agents en koppelingen, ook je persoonlijke Microsoft 365. Die van anderen worden nooit gebruikt. Uit: alleen de koppelingen van het project.">
+            <Toggle checked={ownTools} onChange={setOwnTools} label="Eigen agents en koppelingen in gedeelde chats" />
           </SettingRow>
           <SettingRow label title="Melding bij meekijken" desc={`Op de pc staat "${firstName} kijkt mee".`}>
             <Toggle checked={remoteNotice} onChange={setRemoteNotice} label="Melding bij meekijken" />

@@ -86,6 +86,8 @@ function isRead(init?: RequestInit): boolean {
 }
 
 // ── Auth ──────────────────────────────────────────────────────
+export interface BusyWho { key: string; name: string; color: string | null; agent: boolean }
+
 export const i18nApi = {
   languages: () => request<{ languages: { code: string; name: string }[] }>('/i18n/languages', { cache: 'no-store' }),
   generate: (language: string) => request<{ jobId: string }>('/i18n/generate', { method: 'POST', body: JSON.stringify({ language }) }),
@@ -105,16 +107,17 @@ export const auth = {
   me: () =>
     request<{ user: import('@/types').User }>('/auth/me', { cache: 'no-store' }),
 
-  updateProfile: (data: { name?: string; password?: string; currentPassword?: string; language?: string; avatar?: string | null; theme?: string; default_model?: string | null; theme_mode?: 'light' | 'dark' | 'system'; accent_color?: string; preferences?: { spellcheck?: boolean; spell_lang?: 'nl' | 'en' | 'auto'; bg_motion?: boolean; remote_notice?: boolean; prompt_suggestions?: boolean; token_meter?: boolean; render_hosts?: string } }) =>
+  updateProfile: (data: { name?: string; password?: string; currentPassword?: string; language?: string; avatar?: string | null; theme?: string; default_model?: string | null; theme_mode?: 'light' | 'dark' | 'system'; accent_color?: string; preferences?: { spellcheck?: boolean; spell_lang?: 'nl' | 'en' | 'auto'; bg_motion?: boolean; archive_after_days?: 0 | 7 | 14 | 30 | 60 | 90; remote_notice?: boolean; own_tools_in_teams?: boolean; prompt_suggestions?: boolean; token_meter?: boolean; render_hosts?: string; cl_col_w?: number | null; tm_col_w?: number | null; tm_side_pin?: boolean | null; cp_w?: number | null } }) =>
     request<{ ok: boolean; user?: import('@/types').User }>('/auth/me', { method: 'PUT', body: JSON.stringify(data) }),
 };
 
 // ── Projects ──────────────────────────────────────────────────
 export const projectsApi = {
   list: () => request<{ projects: import('@/types').Project[] }>('/projects'),
-  create: (data: { name: string; color?: string; instructions?: string }) =>
+  create: (data: { name: string; color?: string; icon?: string; instructions?: string }) =>
     request<{ project: import('@/types').Project }>('/projects', { method: 'POST', body: JSON.stringify(data) }),
-  update: (id: string, data: Partial<{ name: string; color: string; instructions: string }>) =>
+  addMemberRole: (id: string, userId: string, role: 'admin' | 'member') => request(`/projects/${id}/members`, { method: 'POST', body: JSON.stringify({ userId, role }) }),
+  update: (id: string, data: Partial<{ name: string; color: string; icon: string; instructions: string }>) =>
     request<{ project: import('@/types').Project }>(`/projects/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   delete: (id: string) => request(`/projects/${id}`, { method: 'DELETE' }),
   members: (id: string) => request<{ members: import('@/types').ProjectMember[] }>(`/projects/${id}/members`),
@@ -131,13 +134,19 @@ export const projectsApi = {
     request<{ agents: import('@/types').ProjectAgent[] }>(`/projects/${id}/agents/${agentId}`, { method: 'PUT', body: JSON.stringify(b) }),
   setAgentAccount: (id: string, agentId: string, b: { accountMode: 'user' | 'owner'; fallback: boolean }) =>
     request<{ agents: import('@/types').ProjectAgent[] }>(`/projects/${id}/agents/${agentId}/account`, { method: 'PUT', body: JSON.stringify(b) }),
-  memory: (id: string) => request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory`),
-  addMemory: (id: string, b: { content: string; topic?: string; pinned?: boolean }) =>
-    request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory`, { method: 'POST', body: JSON.stringify(b) }),
-  updateMemory: (id: string, mid: string, b: Partial<{ content: string; topic: string; pinned: boolean }>) =>
-    request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory/${mid}`, { method: 'PATCH', body: JSON.stringify(b) }),
-  deleteMemory: (id: string, mid: string) =>
-    request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory/${mid}`, { method: 'DELETE' }),
+  memory: (id: string, tp?: string | null) => request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory${tp ? `?tp=${tp}` : ''}`),
+  addMemory: (id: string, b: { content: string; topic?: string; pinned?: boolean; kind?: string }, tp?: string | null) =>
+    request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory${tp ? `?tp=${tp}` : ''}`, { method: 'POST', body: JSON.stringify(b) }),
+  updateMemory: (id: string, mid: string, b: Partial<{ content: string; topic: string; pinned: boolean; kind: string }>, tp?: string | null) =>
+    request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory/${mid}${tp ? `?tp=${tp}` : ''}`, { method: 'PATCH', body: JSON.stringify(b) }),
+  deleteMemory: (id: string, mid: string, tp?: string | null) =>
+    request<{ memories: import('@/types').ProjectMemoryItem[] }>(`/projects/${id}/memory/${mid}${tp ? `?tp=${tp}` : ''}`, { method: 'DELETE' }),
+  learn: {
+    status: (id: string) => request<{ enabled: boolean; log: Array<{ id: string; source: string; added: number; created_at: string }> }>(`/projects/${id}/learn`),
+    setEnabled: (id: string, enabled: boolean) => request<{ enabled: boolean; log: Array<{ id: string; source: string; added: number; created_at: string }> }>(`/projects/${id}/learn`, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+    mine: (id: string, tp?: string | null) => request<{ added: number; chats: number; waiting?: string }>(`/projects/${id}/learn/mine${tp ? `?tp=${tp}` : ''}`, { method: 'POST', body: '{}' }),
+    undo: (id: string) => request<{ removed: number; enabled: boolean; log: Array<{ id: string; source: string; added: number; created_at: string }> }>(`/projects/${id}/learn/undo`, { method: 'POST', body: '{}' }),
+  },
   events: (id: string, before?: string) =>
     request<{ events: import('@/types').ProjectEvent[]; next: string | null }>(`/projects/${id}/events?limit=30${before ? `&before=${before}` : ''}`),
   unread: () => request<{ unread: Record<string, number> }>('/projects/unread'),
@@ -145,18 +154,90 @@ export const projectsApi = {
   typing: (convId: string) => request(`/conversations/${convId}/typing`, { method: 'POST' }),
 };
 
+// ── Teams ─────────────────────────────────────────────────────
+export const teamsApi = {
+  list: () => request<{ teams: import('@/types').Team[]; mentions: number }>('/teams'),
+  members: (id: string) => request<{ my_role: import('@/types').TeamRole; members: import('@/types').TeamMember[] }>(`/teams/${id}/members`),
+  setRole: (id: string, userId: string, role: 'admin' | 'member') =>
+    request(`/teams/${id}/members/${userId}/role`, { method: 'PUT', body: JSON.stringify({ role }) }),
+  projects: {
+    create: (id: string, b: { name: string; restricted?: boolean; memberIds?: string[] }) => request<{ id: string }>(`/teams/${id}/projects`, { method: 'POST', body: JSON.stringify(b) }),
+    get: (id: string, tp: string) => request<import('@/types').TeamProjectDetail>(`/teams/${id}/projects/${tp}`),
+    patch: (id: string, tp: string, b: { name?: string; restricted?: boolean; memberIds?: string[] }) => request(`/teams/${id}/projects/${tp}`, { method: 'PATCH', body: JSON.stringify(b) }),
+    remove: (id: string, tp: string) => request<{ ok: boolean; chats: number }>(`/teams/${id}/projects/${tp}`, { method: 'DELETE' }),
+    links: (id: string, tp: string) => request<import('@/types').TeamProjectLinks>(`/teams/${id}/projects/${tp}/links`),
+    setLink: (id: string, tp: string, b: { kind: 'connector' | 'agent'; refId: string; enabled?: boolean; add?: boolean }) =>
+      request(`/teams/${id}/projects/${tp}/links`, { method: 'PUT', body: JSON.stringify(b) }),
+  },
+  usage: (id: string, range: '7d' | 'month' | 'prev') => request<{ range: string; usage: import('@/types').TeamUsageRow[] }>(`/teams/${id}/usage?range=${range}`),
+  postMessage: (convId: string, content: string) =>
+    request<{ id: string; mentions: string[] }>(`/teams/conversations/${convId}/messages`, { method: 'POST', body: JSON.stringify({ content }) }),
+  setClaudeMode: (convId: string, mode: 'mention' | 'always') =>
+    request<{ mode: 'mention' | 'always' }>(`/teams/conversations/${convId}/claude-mode`, { method: 'PUT', body: JSON.stringify({ mode }) }),
+  setProject: (convId: string, teamProjectId: string | null) =>
+    request(`/teams/conversations/${convId}/project`, { method: 'PUT', body: JSON.stringify({ teamProjectId }) }),
+  knowledge: {
+    get: (id: string, tp?: string | null) => request<import('@/types').TeamKnowledge>(`/teams/${id}/knowledge${tp ? `?tp=${tp}` : ''}`),
+    setProfile: (id: string, userId: string, profile: string) =>
+      request<{ profiles: import('@/types').TeamProfile[] }>(`/teams/${id}/profiles/${userId}`, { method: 'PUT', body: JSON.stringify({ profile }) }),
+    removeDoc: (id: string, docId: string, tp?: string | null) => request(`/teams/${id}/docs/${docId}${tp ? `?tp=${tp}` : ''}`, { method: 'DELETE' }),
+    addDoc: (id: string, file: File, tp?: string | null) =>
+      request<{ doc: import('@/types').TeamDoc }>(`/teams/${id}/docs?name=${encodeURIComponent(file.name)}${tp ? `&tp=${tp}` : ''}`, { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream', 'x-file-type': file.type || '' } }),
+  },
+  links: {
+    get: (id: string) => request<{ can_manage: boolean; shared: import('@/types').TeamLink[]; available: import('@/types').TeamLink[] }>(`/teams/${id}/links`),
+    link: (id: string, cid: string) => request<{ can_manage: boolean; shared: import('@/types').TeamLink[]; available: import('@/types').TeamLink[] }>(`/teams/${id}/links/${cid}`, { method: 'PUT' }),
+    unlink: (id: string, cid: string) => request<{ can_manage: boolean; shared: import('@/types').TeamLink[]; available: import('@/types').TeamLink[] }>(`/teams/${id}/links/${cid}`, { method: 'DELETE' }),
+  },
+  files: {
+    status: (id: string) => request<import('@/types').TeamFilesStatus>(`/teams/${id}/files/status`),
+    login: (id: string) => request(`/teams/${id}/files/login`, { method: 'POST' }),
+    unlink: (id: string) => request(`/teams/${id}/files/link`, { method: 'DELETE' }),
+    sites: (id: string, q = '') => request<{ sites: import('@/types').TeamSite[] }>(`/teams/${id}/files/sites?q=${encodeURIComponent(q)}`),
+    drives: (id: string, siteId: string) => request<{ drives: import('@/types').TeamDrive[] }>(`/teams/${id}/files/drives?siteId=${encodeURIComponent(siteId)}`),
+    children: (id: string, driveId: string, itemId?: string | null) =>
+      request<{ items: import('@/types').TeamFileItem[] }>(`/teams/${id}/files/children?driveId=${encodeURIComponent(driveId)}${itemId ? `&itemId=${encodeURIComponent(itemId)}` : ''}`),
+    search: (id: string, driveId: string, itemId: string | null, q: string) =>
+      request<{ items: import('@/types').TeamFileItem[] }>(`/teams/${id}/files/search?driveId=${encodeURIComponent(driveId)}${itemId ? `&itemId=${encodeURIComponent(itemId)}` : ''}&q=${encodeURIComponent(q)}`),
+    item: (id: string, driveId: string, itemId: string) =>
+      request<{ item: import('@/types').TeamFileItem; trail: { driveName: string; trail: Array<{ id: string; name: string }> } }>(`/teams/${id}/files/item?driveId=${encodeURIComponent(driveId)}&itemId=${encodeURIComponent(itemId)}`),
+    where: (id: string, driveId: string, itemId: string | null) =>
+      request<{ trail: { driveName: string; site: import('@/types').TeamSite | null; trail: Array<{ id: string; name: string }> } }>(`/teams/${id}/files/where?driveId=${encodeURIComponent(driveId)}${itemId ? `&itemId=${encodeURIComponent(itemId)}` : ''}`),
+    /** tp = null: the team folder (root); otherwise the folder of that project (inside the team folder) */
+    setFolder: (id: string, tp: string | null, f: { driveId: string; itemId: string | null; name: string; siteName?: string } | null) => {
+      const url = tp ? `/teams/${id}/projects/${tp}/folder` : `/teams/${id}/files/root`;
+      return f ? request(url, { method: 'PUT', body: JSON.stringify(f) }) : request(url, { method: 'DELETE' });
+    },
+    takeover: (id: string, b: { task: string; mode: 'operate' | 'watch'; teamProjectId?: string; where?: string }) =>
+      request<import('@/types').TeamTakeover>(`/teams/${id}/files/takeover`, { method: 'POST', body: JSON.stringify(b) }),
+    takeoverAct: (id: string, act: 'pause' | 'resume' | 'back') => request<import('@/types').TeamTakeover>(`/teams/${id}/files/takeover/${act}`, { method: 'POST' }),
+  },
+};
+
 // ── Conversations ─────────────────────────────────────────────
 export const conversations = {
-  busy: () => request<{ ids: string[] }>('/conversations/busy'),
+  busy: () => request<{ ids: string[]; who?: Record<string, BusyWho[]> }>('/conversations/busy'),
+  read: (id: string) => request<{ ok: boolean }>(`/conversations/${id}/read`, { method: 'POST' }),
   setAvatar: (id: string, body: { type: 'initials' } | { type: 'emoji' | 'image'; value: string }) =>
     request<{ avatar: import('@/types').ConvAvatarSetting | null }>(`/conversations/${id}/avatar`, { method: 'PUT', body: JSON.stringify(body) }),
-  list: (limit = 50, offset = 0) =>
-    request<{ conversations: import('@/types').Conversation[] }>(`/conversations?limit=${limit}&offset=${offset}`),
+  list: (limit = 50, offset = 0, view: 'main' | 'auto' | 'archive' = 'main') =>
+    request<{ conversations: import('@/types').Conversation[]; unread_total?: number; unread_teams?: number; unread_admin?: number; unread_auto?: number; unread_projects?: Record<string, number> }>(`/conversations?limit=${limit}&offset=${offset}${view === 'main' ? '' : `&view=${view}`}`),
+  searchContent: (q: string, signal?: AbortSignal) =>
+    request<{ hits: Array<{ id: string; title: string; status: string; list_kind: string; project_id: string | null; updated_at: string; snippet: string; hit: string }> }>(`/conversations/search?q=${encodeURIComponent(q)}`, { signal }),
+  archive: (id: string) => request<{ ok: boolean }>(`/conversations/${id}/archive`, { method: 'POST' }),
+  restore: (id: string) => request<{ ok: boolean }>(`/conversations/${id}/restore`, { method: 'POST' }),
 
-  get: (id: string) =>
-    request<import('@/types').ConversationDetail & { conversation: import('@/types').Conversation }>(`/conversations/${id}`),
+  /** default: the last 15 messages + has_more; before = id of the oldest loaded message (older page); all = everything */
+  get: (id: string, opts?: { before?: string; limit?: number; all?: boolean }) => {
+    const q = new URLSearchParams();
+    if (opts?.before) q.set('before', opts.before);
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    if (opts?.all) q.set('all', '1');
+    const qs = q.toString();
+    return request<import('@/types').ConversationDetail & { conversation: import('@/types').Conversation; has_more?: boolean }>(`/conversations/${id}${qs ? `?${qs}` : ''}`);
+  },
 
-  create: (data: { title?: string; model?: string; connectorIds?: string[]; deviceId?: string; projectId?: string }) =>
+  create: (data: { title?: string; model?: string; connectorIds?: string[]; deviceId?: string; projectId?: string; agentId?: string; teamProjectId?: string; claudeMode?: 'mention' | 'always' }) =>
     request<{ conversation: import('@/types').Conversation }>('/conversations', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -167,6 +248,10 @@ export const conversations = {
 
   delete: (id: string) =>
     request(`/conversations/${id}`, { method: 'DELETE' }),
+
+  /** definitief wissen van een gesprek waar nooit iets in is gekomen; de server geeft 409 als het toch niet leeg is */
+  deleteIfEmpty: (id: string) =>
+    request(`/conversations/${id}/empty`, { method: 'DELETE' }),
 
   export: (id: string) =>
     fetch(`${BASE}/conversations/${id}/export`, { credentials: 'include' }),
@@ -214,14 +299,16 @@ export interface ClaudeAccountInfo {
   slot: number; email: string | null; plan: string | null;
   usage: { session: UsageWindow | null; weekly: UsageWindow | null } | null;
   limited: boolean; active: boolean; inUse?: boolean;
+  /** the login expired (refresh token refused): the account has to be linked again */
+  needsReauth?: boolean;
   /** when this account can take a message again; null when it has room now */
   usableAt: string | null;
 }
 
 export const claudeAuth = {
   /** newAccount: link an extra Claude subscription instead of (re)linking account 1 */
-  start: (newAccount = false) =>
-    request<{ url: string; slot: number }>('/claude-auth/start', { method: 'POST', body: JSON.stringify({ newAccount }) }),
+  start: (newAccount: boolean | { slot: number } = false) =>
+    request<{ url: string; slot: number }>('/claude-auth/start', { method: 'POST', body: JSON.stringify(typeof newAccount === 'object' ? { slot: newAccount.slot } : { newAccount }) }),
 
   accounts: () =>
     request<{ accounts: ClaudeAccountInfo[] }>('/claude-auth/accounts'),
@@ -360,7 +447,8 @@ export const attachments = {
   list: (conversationId: string) =>
     request<import('@/types').Attachment[]>(`/conversations/${conversationId}/attachments`),
 
-  upload: (conversationId: string, file: File): Promise<import('@/types').Attachment> =>
+  /** Small plain files: one JSON request (max 20 MB). */
+  uploadSmall: (conversationId: string, file: File): Promise<import('@/types').Attachment> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = async () => {
@@ -379,7 +467,110 @@ export const attachments = {
 
   delete: (conversationId: string, attachmentId: string) =>
     request(`/conversations/${conversationId}/attachments/${attachmentId}`, { method: 'DELETE' }),
+
+  uploadInfo: (conversationId: string) =>
+    request<{ available: boolean; smallLimit: number; maxBytes: number; quotaBytes: number; usedBytes: number; retentionDays: number }>(`/conversations/${conversationId}/uploads/info`),
+
+  /**
+   * Upload any file. Video and files over 20 MB go in chunks to the files service (resumable, with progress);
+   * when that service is down: files up to 20 MB use the plain upload, bigger ones get a clear error.
+   */
+  upload: async (conversationId: string, file: File, opts: UploadOpts = {}): Promise<import('@/types').Attachment> => {
+    const isVideo = file.type.startsWith('video/') || /\.(mp4|m4v|mov|mkv|avi|webm|wmv|mpe?g|3gp|mts|m2ts|flv)$/i.test(file.name);
+    const small = file.size <= SMALL_UPLOAD;
+    if (small && !isVideo) return attachments.uploadSmall(conversationId, file);
+    const fallback = () => {
+      if (small) return attachments.uploadSmall(conversationId, file);
+      throw new Error('De bestandsdienst is nu niet bereikbaar. Bestanden groter dan 20 MB kunnen even niet; probeer het later nog eens.');
+    };
+    const key = `upl:${conversationId}:${file.name}:${file.size}:${file.lastModified}`;
+    let sess = loadSession(key);
+    if (!sess) {
+      let r: { uploadId: string; token: string; chunkSize: number; endpoint: string };
+      try {
+        r = await request(`/conversations/${conversationId}/uploads`, { method: 'POST', body: JSON.stringify({ fileName: file.name, mimeType: file.type || 'application/octet-stream', size: file.size }) });
+      } catch (e) {
+        const er = e as Error & { status?: number };
+        if (er.status === 503 || er.status === 502 || er.status === 504 || er.message === 'files_unavailable' || er instanceof TypeError) return fallback();
+        if (er.message === 'file_too_large') throw new Error(`Dit bestand is te groot (maximaal ${Math.round(((er as { data?: { maxBytes?: number } }).data?.maxBytes ?? 0) / 1048576)} MB).`);
+        if (er.message === 'quota_exceeded') throw new Error('Je opslagruimte voor grote bestanden is vol. Verwijder oudere video\'s of grote bijlagen.');
+        if (er.message === 'disk_full') throw new Error('De server heeft te weinig schijfruimte voor dit bestand.');
+        throw e;
+      }
+      sess = { ...r };
+      try { localStorage.setItem(key, JSON.stringify(sess)); } catch { /* geen opslag */ }
+    }
+    const url = sess.endpoint; // /files/u/<id>: nginx sends it straight to the files service
+    const auth = { Authorization: `Bearer ${sess.token}` };
+    // where did we stop? (resume after a reload or a dropped connection)
+    const head = async (): Promise<number | null> => {
+      const h = await fetch(url, { method: 'HEAD', headers: auth });
+      if (h.status === 401 || h.status === 404) return null;
+      if (!h.ok) throw new Error(`HTTP ${h.status}`);
+      return Number(h.headers.get('Upload-Offset') ?? 0);
+    };
+    let offset: number;
+    try { const o = await head(); if (o === null) { try { localStorage.removeItem(key); } catch { /* */ } return attachments.upload(conversationId, file, opts); } offset = o; }
+    catch { return fallback(); }
+    const chunk = Math.max(1048576, sess.chunkSize);
+    let fails = 0;
+    opts.onProgress?.(offset / file.size, offset, file.size);
+    while (offset < file.size) {
+      if (opts.signal?.aborted) throw new DOMException('Geannuleerd', 'AbortError');
+      const end = Math.min(file.size, offset + chunk);
+      try {
+        const body = file.slice(offset, end);
+        const res = await new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
+          const x = new XMLHttpRequest();
+          x.open('PATCH', url);
+          x.setRequestHeader('Authorization', `Bearer ${sess!.token}`);
+          x.setRequestHeader('Upload-Offset', String(offset));
+          x.upload.onprogress = (ev) => opts.onProgress?.((offset + ev.loaded) / file.size, offset + ev.loaded, file.size);
+          x.onload = () => { let j: Record<string, unknown> = {}; try { j = JSON.parse(x.responseText); } catch { /* geen json */ } resolve({ status: x.status, json: j }); };
+          x.onerror = () => reject(new Error('netwerk'));
+          x.onabort = () => reject(new DOMException('Geannuleerd', 'AbortError'));
+          opts.signal?.addEventListener('abort', () => x.abort(), { once: true });
+          x.send(body);
+        });
+        if (res.status === 200) {
+          fails = 0;
+          offset = Number(res.json.offset ?? end);
+          if (res.json.attachment) {
+            try { localStorage.removeItem(key); } catch { /* */ }
+            opts.onProgress?.(1, file.size, file.size);
+            const a = res.json.attachment as import('@/types').Attachment;
+            return { ...a, size_bytes: Number(a.size_bytes) };
+          }
+          continue;
+        }
+        if (res.status === 409 && typeof res.json.offset === 'number') { offset = res.json.offset; if (offset >= file.size) throw new Error('afronden mislukt'); continue; }
+        if (res.status === 401) { try { localStorage.removeItem(key); } catch { /* */ } throw new Error('De uploadsessie is verlopen. Probeer het opnieuw.'); }
+        if (res.status >= 400 && res.status < 500) throw new Error(typeof res.json.error === 'string' ? res.json.error : `HTTP ${res.status}`);
+        throw new Error('server');
+      } catch (e) {
+        if ((e as Error).name === 'AbortError') throw e;
+        const msg = (e as Error).message;
+        if (msg !== 'netwerk' && msg !== 'server') throw e;
+        if (++fails > 8) throw new Error('De upload is afgebroken. Kies het bestand opnieuw, dan gaat hij verder waar hij bleef.');
+        await sleep(Math.min(15000, 1500 * fails));
+        try { const o = await head(); if (o !== null) offset = o; } catch { /* volgende ronde */ }
+      }
+    }
+    throw new Error('afronden mislukt');
+  },
 };
+
+const SMALL_UPLOAD = 20 * 1024 * 1024;
+export interface UploadOpts { onProgress?: (fraction: number, sent: number, total: number) => void; signal?: AbortSignal }
+interface UploadSession { uploadId: string; token: string; chunkSize: number; endpoint: string }
+function loadSession(key: string): UploadSession | null {
+  try {
+    const s = JSON.parse(localStorage.getItem(key) || 'null') as UploadSession | null;
+    if (!s?.token) return null;
+    const exp = (JSON.parse(atob(s.token.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'))) as { exp: number }).exp;
+    return exp * 1000 > Date.now() + 3600_000 ? s : null;
+  } catch { return null; }
+}
 
 export const models = {
   list: () =>
@@ -469,16 +660,21 @@ export const telegram = {
 export interface AgentBotChatter {
   id: string; name: string; username: string | null; status: 'pending' | 'approved' | 'denied' | 'revoked'; isOwner: boolean;
   conversationId: string | null; requestedAt: string; decidedAt: string | null; lastActive: string | null;
+  /** private chat or group (the bot was added to a group) */
+  kind: 'private' | 'group';
 }
 export interface AgentBot {
   id: string; name: string; botUsername: string | null; enabled: boolean; ratePerHour: number;
   status: string; statusMessage: string | null; agentIds: string[]; chatters: AgentBotChatter[];
   avatar: string | null; optCommands: boolean; optFull: boolean; optMessenger: boolean; optPreMessage: boolean; leaderAgentId: string | null;
-  invite: { link: string; expiresAt: string } | null;
+  optGroups: boolean; optGroupRead: boolean; groupRatePerHour: number;
+  invite: { link: string; expiresAt: string | null; uses: number; maxUses: number | null; qr: string | null } | null;
 }
+export type InviteTtl = '1h' | '24h' | '7d' | 'none';
 export type AgentBotUpdate = {
   name?: string; botToken?: string; enabled?: boolean; agentIds?: string[]; ratePerHour?: number;
   avatar?: string; optCommands?: boolean; optFull?: boolean; optMessenger?: boolean; optPreMessage?: boolean; leaderAgentId?: string | null;
+  optGroups?: boolean; optGroupRead?: boolean; groupRatePerHour?: number;
 };
 export interface AgentBotOverview {
   agents: Array<{ id: string; name: string; color: string; avatar: string | null; shared_by: string | null; is_active: boolean }>;
@@ -490,33 +686,50 @@ export const telegramBots = {
     request<AgentBotOverview>('/telegram-bots', { method: 'POST', body: JSON.stringify(b) }),
   update: (id: string, b: AgentBotUpdate) =>
     request<AgentBotOverview>(`/telegram-bots/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
-  code: (id: string, kind: 'owner' | 'invite') =>
-    request<{ code: string; expiresAt: string; link: string | null }>(`/telegram-bots/${id}/code`, { method: 'POST', body: JSON.stringify({ kind }) }),
+  code: (id: string, kind: 'owner' | 'invite', opts: { ttl?: InviteTtl; maxUses?: number | null } = {}) =>
+    request<{ code: string; expiresAt: string | null; link: string | null }>(`/telegram-bots/${id}/code`, { method: 'POST', body: JSON.stringify({ kind, ...opts }) }),
   remove: (id: string) => request<AgentBotOverview>(`/telegram-bots/${id}`, { method: 'DELETE' }),
   decide: (id: string, chatterId: string, action: 'approve' | 'deny' | 'revoke') =>
     request<AgentBotOverview>(`/telegram-bots/${id}/chatters/${chatterId}`, { method: 'PUT', body: JSON.stringify({ action }) }),
 };
 
-// ── WhatsApp ─────────────────────────────────────────────────
-export interface WhatsAppStatus {
-  enabled: boolean;
-  linked: boolean;
-  phone: string | null;
-  name: string | null;
-  status: string;
-  statusMessage: string | null;
+// ── WhatsApp (several numbers) ───────────────────────────────
+export interface WaNumber {
+  id: string; name: string; primary: boolean; enabled: boolean; linked: boolean;
+  phone: string | null; pushName: string | null; status: string; statusMessage: string | null; connected: boolean;
   /** data: URL of the current QR code while waiting for a scan */
   qr: string | null;
-  /** synced address book: numbers known, of which with a saved name */
   contacts: { total: number; named: number };
+  agentId: string | null; mode: 'self' | 'own'; ownEnabled: boolean; ownPrompt: string;
+  contactMode: 'only' | 'except'; contactList: string[]; groupsEnabled: boolean; groupsAllowed: string[];
+  dailyLimit: number; sentToday: number; queued: number;
+  notifyMode: 'each' | 'hourly' | 'daily'; notifyChannel: string | null; approveNew: boolean;
+  telegramBotId: string | null; canEnableOwn: string | null;
 }
+export interface WaOverview { numbers: WaNumber[]; anyOwn: boolean; max: number }
+export interface WaLogRow { id: string; at: string; jid: string; name: string; outcome: 'sent' | 'blocked'; reason: string; text: string }
+export interface WaChatter { id: string; jid: string; name: string | null; status: 'pending' | 'approved' | 'denied' | 'revoked'; requested_at: string; decided_at: string | null }
+export type WaPatch = Partial<Pick<WaNumber, 'name' | 'mode' | 'ownPrompt' | 'contactMode' | 'contactList' | 'groupsEnabled' | 'groupsAllowed'
+  | 'dailyLimit' | 'notifyMode' | 'notifyChannel' | 'approveNew' | 'agentId'>>;
 
+const J = (b: unknown) => JSON.stringify(b);
 export const whatsapp = {
-  status: () => request<WhatsAppStatus>('/whatsapp'),
-  save: (body: { enabled?: boolean }) =>
-    request<WhatsAppStatus>('/whatsapp', { method: 'PUT', body: JSON.stringify(body) }),
-  unlink: () => request<WhatsAppStatus>('/whatsapp/link', { method: 'DELETE' }),
-  syncContacts: () => request<WhatsAppStatus>('/whatsapp/contacts/sync', { method: 'POST' }),
+  list: () => request<WaOverview>('/whatsapp/numbers'),
+  add: (name: string) => request<WaOverview>('/whatsapp/numbers', { method: 'POST', body: J({ name }) }),
+  update: (id: string, body: WaPatch) => request<WaOverview>(`/whatsapp/numbers/${id}`, { method: 'PATCH', body: J(body) }),
+  setEnabled: (id: string, enabled: boolean) => request<WaOverview>(`/whatsapp/numbers/${id}/enabled`, { method: 'PUT', body: J({ enabled }) }),
+  syncContacts: (id: string) => request<WaOverview>(`/whatsapp/numbers/${id}/contacts/sync`, { method: 'POST' }),
+  unlink: (id: string) => request<WaOverview>(`/whatsapp/numbers/${id}/link`, { method: 'DELETE' }),
+  remove: (id: string) => request<WaOverview>(`/whatsapp/numbers/${id}`, { method: 'DELETE' }),
+  groups: (id: string) => request<{ groups: { jid: string; name: string }[] }>(`/whatsapp/numbers/${id}/groups`),
+  ownEnable: (id: string) => request<WaOverview>(`/whatsapp/numbers/${id}/own/enable`, { method: 'POST', body: J({ confirm: true }) }),
+  ownDisable: (id: string) => request<WaOverview>(`/whatsapp/numbers/${id}/own/disable`, { method: 'POST' }),
+  ownOffAll: () => request<WaOverview>('/whatsapp/own/off-all', { method: 'POST' }),
+  log: (id: string) => request<{ log: WaLogRow[] }>(`/whatsapp/numbers/${id}/log`),
+  chatters: (id: string) => request<{ chatters: WaChatter[] }>(`/whatsapp/numbers/${id}/chatters`),
+  decide: (id: string, cid: string, action: 'approve' | 'deny' | 'revoke') =>
+    request<{ ok: boolean }>(`/whatsapp/numbers/${id}/chatters/${cid}`, { method: 'POST', body: J({ action }) }),
+  linkTelegram: (id: string, botId: string | null) => request<WaOverview>(`/whatsapp/numbers/${id}/telegram-bot`, { method: 'PUT', body: J({ botId }) }),
 };
 
 // ── Telegram + WhatsApp together ─────────────────────────────
@@ -550,6 +763,8 @@ export interface AgentDef {
   soul?: string | null; character?: string | null; tone?: string | null; emotion?: string | null;
   /** Claude accounts (slots) for this agent's own runs; null = all accounts */
   account_slots?: number[] | null;
+  /** Up to three example questions for the empty direct chat */
+  starters?: string[] | null;
   /** Sharing by an admin; owner_id/shared_by tell whether this agent is shared with you (read-only) */
   visibility?: 'private' | 'selected' | 'all';
   share_users?: string[]; share_groups?: string[];
@@ -573,7 +788,7 @@ export const groupsApi = {
   remove: (id: string) => request<{ groups: UserGroup[] }>(`/groups/${id}`, { method: 'DELETE' }),
 };
 export interface AgentTraining {
-  state: 'geen' | 'wachten' | 'bezig' | 'klaar' | 'fout'; done: number; total: number; waiting: string | null; error: string | null;
+  state: 'geen' | 'wachten' | 'bezig' | 'klaar' | 'fout'; done: number; total: number; waiting: string | null; error: string | null; force?: boolean;
   knowledge: string | null; trained_at: string | null; trained_conversations: number; can_revert: boolean;
 }
 export const agentsApi = {
@@ -583,6 +798,7 @@ export const agentsApi = {
   remove: (id: string) => request<{ agents: AgentDef[] }>(`/agents/${id}`, { method: 'DELETE' }),
   train: (id: string) => request<AgentTraining>(`/agents/${id}/train`, { method: 'POST' }),
   trainStatus: (id: string) => request<AgentTraining>(`/agents/${id}/train`),
+  trainForce: (id: string) => request<AgentTraining>(`/agents/${id}/train/force`, { method: 'POST' }),
   setKnowledge: (id: string, knowledge: string) => request<AgentTraining>(`/agents/${id}/knowledge`, { method: 'PATCH', body: JSON.stringify({ knowledge }) }),
   shareTargets: () => request<ShareTargets>('/agents/share-targets'),
   share: (id: string, visibility: 'private' | 'selected' | 'all', users: string[], groups: string[], opts: { account_mode?: 'user' | 'owner'; fallback?: boolean } = {}) =>
@@ -641,12 +857,19 @@ export interface TaskDef {
   next_run_at: string | null; last_run_at: string | null; last_status: TaskStatus | null; last_summary: string | null;
   source_pattern: string | null; created_at: string; next_runs: string[];
   memory_mode: 'stack' | 'fresh'; prompt_prev: string | null; prompt_prev_at: string | null; wish: string | null;
+  /** Telegram bot for this task's messages; null = default bot */
+  telegram_bot_id: string | null;
+  /** planned run and Uitvoeren run with admin rights (only an admin sets it, in the app) */
+  run_as_admin?: boolean;
+  /** push notification = the bell of the task conversation */
+  push?: boolean;
+  last_has_proposal?: boolean;
 }
 export interface TaskInput {
   name: string; prompt: string; agent_id?: string | null;
   cron?: string | null; schedule_text?: string; run_at?: string | null; timezone?: string;
   enabled?: boolean; autonomous?: boolean; source_pattern?: string | null;
-  memory_mode?: 'stack' | 'fresh'; wish?: string | null;
+  memory_mode?: 'stack' | 'fresh'; wish?: string | null; telegram_bot_id?: string | null; run_as_admin?: boolean; push?: boolean;
   new_agent?: { name: string; description: string; prompt: string; color: string };
 }
 export interface TaskSuggestion { key: string; summary: string; count: number; cron: string; schedule_text: string; reason: string }
@@ -658,12 +881,17 @@ export interface TaskAssist {
   next_runs: string[];
 }
 export interface TaskRunResult { status: TaskStatus; message: string; conversationId?: string }
+export interface TaskRun {
+  id: string; kind: string; status: TaskStatus; summary: string | null; has_proposal: boolean; error: string | null;
+  conversation_id: string | null; started_at: string; finished_at: string | null;
+}
 type TaskList = { tasks: TaskDef[]; suggestions: TaskSuggestion[] };
 export const tasksApi = {
   list: () => request<TaskList>('/tasks'),
   create: (t: TaskInput) => request<TaskList & { task: TaskDef }>('/tasks', { method: 'POST', body: JSON.stringify(t) }),
   update: (id: string, t: Partial<TaskInput>) => request<TaskList & { task: TaskDef }>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify(t) }),
   remove: (id: string) => request<TaskList>(`/tasks/${id}`, { method: 'DELETE' }),
+  runs: (id: string, limit = 20, offset = 0) => request<{ runs: TaskRun[]; total: number }>(`/tasks/${id}/runs?limit=${limit}&offset=${offset}`),
   run: (id: string) => request<TaskList & { result: TaskRunResult }>(`/tasks/${id}/run`, { method: 'POST' }),
   execute: (id: string) => request<{ result: TaskRunResult }>(`/tasks/${id}/execute`, { method: 'POST' }),
   refine: (id: string, want: string, signal?: AbortSignal) => request<{ prompt: string }>(`/tasks/${id}/refine`, { method: 'POST', body: JSON.stringify({ want }), signal }),
@@ -673,24 +901,24 @@ export const tasksApi = {
   dismissSuggestion: (key: string) => request<TaskList>(`/tasks/suggestions/${encodeURIComponent(key)}/dismiss`, { method: 'POST' }),
 };
 
-export interface UserFileData { kind: 'user_md' | 'soul_md'; content: string; version: number; updated_by: string | null; updated_at: string | null }
+export interface UserFileData { kind: 'user_md' | 'soul_md' | 'style_md'; content: string; version: number; updated_by: string | null; updated_at: string | null }
 export interface UserFileVersion { version: number; updated_by: string | null; created_at: string; length: number }
 export const userFiles = {
   list: () => request<{ files: UserFileData[]; max: Record<string, number> }>('/profile/files'),
-  save: (kind: 'user' | 'soul', content: string, expectedVersion: number) =>
+  save: (kind: 'user' | 'soul' | 'style', content: string, expectedVersion: number) =>
     request<UserFileData>(`/profile/files/${kind}`, { method: 'PUT', body: JSON.stringify({ content, expectedVersion }) }),
-  history: (kind: 'user' | 'soul') => request<{ history: UserFileVersion[] }>(`/profile/files/${kind}/history`),
-  revert: (kind: 'user' | 'soul', version: number) =>
+  history: (kind: 'user' | 'soul' | 'style') => request<{ history: UserFileVersion[] }>(`/profile/files/${kind}/history`),
+  revert: (kind: 'user' | 'soul' | 'style', version: number) =>
     request<UserFileData>(`/profile/files/${kind}/revert`, { method: 'POST', body: JSON.stringify({ version }) }),
 };
 
-export interface AdminFileUser { id: string; name: string; email: string; role: string; user_version: number; soul_version: number }
+export interface AdminFileUser { id: string; name: string; email: string; role: string; user_version: number; soul_version: number; style_version?: number }
 export const adminUserFiles = {
   users: () => request<{ users: AdminFileUser[] }>('/profile/admin/users'),
   files: (uid: string) => request<{ files: UserFileData[] }>(`/profile/admin/${uid}/files`),
-  history: (uid: string, kind: 'user' | 'soul') => request<{ history: UserFileVersion[] }>(`/profile/admin/${uid}/files/${kind}/history`),
-  version: (uid: string, kind: 'user' | 'soul', v: number) => request<{ version: number; content: string; updated_by: string | null; created_at: string }>(`/profile/admin/${uid}/files/${kind}/history/${v}`),
-  revert: (uid: string, kind: 'user' | 'soul', version: number) => request<UserFileData>(`/profile/admin/${uid}/files/${kind}/revert`, { method: 'POST', body: JSON.stringify({ version }) }),
+  history: (uid: string, kind: 'user' | 'soul' | 'style') => request<{ history: UserFileVersion[] }>(`/profile/admin/${uid}/files/${kind}/history`),
+  version: (uid: string, kind: 'user' | 'soul' | 'style', v: number) => request<{ version: number; content: string; updated_by: string | null; created_at: string }>(`/profile/admin/${uid}/files/${kind}/history/${v}`),
+  revert: (uid: string, kind: 'user' | 'soul' | 'style', version: number) => request<UserFileData>(`/profile/admin/${uid}/files/${kind}/revert`, { method: 'POST', body: JSON.stringify({ version }) }),
 };
 
 export interface AdminRequestData { id: string; user_id: string; user_name?: string; title: string; reason: string; command: string | null;
@@ -701,6 +929,26 @@ export const adminRequests = {
   approve: (id: string) => request<AdminRequestData>(`/requests/${id}/approve`, { method: 'POST', body: '{}' }),
   reject: (id: string) => request<AdminRequestData>(`/requests/${id}/reject`, { method: 'POST', body: '{}' }),
   done: (id: string, ok: boolean, result: string) => request<AdminRequestData>(`/requests/${id}/done`, { method: 'POST', body: JSON.stringify({ ok, result }) }),
+};
+
+// ── Error collector (Beheer > Fouten) ──
+export type AppErrorSource = 'backend' | 'connector' | 'frontend' | 'build' | 'agent' | 'test';
+export type AppErrorStatus = 'new' | 'known' | 'fixed' | 'ignored';
+export interface AppErrorData {
+  id: string; source: AppErrorSource; fingerprint: string; message: string; stack?: string | null; location: string | null;
+  context: Record<string, unknown>; count: number; first_seen: string; last_seen: string; status: AppErrorStatus;
+  fixed_at: string | null; delegation_id: string | null;
+}
+export const appErrorsApi = {
+  list: (p: { status?: string; source?: string; q?: string }) => {
+    const qs = new URLSearchParams(Object.entries(p).filter(([, v]) => v) as [string, string][]).toString();
+    return request<{ errors: AppErrorData[]; counts: Record<AppErrorStatus, number>; total: number }>(`/app-errors${qs ? `?${qs}` : ''}`);
+  },
+  get: (id: string) => request<{ error: AppErrorData }>(`/app-errors/${id}`),
+  fix: (id: string) => request<{ error: AppErrorData; delegationId: string; conversationId: string }>(`/app-errors/${id}/fix`, { method: 'POST', body: '{}' }),
+  resolve: (id: string) => request<{ error: AppErrorData }>(`/app-errors/${id}/resolve`, { method: 'POST', body: '{}' }),
+  ignore: (id: string) => request<{ error: AppErrorData }>(`/app-errors/${id}/ignore`, { method: 'POST', body: '{}' }),
+  reopen: (id: string) => request<{ error: AppErrorData }>(`/app-errors/${id}/reopen`, { method: 'POST', body: '{}' }),
 };
 
 // ── Proposals of Coach (Assistent > Taken): apply, reject, revert ──
@@ -723,4 +971,53 @@ export const googleMailApi = {
   status: () => request<GoogleMailStatus>('/admin/google-mail/status'),
   login: () => request<{ url: string }>('/admin/google-mail/login', { method: 'POST', body: '{}' }),
   test: () => request<{ sent: boolean; message: string }>('/admin/google-mail/test', { method: 'POST', body: '{}' }),
+};
+
+/** Outcome of backend-polled device-code logins (m365, gdap, outlook); shown by DeviceLoginCard. */
+/** Passwords of the wachtwoord card. The value only goes in; a GET returns label and status, never the value. */
+export const secretsApi = {
+  list: (convId: string) => request<{ secrets: { label: string; status: string; updated_at: string }[] }>(`/conversations/${convId}/secrets`, { cache: 'no-store' }),
+  get: (convId: string, label: string) => request<{ label: string; status: 'opgeslagen' | 'leeg' }>(`/conversations/${convId}/secrets/${encodeURIComponent(label)}`, { cache: 'no-store' }),
+  put: (convId: string, label: string, value: string) => request<{ label: string; status: string }>(`/conversations/${convId}/secrets/${encodeURIComponent(label)}`, { method: 'PUT', body: JSON.stringify({ value }) }),
+  remove: (convId: string, label: string) => request<{ label: string; status: string }>(`/conversations/${convId}/secrets/${encodeURIComponent(label)}`, { method: 'DELETE' }),
+  /** Owner only. The value comes back once and is not cached (no-store); do not keep it in long-lived state. */
+  reveal: (convId: string, label: string) => request<{ label: string; value: string }>(`/conversations/${convId}/secrets/${encodeURIComponent(label)}/reveal`, { method: 'POST', cache: 'no-store' }),
+};
+
+export const m365SessionApi = {
+  status: (convId: string) => request<{ connected: boolean; upn?: string; tenantId?: string; tenantName?: string | null; name?: string | null; pending?: { status: 'pending' | 'done' | 'error'; message: string | null; code: string; url: string; expiresAt: string } }>(`/m365session/${convId}`, { cache: 'no-store' }),
+  start: (convId: string) => request<{ code: string; url: string; expiresAt: string }>('/m365session/start', { method: 'POST', body: JSON.stringify({ conversationId: convId }) }),
+  logout: (convId: string) => request<{ ok: boolean }>(`/m365session/${convId}`, { method: 'DELETE' }),
+};
+
+export const deviceLoginApi = {
+  status: (code: string) => request<{ status: 'wacht' | 'ingelogd' | 'mislukt' | 'onbekend' }>(`/devicelogin/status?code=${encodeURIComponent(code)}`, { cache: 'no-store' }),
+};
+
+// ── Naar SharePoint (bijlage van de chat naar een SharePoint-map, eigen Microsoft 365-koppeling) ──
+export interface SpTenant { id: string; name: string }
+export const sharepointApi = {
+  tenants: () => request<{ tenants: Array<{ id: string; name: string; is_active: boolean; test_status?: string | null }> }>('/m365/tenants', { cache: 'no-store' })
+    .then((r) => r.tenants.filter((x) => x.is_active).map((x): SpTenant => ({ id: x.id, name: x.name }))),
+  sites: (c: string, q = '') => request<{ sites: Array<{ id: string; name: string }> }>(`/sharepoint/${c}/sites?q=${encodeURIComponent(q)}`),
+  drives: (c: string, siteId: string) => request<{ drives: Array<{ id: string; name: string }> }>(`/sharepoint/${c}/drives?siteId=${encodeURIComponent(siteId)}`),
+  folders: (c: string, driveId: string, itemId: string | null) =>
+    request<{ items: Array<{ id: string; name: string; childCount: number | null }> }>(`/sharepoint/${c}/folders?driveId=${encodeURIComponent(driveId)}${itemId ? `&itemId=${encodeURIComponent(itemId)}` : ''}`),
+  upload: (b: { connectorId: string; conversationId: string; attachmentId: string; driveId: string; itemId: string | null; name: string; conflict: 'fail' | 'replace' }) =>
+    request<{ jobId: string; total: number }>('/sharepoint/upload', { method: 'POST', body: JSON.stringify(b) }),
+  job: (id: string) => request<{ status: 'running' | 'done' | 'conflict' | 'error'; sent: number; total: number; item: { name: string; webUrl: string | null } | null; error: string | null }>(`/sharepoint/jobs/${id}`, { cache: 'no-store' }),
+};
+
+// ── Backlog voor wijzigingswensen (Beheer > Backlog; gewone gebruikers: eigen items) ──
+export type BacklogStatus = 'nieuw' | 'gepland' | 'bezig' | 'klaar' | 'afgewezen';
+export type BacklogPriority = 'laag' | 'normaal' | 'hoog';
+export interface BacklogItemData {
+  id: string; user_id: string; user_name?: string; agent: string | null; conversation_id: string | null; title: string; description: string;
+  status: BacklogStatus; priority: BacklogPriority; dev_note: string | null; changelog_ref: string | null; created_at: string; updated_at: string;
+}
+export const appBacklog = {
+  mine: () => request<{ items: BacklogItemData[] }>('/backlog/mine'),
+  all: (status = '', q = '') => request<{ items: BacklogItemData[] }>(`/backlog?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}`),
+  update: (id: string, patch: Partial<Pick<BacklogItemData, 'status' | 'priority' | 'dev_note' | 'changelog_ref'>>) =>
+    request<BacklogItemData>(`/backlog/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
 };

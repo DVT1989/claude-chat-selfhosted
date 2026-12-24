@@ -9,7 +9,7 @@ import { decrypt } from './crypto';
 
 export const GRIPP_TYPE = 'gripp';
 export const GRIPP_URL = 'https://api.gripp.com/public/api3.php';
-const TOKEN_TTL_SEC = 6 * 3600;
+const TOKEN_TTL_SEC = 24 * 3600;
 
 export async function testGripp(_config: Record<string, unknown>, credentials: Record<string, unknown>): Promise<{ ok: boolean; message: string }> {
   const token = String(credentials.token ?? '').trim();
@@ -42,7 +42,7 @@ export async function issueGrippToken(userId: string, connectorId: string): Prom
 }
 export async function grippForToken(token: string): Promise<{ userId: string; connectorId: string } | null> {
   if (!token || token.length < 20 || token.length > 100) return null;
-  const v = await redis.get(tokenKey(token));
+  const v = await redis.getex(tokenKey(token), "EX", TOKEN_TTL_SEC);
   if (!v) return null;
   try { return JSON.parse(v) as { userId: string; connectorId: string }; } catch { return null; }
 }

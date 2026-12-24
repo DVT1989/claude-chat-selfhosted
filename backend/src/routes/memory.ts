@@ -5,7 +5,7 @@ import { requireAuth, auditLog } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import * as mem from '../services/memory';
 import { getUserHomeDir } from '../services/claudeCode';
-import { listAccounts } from '../services/claudeAccounts';
+import { listAccounts, accountsOverview } from '../services/claudeAccounts';
 
 export const memoryRouter = Router();
 
@@ -33,8 +33,20 @@ claude.use(async (req: Request, _res: Response, next: NextFunction) => {
 const uid = (req: Request) => (req as Request & { memUser?: string }).memUser!;
 const brief = (m: mem.Memory) => ({ id: m.id, topic: m.topic, content: m.content, tags: m.tags || undefined, pinned: m.pinned || undefined });
 
+
+// Usage of the user's own Claude accounts (session and week percentage), so Claude can follow the 85%-rule. No e-mail addresses or tokens.
+claude.get('/usage', async (req, res, next) => {
+  try {
+    const list = await accountsOverview(uid(req), { swr: true });
+    res.json({ accounts: list.map((a, i) => ({ account: i + 1, plan: a.plan, active: a.active, limited: a.limited, usableAt: a.usableAt, needsReauth: a.needsReauth,
+      session: a.usage?.session ?? null, weekly: a.usage?.weekly ?? null, stale: a.usage?.stale || undefined })) });
+  } catch (err) { next(err); }
+});
+
 claude.get('/', async (req, res, next) => {
   try {
+    // ?core=1: the core (pinned + most used) and topics; fetched once per conversation instead of living in CLAUDE.md
+    if (req.query.core) { const c = await mem.memoryCore(uid(req)); res.json({ core: c.core.map((m) => ({ id: m.id, topic: m.topic, content: m.content, pinned: m.pinned || undefined })), topics: c.topics, total: c.total }); return; }
     const q = String(req.query.q ?? '');
     const topic = req.query.topic ? String(req.query.topic) : null;
     const limit = Math.min(Math.max(Number(req.query.limit) || 8, 1), 30);

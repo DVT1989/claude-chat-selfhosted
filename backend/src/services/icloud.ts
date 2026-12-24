@@ -23,7 +23,7 @@ export const IMAP_PROVIDERS = {
 } as const;
 export type ImapType = keyof typeof IMAP_PROVIDERS;
 const isImapType = (t: unknown): t is ImapType => typeof t === 'string' && t in IMAP_PROVIDERS;
-const TOKEN_TTL_SEC = 6 * 3600;
+const TOKEN_TTL_SEC = 24 * 3600;
 
 /** Allowed ports for an own server (keeps the connector from being used as a port scanner). */
 export const IMAP_PORTS = [993, 143];
@@ -154,7 +154,7 @@ export async function issueIcloudToken(userId: string, connectorId: string): Pro
 }
 export async function icloudForToken(token: string): Promise<{ userId: string; connectorId: string } | null> {
   if (!token || token.length < 20 || token.length > 100) return null;
-  const v = await redis.get(tokenKey(token));
+  const v = await redis.getex(tokenKey(token), "EX", TOKEN_TTL_SEC);
   if (!v) return null;
   try { return JSON.parse(v) as { userId: string; connectorId: string }; } catch { return null; }
 }
@@ -186,7 +186,7 @@ export class SendBlocked extends Error { constructor(public status: number, msg:
  * Send one plain-text mail for the owner of the connector. Requires the owner's switch (send_enabled) and stays within the daily limit.
  * Non-Gmail: the sent message is also APPENDed to the Sent folder (Gmail files it itself).
  */
-export async function sendMail(userId: string, connectorId: string, msg: { to: string; cc?: string; bcc?: string; subject: string; text: string; inReplyTo?: string }):
+export async function sendMail(userId: string, connectorId: string, msg: { to: string; cc?: string; bcc?: string; subject: string; text: string; inReplyTo?: string; attachments?: Array<{ filename: string; content: Buffer; contentType: string }> }):
   Promise<{ messageId: string; sentFolder: string | null; count: number; limit: number; from: string }> {
   const conn = await loadConn(userId, connectorId);
   if (conn.config.send_enabled !== true) throw new SendBlocked(403, `Versturen staat uit voor ${conn.name}. De eigenaar zet het aan onder Instellingen > E-mail (Versturen toestaan). Maak anders een concept met /draft.`);
@@ -205,7 +205,7 @@ export async function sendMail(userId: string, connectorId: string, msg: { to: s
     if (!fromAddr) throw new SendBlocked(400, 'Geen afzenderadres bekend: vul bij de koppeling het e-mailadres in');
     const fromName = String(conn.config.from_name ?? '').trim();
     const from = fromName ? `"${fromName.replace(/"/g, '')}" <${fromAddr}>` : fromAddr;
-    const mail = { from, to: msg.to, cc: msg.cc || undefined, bcc: msg.bcc || undefined, subject: msg.subject, text: msg.text, inReplyTo: msg.inReplyTo, references: msg.inReplyTo };
+    const mail = { from, to: msg.to, cc: msg.cc || undefined, bcc: msg.bcc || undefined, subject: msg.subject, text: msg.text, attachments: msg.attachments?.length ? msg.attachments : undefined, inReplyTo: msg.inReplyTo, references: msg.inReplyTo };
     // build the raw message once so the copy in Sent is byte-identical (bcc kept out of the stored copy)
     const raw = await new Promise<Buffer>((resolve, reject) => {
       new MailComposer({ ...mail, bcc: undefined }).compile().build((err, out) => (err ? reject(err) : resolve(out)));

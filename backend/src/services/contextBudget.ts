@@ -20,6 +20,9 @@ export const FIXED_RESERVE = 3000;
 /** Tokens left for lessons + memory core: the budget minus the fixed reserve, never below MIN_BUDGET. */
 export const variableBudget = (budget: number) => Math.max(MIN_BUDGET, budget - FIXED_RESERVE);
 
+/** Soft limit on the CLAUDE.md itself (tokens): only warns (log + trimmed), never cuts rules. */
+export const SOFT_LIMIT = { compact: 9000, full: 20000 };
+
 export const estimateTokens = (chars: number) => Math.ceil(chars / CHARS_PER_TOKEN);
 
 export async function ensureContextSchema(): Promise<void> {
@@ -40,6 +43,7 @@ export async function ensureContextSchema(): Promise<void> {
       budget INTEGER NOT NULL,
       trimmed TEXT[] NOT NULL DEFAULT '{}'
     )`);
+  await query('ALTER TABLE context_sizes ADD COLUMN IF NOT EXISTS claude_md_hash TEXT');
   await query('CREATE INDEX IF NOT EXISTS context_sizes_user_idx ON context_sizes (user_id, created_at DESC)');
 }
 
@@ -93,7 +97,7 @@ export function trimStep(cfg: LessonsCfg): string | null {
 
 export interface ContextSize {
   claudeMdChars: number; memoryChars: number; lessonsChars: number; globalMdChars: number;
-  skillsChars: number; skillsCount: number; agentsChars: number; budget: number; trimmed: string[];
+  skillsChars: number; skillsCount: number; agentsChars: number; budget: number; trimmed: string[]; claudeMdHash?: string;
 }
 
 /** Log one run's context size (table + one log line). Never throws. */
@@ -103,12 +107,22 @@ export async function recordContext(userId: string, conversationId: string | nul
     glob: estimateTokens(s.globalMdChars), sk: estimateTokens(s.skillsChars), ag: estimateTokens(s.agentsChars),
   };
   const total = t.md + t.glob + t.sk + t.ag;
+  try {
+    const r = await query<{ v: string | null }>(`SELECT preferences->'assistant'->>'instructions' AS v FROM users WHERE id = $1`, [userId]);
+    const variant = r.rows[0]?.v === 'full' ? 'full' : 'compact';
+    const limit = SOFT_LIMIT[variant];
+    if (t.md > limit) {
+      const msg = `CLAUDE.md ${t.md}t boven zachte limiet ${limit}t (${variant}); niets ingekort`;
+      s = { ...s, trimmed: [...s.trimmed, msg] };
+      console.warn(`[context] WAARSCHUWING ${userId.slice(0, 8)} ${msg}`);
+    }
+  } catch { /* the warning is optional */ }
   console.log(`[context] ${userId.slice(0, 8)} claude.md=${t.md}t (geheugen ${t.mem}t, lessen ${t.les}t) globaal=${t.glob}t skills=${t.sk}t/${s.skillsCount} agents=${t.ag}t totaal=${total}t budget=${s.budget}t${s.trimmed.length ? ` ingekort: ${s.trimmed.join('; ')}` : ''}`);
   try {
     await query(
-      `INSERT INTO context_sizes (user_id, conversation_id, claude_md_tokens, memory_tokens, lessons_tokens, global_md_tokens, skills_tokens, skills_count, agents_tokens, total_tokens, budget, trimmed)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-      [userId, conversationId, t.md, t.mem, t.les, t.glob, t.sk, s.skillsCount, t.ag, total, s.budget, s.trimmed]);
+      `INSERT INTO context_sizes (user_id, conversation_id, claude_md_tokens, memory_tokens, lessons_tokens, global_md_tokens, skills_tokens, skills_count, agents_tokens, total_tokens, budget, trimmed, claude_md_hash)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [userId, conversationId, t.md, t.mem, t.les, t.glob, t.sk, s.skillsCount, t.ag, total, s.budget, s.trimmed, s.claudeMdHash ?? null]);
     // keep the table small: the last 500 runs per user are plenty for the overview
     if (Math.random() < 0.05) {
       await query(`DELETE FROM context_sizes WHERE user_id = $1 AND id < (SELECT id FROM context_sizes WHERE user_id = $1 ORDER BY id DESC OFFSET 500 LIMIT 1)`, [userId]);

@@ -18,7 +18,7 @@ export const config = {
   corsOrigin: process.env.CORS_ORIGIN ?? '*',
   appUrl,
 
-  sessionMaxAgeMs: 7 * 24 * 60 * 60 * 1000,
+  sessionMaxAgeMs: 8 * 60 * 60 * 1000,
   workspaceRoot: process.env.WORKSPACE_ROOT ?? '/workspace',
   claudeHomesRoot: process.env.CLAUDE_HOMES_ROOT ?? '/claude-homes',
   // Project dir on the host; mounted at the same path in the backend (selfupdate, backups, admin chat)

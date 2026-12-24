@@ -8,9 +8,11 @@ import { listSharedSkills, sharedNamesOf, setSkillShared, setSkillShare } from '
 import { query } from '../db';
 import { listOwnSkills, prepareSkill, saveOwnSkill, deleteOwnSkill, MAX_SKILL_BYTES } from '../services/userSkills';
 import express from 'express';
+import { skillsClaudeRouter } from './skillsClaude';
 import { importFromGithub, importFromZip } from '../services/githubSkills';
 
 export const skillsRouter = Router();
+skillsRouter.use('/claude', skillsClaudeRouter);
 
 const MANIFEST = '/shared-skills/MANIFEST.json';
 

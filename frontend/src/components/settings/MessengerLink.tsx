@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { Toggle } from '@/components/settings/SettingRow';
 import { ConfirmInline } from '@/components/settings/ui';
+import { Opt } from '@/components/settings/BotShared';
 import { messenger, type MessengerStatus, type MessengerSettings } from '@/lib/api';
 
 type Channel = 'telegram' | 'whatsapp';
@@ -12,7 +13,8 @@ const key = (kind: 'claude' | 'relay' | 'mirror', c: Channel) =>
   `${kind}${c === 'telegram' ? 'Telegram' : 'Whatsapp'}` as BoolKey;
 
 /** Options for this channel together with the other one (Telegram and WhatsApp). */
-export default function MessengerLink({ channel }: { channel: Channel }) {
+/** `rows`: the same options as plain Opt rows (inside a card section) instead of their own card with a title. */
+export default function MessengerLink({ channel, rows: asRows }: { channel: Channel; rows?: boolean }) {
   const other: Channel = channel === 'telegram' ? 'whatsapp' : 'telegram';
   const [st, setSt] = useState<MessengerStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -55,6 +57,30 @@ export default function MessengerLink({ channel }: { channel: Channel }) {
   const disabled = (k: BoolKey) => busy || (k === 'contactsWhatsapp' && !st.settings.claudeWhatsapp);
 
   const claudeOn = st.settings.claudeWhatsapp;
+  if (asRows) {
+    return (
+      <div className="tg-list"><div className="tg-list-in">
+        {error && <p className="tg-hint" style={{ padding: 12, color: 'var(--bad)' }} role="alert">{error}</p>}
+        {rows.map((r) => {
+          const sensitive = r.k === 'contactsWhatsapp';
+          const blocked = sensitive && !claudeOn;
+          return (
+            <Opt key={r.k} checked={st.settings[r.k]} disabled={disabled(r.k)} label={r.title}
+              hint={blocked ? 'Eerst "Claude mag berichten sturen" aanzetten.' : r.hint}
+              onChange={(v) => { if (sensitive && v && !confirm('Claude mag dan naar elk nummer sturen, vanaf jouw account. Zeker?')) return; void toggle(r.k, v); }} />
+          );
+        })}
+        {channel === 'whatsapp' && st.settings.contactsWhatsapp && (
+          <div className="tg-opt">
+            <span><label className="tg-t block" htmlFor="ml-perhour">Verschillende ontvangers per uur</label><span className="tg-hint block">0 = onbeperkt. Telt alleen nieuwe ontvangers.</span></span>
+            <input id="ml-perhour" type="number" min={0} max={10000} step={1} inputMode="numeric" disabled={busy} className="tg-input" style={{ width: 88, textAlign: 'right' }}
+              value={perHour} onChange={(e) => setPerHour(e.target.value)} onBlur={savePerHour}
+              onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+          </div>
+        )}
+      </div></div>
+    );
+  }
   return (
     <div className="pf pf-sec mt-6">
       <h2>Samen met {LABEL[other]}</h2>

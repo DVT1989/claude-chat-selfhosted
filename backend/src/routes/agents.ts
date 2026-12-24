@@ -6,9 +6,10 @@ import { AppError } from '../middleware/errorHandler';
 import { SOUL_MAX } from '../services/agentCharacter';
 import { listAgents, agentView, setAgentSharing, setAgentConnectors, setSharedAgentActive, uniqueSlug, createAgent, assistPrompt, ASSIST_SYSTEM } from '../services/agents';
 import { runStructured } from '../services/claudeCode';
-import { startTraining, trainingStatus, setKnowledge, revertKnowledge } from '../services/agentTraining';
+import { startTraining, trainingStatus, setKnowledge, revertKnowledge, forceTraining } from '../services/agentTraining';
 import { userForMemoryToken } from '../services/memory';
-import { createDelegation, listDelegations, getDelegation, runTokenInfo, stopDelegation } from '../services/delegations';
+import { createDelegation, showCardAgain, listDelegations, getDelegation, runTokenInfo, stopDelegation, resolveOpenPoints } from '../services/delegations';
+import { kickResumes } from '../services/scheduler';
 
 export const agentsRouter = Router();
 
@@ -62,6 +63,9 @@ claude.post('/delegations/:id/message', async (req, res, next) => {
     const content = z.object({ content: z.string().trim().min(1).max(20_000) }).parse(req.body).content;
     const d = await getDelegation(userId, id);
     if (!d) throw new AppError(404, 'Werkplek niet gevonden');
+    // from a run of the parent chat (x-run-token): the card shows again under the current answer; without a token nothing changes
+    const run = await runTokenInfo(String(req.headers['x-run-token'] ?? ''));
+    if (run && run.userId === userId) await showCardAgain(userId, id, run.conversationId).catch((e) => console.error('[delegations] card again failed:', e));
     const { enqueueMessage } = await import('./stream');
     await enqueueMessage(d.conversationId, userId, content);
     await auditLog(userId, 'agent.delegate.message', 'delegation', id, '', { length: content.length });
@@ -139,6 +143,14 @@ async function stopHandler(userId: string, rawId: string): Promise<{ ok: true; d
 claude.post('/delegations/:id/stop', async (req, res, next) => {
   try { res.json(await stopHandler(cuid(req), String(req.params.id))); } catch (err) { next(err); }
 });
+/** Open points of a finished workplace are handled: Claude stops naming them in the parent. */
+claude.post('/delegations/:id/resolve', async (req, res, next) => {
+  try {
+    const id = String(req.params.id);
+    if (!/^[0-9a-f-]{36}$/i.test(id) || !(await resolveOpenPoints(cuid(req), id))) throw new AppError(404, 'Delegatie niet gevonden');
+    res.json({ ok: true, delegationId: id });
+  } catch (err) { next(err); }
+});
 
 agentsRouter.use(requireAuth);
 agentsRouter.post('/delegations/:delegationId/stop', async (req: Request, res: Response, next: NextFunction) => {
@@ -171,8 +183,9 @@ const agentSchema = z.object({
   description: z.string().trim().min(5).max(1000),
   prompt: z.string().trim().min(5).max(20000),
   model: z.string().regex(MODEL_RE).default('inherit'),
-  avatar: z.string().max(400_000).nullable().optional()
-    .refine((v) => v == null || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(v), 'Ongeldige afbeelding'),
+  avatar: z.string().max(2_900_000).nullable().optional()
+    .refine((v) => v == null || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/.test(v), 'Ongeldige afbeelding')
+    .refine((v) => v == null || v.length <= 400_000 || v.startsWith('data:image/gif;'), 'Afbeelding te groot (GIF max 2 MB)'),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#6366f1'),
   is_active: z.boolean().default(true),
   account_slots: z.array(z.number().int().min(0).max(20)).max(20).nullable().optional(),
@@ -180,6 +193,7 @@ const agentSchema = z.object({
   character: z.string().trim().max(SOUL_MAX).nullable().optional(), // old name of soul
   tone: z.string().trim().max(80).nullable().optional(),
   emotion: z.string().trim().max(80).nullable().optional(),
+  starters: z.array(z.string().trim().min(1).max(120)).max(3).nullable().optional(),
 });
 
 agentsRouter.get('/', async (req: Request, res: Response, next: NextFunction) => {
@@ -257,12 +271,13 @@ agentsRouter.put('/:id', async (req: Request, res: Response, next: NextFunction)
     if (!cur.rows[0]) throw new AppError(404, 'Agent niet gevonden');
     const slug = cur.rows[0].name === b.name ? cur.rows[0].slug : await uniqueSlug(userId, b.name, id);
     await query(
-      `UPDATE agents SET name=$1, slug=$2, description=$3, prompt=$4, model=$5, avatar=$6, color=$7, is_active=$8, account_slots=$11, soul=$12, tone=$13, emotion=$14, updated_at=now()
+      `UPDATE agents SET name=$1, slug=$2, description=$3, prompt=$4, model=$5, avatar=$6, color=$7, is_active=$8, account_slots=$11, soul=$12, tone=$13, emotion=$14, starters=$15, updated_at=now()
        WHERE id = $9 AND user_id = $10`,
       [b.name, slug, b.description, b.prompt, b.model, b.avatar ?? null, b.color, b.is_active, id, userId,
        b.account_slots?.length ? [...new Set(b.account_slots)].sort((x, y) => x - y) : null,
-       (b.soul ?? b.character)?.trim() || null, b.tone?.trim() || null, b.emotion?.trim() || null]);
+       (b.soul ?? b.character)?.trim() || null, b.tone?.trim() || null, b.emotion?.trim() || null, b.starters?.length ? b.starters : null]);
     await auditLog(userId, 'agent.update', 'agent', id, req.ip ?? '', { name: b.name });
+    kickResumes(userId, 'accounts van agent gewijzigd');
     res.json({ agents: agentView(userId, await listAgents(userId)) });
   } catch (err) { next(err); }
 });
@@ -284,6 +299,16 @@ agentsRouter.post('/:id/train', async (req: Request, res: Response, next: NextFu
     await startTraining(userId, id);
     await auditLog(userId, 'agent.train', 'agent', id, req.ip ?? '', {});
     res.status(202).json(await trainingStatus(userId, id));
+  } catch (err) { next(err); }
+});
+
+// "Toch doorgaan": let a training that waits at 80% of the session continue (up to 97%)
+agentsRouter.post('/:id/train/force', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = req.user!.userId, id = String(req.params.id);
+    await forceTraining(userId, id);
+    await auditLog(userId, 'agent.train.force', 'agent', id, req.ip ?? '', {});
+    res.json(await trainingStatus(userId, id));
   } catch (err) { next(err); }
 });
 

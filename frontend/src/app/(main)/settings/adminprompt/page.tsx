@@ -4,12 +4,10 @@ import DeployButton from '@/components/deploy/DeployButton';
 import PushBell from '@/components/chat/PushBell';
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import Link from 'next/link';
+import { createPortal } from 'react-dom';
 import { useTranslations } from '@/lib/i18n';
-import { NavIcons } from '@/components/navItems';
 import { useAuthStore } from '@/lib/store';
 import ChatWindow from '@/components/chat/ChatWindow';
-import MobileTopBar from '@/components/MobileTopBar';
 import type { Message } from '@/types';
 
 /** The admin system conversation in the same chat window as any other conversation. */
@@ -17,6 +15,9 @@ export default function AdminPromptPage() {
   const router = useRouter();
   const n = useTranslations('nav');
   const user = useAuthStore((s) => s.user);
+  // the layout's phone top bar has an empty slot for this page's actions
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => { setSlot(document.getElementById('admin-bar-right')); }, []);
   const [conv, setConv] = useState<{ id: string; messages: Message[] } | null>(null);
   const [armed, setArmed] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -104,16 +105,9 @@ export default function AdminPromptPage() {
 
   // Fills the settings pane (phones: viewport minus the tab bar; the top bar clears the status bar)
   return (
-    <div className="-mx-4 md:-mx-10 -my-6 md:-my-8 h-[calc(var(--app-h,100dvh)-var(--tabbar-h))] md:h-dvh flex flex-col">
-      <MobileTopBar title={n('adminChat')} back={{ href: '/settings/beheer', label: n('backToAdmin') }} right={<><DeployButton gap={4} />{conv && <PushBell conversationId={conv.id} />}{resetBtn}</>} />
+    <div className="flex-1 min-h-0 flex flex-col">
+      {slot && createPortal(<><DeployButton gap={4} />{conv && <PushBell conversationId={conv.id} />}{resetBtn}</>, slot)}
       {error && <div className="mx-6 mt-3 bg-red-500/10 border border-red-500/30 rounded-lg px-4 py-2 text-red-400 text-xs">{error}</div>}
-      <div className="hidden md:block px-6 pt-4 md:pr-[calc(1.5rem+var(--sbw,0px))]">
-        <div className="w-full max-w-[1000px] mx-auto">
-          <Link href="/settings/beheer" className="settings-back !inline-flex !m-0">
-            {NavIcons.back('w-4 h-4')}<span>{n('adminTools')}</span>
-          </Link>
-        </div>
-      </div>
       {conv && (
         <div className="flex-1 min-h-0">
           <ChatWindow
@@ -122,7 +116,8 @@ export default function AdminPromptPage() {
             initialMessages={conv.messages}
             titleOverride={n('adminChat')}
             headerExtra={resetBtn}
-            headerLead={<DeployButton gap={12} />}
+            headerLead={<DeployButton gap={4} />}
+            headSlotId="admin-head-actions"
           />
         </div>
       )}

@@ -7,8 +7,10 @@ import clsx from 'clsx';
 import { AgentAvatar, setAgentsCache } from '@/components/chat/AgentBubble';
 import AgentWizard from '@/components/agents/AgentWizard';
 import CharacterFields from '@/components/agents/CharacterFields';
+import { useAgentChat } from '@/components/chat/AgentChat';
 import ClaudeLogo from '@/components/ClaudeLogo';
 import { M365LevelSeg, type M365Level } from '@/components/M365Level';
+import { gifAvatar } from '@/lib/avatarFile';
 
 const field = 'w-full px-3.5 py-2.5 rounded-control bg-(--input) border border-(--border) text-(--text) text-sm placeholder-(--muted) outline-none focus:border-(--accent) transition-colors';
 const COLORS = ['#6366f1', '#a855f7', '#ec4899', '#ef4444', '#f97316', '#eab308', '#22c55e', '#14b8a6', '#0ea5e9', '#64748b'];
@@ -17,6 +19,8 @@ const EMPTY: AgentInput = { name: '', description: '', prompt: '', model: 'inher
 
 /** Photo → square 256px JPEG data URL, small enough to store with the agent. */
 function toAvatar(file: File): Promise<string> {
+  const gif = gifAvatar(file);
+  if (gif) return gif;
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
@@ -66,7 +70,7 @@ function AccountPicker({ slots, accounts, onChange }: { slots: number[] | null |
     onChange(n.length ? n : null);
   };
   const seg = (on: boolean) => clsx('flex-1 px-3 py-1.5 rounded-lg text-sm transition-colors duration-200',
-    on ? 'bg-(--accent-strong) text-white shadow-sm' : 'text-(--muted) hover:text-(--text)');
+    on ? 'sel-on shadow-sm' : 'text-(--muted) hover:text-(--text)');
   // one linked account: nothing to choose, one line
   if (accounts.length === 1) {
     const x = accounts[0];
@@ -204,6 +208,17 @@ function AgentForm({ initial, modelOptions, accounts, onSave, onCancel, onDelete
     <fieldset disabled={readOnly} className={clsx('min-w-0', readOnly && 'ak-ro')}>
       <CharacterFields value={a} onChange={(p) => set(p)} readOnly={readOnly} context={{ name: a.name, description: a.description, prompt: a.prompt }}
         intro="Karakter: hoe klinkt deze agent? De ziel staat los van de taakprompt. Alles is optioneel." />
+      <div className="mt-4">
+        <p className="text-sm font-medium text-(--text)">Gespreksstarters</p>
+        <p className="text-xs text-(--muted) mb-2">Maximaal drie voorbeeldvragen voor de lege chat met deze agent. Leeg laten voor standaardvoorbeelden.</p>
+        <div className="flex flex-col gap-2">
+          {[0, 1, 2].map((n) => (
+            <input key={n} type="text" maxLength={120} value={a.starters?.[n] ?? ''} aria-label={`Voorbeeldvraag ${n + 1}`} placeholder={`Voorbeeldvraag ${n + 1}`}
+              onChange={(e) => { const arr = [0, 1, 2].map((k) => (k === n ? e.target.value : a.starters?.[k] ?? '')); set({ starters: arr.some((s) => s.trim()) ? arr : null }); }}
+              className="w-full h-10 px-3 rounded-xl text-sm bg-(--input) text-(--text) placeholder:text-(--muted) border border-(--card-border) focus:outline-none focus:border-(--accent)" />
+          ))}
+        </div>
+      </div>
     </fieldset>
   );
   const access = (
@@ -296,7 +311,14 @@ function TrainTab({ agent, onDone }: { agent: AgentDef; onDone: () => void }) {
       {running && (
         <div className="tr-line space-y-1.5 py-3 border-b border-(--border)" role="status">
           <div className="tr-track"><div className={clsx('tr-fill', (!t?.total || t?.state === 'wachten') && 'is-idle')} style={{ width: `${Math.max(pct, 4)}%` }} /></div>
-          <p className="text-xs text-(--muted)">Trainen: {label}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs text-(--muted)">Trainen: {label}</p>
+            {t?.state === 'wachten' && !t.force && t.waiting?.startsWith('sessie boven 80%') && (
+              <button type="button" disabled={busy} onClick={() => act(() => agentsApi.trainForce(agent.id))}
+                title="Gaat door boven 80% van je sessie, tot 97%; chats kunnen daarna sneller hun limiet raken"
+                className={btnLine}>Toch doorgaan</button>
+            )}
+          </div>
         </div>
       )}
       {t?.state === 'fout' && !running && <p className="tr-line text-xs text-(--bad) py-2">Training mislukt: {t.error}</p>}
@@ -333,6 +355,7 @@ const CONN_TYPES: Record<string, { label: string; icon: React.ReactNode }> = {
   ssh: { label: 'SSH', icon: <><path d="m5 8 4 4-4 4" /><path d="M12 17h7" /><rect x="2" y="3" width="20" height="18" rx="2.5" /></> },
   focustrack: { label: 'Focustrack', icon: <><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 1.5M9 2h6" /></> },
   m365app: { label: 'Microsoft 365 (mailbox)', icon: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></> },
+  agenthub: { label: 'AgentHub', icon: <><path d="M4 7l8-4 8 4-8 4z" /><path d="M4 12l8 4 8-4" /><path d="M4 17l8 4 8-4" /></> },
   icloud: { label: 'iCloud', icon: <path d="M7 18a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.4 1.6A3.7 3.7 0 0 1 17.5 18z" /> },
   gmail: { label: 'Gmail', icon: <><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="m3.5 7 8.5 6.5 8.5-6.5" /></> },
   imap: { label: 'Eigen mailserver', icon: <><rect x="4" y="4" width="16" height="7" rx="1.8" /><rect x="4" y="13" width="16" height="7" rx="1.8" /></> },
@@ -481,7 +504,7 @@ function ShareTab({ agent, accounts, onEditAccount, onChange }: { agent: AgentDe
     : chosen.length === 1 ? `Account ${chosen[0].slot + 1}${chosen[0].email ? ` (${chosen[0].email})` : ''}` : slotsLabel(agent.account_slots);
   const radio = (on: boolean) => clsx('rounded-xl border transition-colors duration-200', on ? 'border-(--accent) bg-(--accent)/10' : 'border-(--border) bg-(--bg) hover:border-(--accent)/50');
   const seg = (on: boolean) => clsx('px-3 py-1.5 rounded-lg text-sm whitespace-nowrap transition-colors duration-200 disabled:opacity-60',
-    on ? 'bg-(--accent-strong) text-white shadow-sm' : 'text-(--muted) hover:text-(--text)');
+    on ? 'sel-on shadow-sm' : 'text-(--muted) hover:text-(--text)');
 
   return (
     <div>
@@ -597,6 +620,7 @@ function AgentCard({ a, i, open, onToggle, accounts, limited, modelOptions, toIn
   const vis = a.visibility ?? 'private';
   const nShare = (a.share_users?.length ?? 0) + (a.share_groups?.length ?? 0);
   const shareText = vis === 'all' ? 'Gedeeld met iedereen' : vis === 'selected' ? `Gedeeld met ${nShare}` : null;
+  const startChat = useAgentChat();
   const full = allFull(a.account_slots, accounts);
   const nConn = Math.max(a.connector_ids?.length ?? 0, limited.length);
   const chip = 'inline-flex items-center gap-1 text-xs leading-[1.4] px-2 py-0.5 rounded-full bg-[color-mix(in_srgb,var(--text)_8%,transparent)] text-(--muted)';
@@ -624,6 +648,8 @@ function AgentCard({ a, i, open, onToggle, accounts, limited, modelOptions, toIn
             {nConn > 0 && <span className={chip}>Connectoren {nConn}</span>}
           </div>
         </div>
+        {a.is_active && <button type="button" onClick={() => void startChat(a)} aria-label={`Chat met ${a.name}`} title={`Chat met ${a.name}`}
+          className="h-10 px-3 rounded-full text-sm font-medium text-(--accent-text) bg-(--accent)/12 hover:bg-(--accent)/20 transition-colors">Chat</button>}
         <button type="button" onClick={onToggle} aria-expanded={open} aria-label="Bewerken" className={clsx('icon-btn ak-pen', open && 'is-on')}>{penIcon}</button>
       </div>
       <div className={clsx('ll-fold', !open && 'is-shut')}>
@@ -724,7 +750,7 @@ export default function AgentsPage() {
     modelsApi.list().then((r) => setModelOptions(r.models.filter((m) => m.id !== 'opusplan').map((m) => ({ id: m.id, label: m.label })))).catch(() => {});
   }, []);
 
-  const toInput = (a: AgentDef): AgentInput => ({ name: a.name, description: a.description, prompt: a.prompt, model: a.model, avatar: a.avatar, color: a.color, is_active: a.is_active, account_slots: a.account_slots ?? null, soul: a.soul ?? a.character ?? null, tone: a.tone ?? null, emotion: a.emotion ?? null });
+  const toInput = (a: AgentDef): AgentInput => ({ name: a.name, description: a.description, prompt: a.prompt, model: a.model, avatar: a.avatar, color: a.color, is_active: a.is_active, account_slots: a.account_slots ?? null, soul: a.soul ?? a.character ?? null, tone: a.tone ?? null, emotion: a.emotion ?? null, starters: a.starters ?? null });
 
   return (
     <div className="space-y-6">

@@ -58,3 +58,7 @@ signing/
 # Runtime-status van selfupdate/doctor
 last-good.json
 last-good.prev.json
+
+# Collabora fonts (licensed, large)
+/collabora-fonts/
+nginx/preview.conf

@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { createPortal } from 'react-dom';
 import clsx from 'clsx';
 import { conversations as convApi, delegationsApi, type DelegationStatus, type DelegationView } from '@/lib/api';
@@ -45,6 +46,21 @@ function useDelegation(ev: DelegationEvent): [DelegationView | null, () => void]
     document.addEventListener('visibilitychange', onVisible);
     return () => { if (timer) clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); };
   }, [ev.delegationId, status, bump]);
+  // a done workplace that runs again (steered, asked by another agent): the card stops polling once done,
+  // so the SSE message of its conversation wakes it up (now and once more after the run has claimed 'running')
+  const convId = d?.conversationId ?? ev.conversationId;
+  useEffect(() => {
+    if (!convId) return;
+    let t: ReturnType<typeof setTimeout> | null = null;
+    const on = (e: Event) => {
+      if ((e as CustomEvent<{ conversationId?: string }>).detail?.conversationId !== convId) return;
+      refresh();
+      if (t) clearTimeout(t);
+      t = setTimeout(refresh, 2000);
+    };
+    window.addEventListener('cc:conv-update', on);
+    return () => { window.removeEventListener('cc:conv-update', on); if (t) clearTimeout(t); };
+  }, [convId, refresh]);
   return [d, refresh];
 }
 
@@ -264,16 +280,17 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
   const [queued, setQueued] = useState(0);
   const rowRef = useRef<HTMLDivElement>(null);
   // a push for this delegation (?delegation=<id>): open the card and bring it into view, once
+  const wantedDeleg = useSearchParams().get('delegation');
   useEffect(() => {
     const u = new URL(window.location.href);
-    if (u.searchParams.get('delegation') !== ev.delegationId) return;
+    if (wantedDeleg !== ev.delegationId || u.searchParams.get('delegation') !== ev.delegationId) return;
     setOpen(true);
     u.searchParams.delete('delegation');
     window.history.replaceState(window.history.state, '', u.pathname + u.search + u.hash);
     // after the chat has landed at the bottom
     const t = setTimeout(() => rowRef.current?.scrollIntoView({ block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }), 500);
     return () => clearTimeout(t);
-  }, [ev.delegationId]);
+  }, [ev.delegationId, wantedDeleg]);
   const a = findAgent(agents, d?.agent.id ?? ev.agentId ?? undefined, d?.agent.name ?? ev.agentName);
   const name = a?.name ?? d?.agent.name ?? ev.agentName ?? 'Agent';
   const color = a?.color ?? d?.agent.color ?? '#6366f1';
@@ -368,7 +385,7 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
   return (
     <div ref={rowRef} className="ag-row msg-in flex justify-start items-start gap-2 px-4 md:px-6 py-1.5" style={{ '--ag': color } as React.CSSProperties}>
       <AgentAvatar name={name} avatar={a?.avatar} color={color} className="w-8 h-8 text-xs mt-0.5 relative z-[1]" />
-      <div className={clsx('dg-card min-w-0 w-full max-w-[85%] md:max-w-[75%]', `is-${status}`, open && 'is-watching')}
+      <div className={clsx('dg-card min-w-0 w-full max-w-[calc(92%-40px)] md:max-w-[calc(80%-40px)]', `is-${status}`, open && 'is-watching')}
         role="group" aria-label={`${team ? team.map((m) => m.name).join(' en ') : name}: ${title}, ${LABEL[status]}${actor ? `, ${actor.name} is bezig` : ''}`}>
         <AgentGlow colors={running ? glowMembers.map((m) => glowColor(m.color)) : []} />
         {/* the header opens the workplace inside the chat (a bottom sheet on a phone) */}

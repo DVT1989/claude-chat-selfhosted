@@ -35,11 +35,27 @@ export function finalReplyText(content: string): string {
       }
     } catch { /* plain markdown after all */ }
   }
+  text = choiceToText(text);
   const hadCode = /```/.test(text);
   text = text.replace(/```[\s\S]*?(```|$)/g, '').replace(/\n{3,}/g, '\n\n').trim();
   if (!text) return hadCode ? 'Klaar. Het stuk code staat in de web-app, dat leest daar een stuk prettiger.' : '(geen antwoord)';
   if (hadCode) text += '\n\n(De code staat in de web-app.)';
   return text;
+}
+
+/**
+ * A ```keuze block (the web chat shows it as a card) becomes a numbered list on the phone;
+ * the user answers with the number. Only the options are kept, not the other settings of the block.
+ */
+export function choiceToText(text: string): string {
+  return text.replace(/```keuze\s*\n([\s\S]*?)```/g, (_m, body: string) => {
+    const lines = String(body).split('\n').map((l) => l.trim()).filter(Boolean);
+    const title = lines.find((l) => /^titel:/i.test(l))?.replace(/^titel:\s*/i, '');
+    const opts = lines.map((l) => /^(\d+)\*?\s*\|\s*([^|]*?)\s*(?:\|\s*(.*))?$/.exec(l)).filter((m): m is RegExpExecArray => !!m)
+      .map((m) => `${m[1]}. ${m[2]}${m[3] ? ` (${m[3].trim()})` : ''}`);
+    if (!opts.length) return '';
+    return `${title ? title + '\n' : ''}${opts.join('\n')}\n\nAntwoord met het nummer.`;
+  });
 }
 
 const THINKING = [
@@ -67,6 +83,7 @@ export function messengerPrompt(channel: Channel, name: string | null): string {
     'Toon: vriendelijk, luchtig en respectvol. Een droge grap of knipoog mag af en toe, maar niet flauw en niet in elk bericht. Soms kort en to the point, soms wat losser: wat bij de vraag past.',
     'Vorm: gewone zinnen in korte alinea\'s. Geen kopjes, geen tabellen, geen codeblokken en geen commando\'s, tenzij er expliciet om gevraagd wordt. Vertel in gewone taal wat je gevonden of gedaan hebt en wat de volgende stap is.',
     `${who} ziet alleen je eindantwoord, niet je tussenstappen of tool-uitvoer; zet dus alles wat telt in dat eindantwoord.`,
+    'Uitzondering op "geen codeblokken": laat je het kiezen uit twee of meer opties (bijvoorbeeld welk WhatsApp-nummer of welke Telegram-bot), schrijf dan een ```keuze-blok met `titel:`, `modus: een` en per optie `nr | label | hint`; het wordt hier als genummerde lijst getoond en de gebruiker antwoordt met het nummer. Is er maar één optie, kies die dan zonder te vragen.',
     'Deze chatstijl gaat voor eventuele beknopte of "caveman"-stijlinstructies elders.',
   ].join('\n');
 }

@@ -11,6 +11,7 @@ import { createBot, BotDeps, Link, COMMANDS } from './bot';
 import * as tg from './api';
 import { htmlToPlain } from './format';
 import * as messenger from '../messenger';
+import { reportError } from '../appErrors';
 
 const POLL_TIMEOUT_SEC = 50;
 /** Default identity for the admin; everyone else picks their own name, or stays neutral. */
@@ -123,6 +124,7 @@ export async function waitForReply(assistantMsgId: string, pollMs = REPLY_POLL_M
 
 export function depsFor(token: string, channel: Channel = 'telegram'): BotDeps {
   return {
+    ownOff: async (userId) => (await import('../whatsapp/own')).ownOff(userId, undefined, `chat:${channel}`),
     send: async (chatId, text, html) => {
       try {
         await tg.sendMessage(token, chatId, text, html);
@@ -212,7 +214,7 @@ function startPoller(userId: string, token: string, chatId: number | null, activ
             } else await tg.answerCallback(token, cq.id, '').catch(() => undefined);
             continue;
           }
-          await bot.handleUpdate(link, u).catch((e) => console.error('[telegram] update failed:', e));
+          await bot.handleUpdate(link, u).catch((e) => { console.error('[telegram] update failed:', e); void reportError('connector', e, { where: 'telegram.update', connector: 'telegram' }); });
         }
       } catch (err) {
         if (ctl.signal.aborted) break;
@@ -230,7 +232,7 @@ function startPoller(userId: string, token: string, chatId: number | null, activ
     }
   };
   // never let a rejected loop (e.g. a database hiccup in setStatus) become an unhandled rejection
-  const done = loop().catch((err) => console.error('[telegram] poller crashed:', err));
+  const done = loop().catch((err) => { console.error('[telegram] poller crashed:', err); void reportError('connector', err, { where: 'telegram.poller', connector: 'telegram' }); });
   return { stop: () => ctl.abort(), done };
 }
 
@@ -270,6 +272,7 @@ export async function startTelegram(): Promise<void> {
     if (r.rows.length) console.log(`✓ Telegram: ${r.rows.length} bot(s) gestart`);
   } catch (err) {
     console.error('✗ Telegram start failed:', err);
+    void reportError('connector', err, { where: 'telegram.start', connector: 'telegram' });
   }
 }
 

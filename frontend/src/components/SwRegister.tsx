@@ -2,6 +2,7 @@
 
 import { useEffect } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { useChatStore } from '@/lib/store';
 
 export default function SwRegister() {
   const router = useRouter();
@@ -30,6 +31,38 @@ export default function SwRegister() {
     return () => { clearTimeout(retry); document.removeEventListener('visibilitychange', check); window.removeEventListener('focus', check); };
   }, [router, pathname]);
 
+  // App badge = total of unread conversations (server state, also without push). Notifications of conversations
+  // that are read are closed (tag conv-<id>); the badge itself is never simply cleared.
+  const unreadTotal = useChatStore((s) => s.unreadTotal);
+  const unreadReady = useChatStore((s) => s.unreadReady);
+  const conversations = useChatStore((s) => s.conversations);
+  useEffect(() => {
+    if (!unreadReady) return;
+    const apply = async () => {
+      if (window.location.pathname.startsWith('/login')) return;
+      try {
+        if (unreadTotal > 0 && 'setAppBadge' in navigator) await navigator.setAppBadge(unreadTotal);
+        else if ('clearAppBadge' in navigator) await navigator.clearAppBadge();
+      } catch { /* best effort */ }
+    };
+    void apply();
+    document.addEventListener('visibilitychange', apply);
+    return () => document.removeEventListener('visibilitychange', apply);
+  }, [unreadTotal, unreadReady]);
+  useEffect(() => {
+    if (!unreadReady || !('serviceWorker' in navigator)) return;
+    (async () => {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        const open = new Map(conversations.map((c) => [c.id, !!c.is_unread]));
+        (await reg?.getNotifications())?.forEach((n) => {
+          const id = n.tag?.startsWith('conv-') ? n.tag.slice(5) : null;
+          if (id && open.get(id) === false) n.close();
+        });
+      } catch { /* best effort */ }
+    })();
+  }, [conversations, unreadReady]);
+
   // Notification click: the service worker asks the open window to switch to the conversation
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return;
@@ -57,11 +90,11 @@ export default function SwRegister() {
       .register('/sw.js', { scope: '/' })
       .then((registration) => {
         // Check for SW updates every 15 minutes
-        setInterval(() => registration.update(), 15 * 60 * 1000);
+        setInterval(() => { registration.update().catch(() => { /* network hiccup, retried next time */ }); }, 15 * 60 * 1000);
 
         // Also check when the user returns to the tab after being away
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') registration.update();
+          if (document.visibilityState === 'visible') registration.update().catch(() => { /* idem */ });
         });
       })
       .catch(() => { /* SW is enhancement-only */ });

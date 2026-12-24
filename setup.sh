@@ -403,6 +403,7 @@ if [ "$SELINUX" != off ]; then envset BIND_RO "ro,z"; envset BIND_RW "z"; fi
 
 # Always generated (no questions)
 envset WATCHDOG_KEY "$(rnd 32)"
+envset FILES_KEY "$(rnd 32)"
 if [ -z "$(envget WATCHDOG_PIN)" ]; then PIN_NEW=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ' | awk '{printf "%06d", $1 % 1000000}'); envset WATCHDOG_PIN "$PIN_NEW"; fi
 if [ -z "$(envget VAPID_PUBLIC_KEY)" ] || [ -z "$(envget VAPID_PRIVATE_KEY)" ]; then
   VK=$(vapid_keys)

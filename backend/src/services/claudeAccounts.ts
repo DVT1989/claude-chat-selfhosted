@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'fs';
+import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { getUserHomeDir, getValidAccessToken } from './claudeCode';
 import { chownRun } from './runUsers';
@@ -52,6 +52,20 @@ export function activePool<T extends { slot: number }>(accounts: T[], sw: Accoun
   const taking = accounts.filter((a) => !sw.excluded.includes(a.slot));
   const pool = taking.length ? taking : accounts;
   return sw.auto ? pool : pool.slice(0, 1);
+}
+
+/**
+ * Pure (tested): the slots an agent limited to certain accounts may use. An excluded (switched off) account
+ * is off for agents too; when none of its linked slots is left, the user's own pool counts (null = no limit).
+ */
+export function agentSlots<T extends { slot: number }>(allowed: number[] | null, accounts: T[], sw: AccountSwitch): number[] | null {
+  if (!allowed?.length) return null;
+  const linked = accounts.filter((a) => allowed.includes(a.slot));
+  if (!linked.length) return null;
+  const left = linked.filter((a) => !sw.excluded.includes(a.slot));
+  if (left.length) return left.map((a) => a.slot);
+  const pool = activePool(accounts, sw);
+  return pool.length < accounts.length ? pool.map((a) => a.slot) : null;
 }
 
 /** Pure (tested): accounts in the chosen order; slots not in the order follow, by slot. */
@@ -231,6 +245,25 @@ export function markLimited(dir: string, resetAt: string | null): void {
   usageReader.invalidate(dir);
 }
 
+/** A run on this account succeeded: any limit lock on it is wrong, so it is lifted. */
+export function clearLimited(dir: string): void {
+  if (!limitedUntil.has(dir) && !limitedAt.has(dir)) return;
+  limitedUntil.delete(dir);
+  limitedAt.delete(dir);
+  usageReader.invalidate(dir);
+}
+
+/** Something changed in the accounts of this user (added, linked, switched, extra usage): forget all limit locks, so the next run just tries. */
+export function clearLimitsForUser(userId: string): void {
+  for (const a of listAccounts(userId)) clearLimited(a.dir);
+}
+
+/** Slots of the accounts in use that can take a message now (not locked, under SWITCH_AT). */
+export async function roomSlots(userId: string): Promise<number[]> {
+  const list = (await accountsOverview(userId)).filter((a) => a.inUse);
+  return list.filter((a) => !a.limited && load(a.usage) < SWITCH_AT).map((a) => a.slot);
+}
+
 /** How long a lock holds regardless of what the usage API says (it can lag right after the hit). */
 export const LOCK_MIN_MS = 2 * 60_000;
 
@@ -291,6 +324,8 @@ export interface PickedAccount {
 export async function pickAccount(userId: string, allowed: number[] | null = null): Promise<PickedAccount> {
   const home = getUserHomeDir(userId);
   const { accounts: all, sw } = await orderedAccounts(userId);
+  // an agent limit without the switched-off (excluded) accounts; nothing left = the user's own choice below
+  allowed = agentSlots(allowed, all, sw);
   // no agent limit: the user's own choice (automatic switching over the list, or only position 1)
   if (!allowed?.length) {
     const pool = activePool(all, sw);
@@ -298,7 +333,10 @@ export async function pickAccount(userId: string, allowed: number[] | null = nul
   }
   // an agent limited to certain accounts (agents.account_slots); none of them linked any more = all
   const only = allowed?.length ? all.filter((a) => allowed.includes(a.slot)) : [];
-  const accounts = only.length ? only : all;
+  const candidates = only.length ? only : all;
+  // an account whose login expired cannot take a run: skip it while another one works
+  const working = candidates.filter((a) => !needsReauth(a.dir));
+  const accounts = working.length ? working : candidates;
   if (accounts.length === 1) {
     // the one linked account, whatever its slot (slot 0 may have been unlinked)
     return { slot: accounts[0].slot, dir: accounts[0].dir, token: await getValidAccessToken(accounts[0].dir, { forRun: true }), switched: null };
@@ -342,7 +380,24 @@ export function usableAt(usage: AnthropicUsage | null, limitedUntil: number, now
   return at;
 }
 
-export interface AccountOverview { slot: number; email: string | null; plan: string | null; usage: AnthropicUsage | null; limited: boolean; active: boolean; usableAt: string | null; /** part of the user's chat choice */ inUse: boolean }
+/**
+ * The refresh token of an account was refused (invalid_grant: expired or revoked): only a new login helps.
+ * Kept as a marker file in the account dir so it survives a restart; cleared by a successful refresh or login.
+ */
+const REAUTH_MARK = '.needs-reauth';
+export function needsReauth(dir: string): boolean { return existsSync(join(dir, REAUTH_MARK)); }
+export function markNeedsReauth(dir: string): void {
+  try { if (!needsReauth(dir)) { const f = join(dir, REAUTH_MARK); writeFileSync(f, new Date().toISOString(), { mode: 0o600 }); chownRun(f); } } catch { /* optional */ }
+}
+export function clearNeedsReauth(dir: string): void {
+  try { rmSync(join(dir, REAUTH_MARK), { force: true }); } catch { /* optional */ }
+}
+
+/** Accounts are linked but none of them has a usable login: only the user can fix that (link again). */
+export function allLoginsExpired(accounts: Array<{ dir: string }>): boolean { return accounts.length > 0 && accounts.every((a) => needsReauth(a.dir)); }
+export function loginExpired(userId: string): boolean { return allLoginsExpired(listAccounts(userId)); }
+
+export interface AccountOverview { /** refresh token refused: the account has to be linked again */ needsReauth: boolean; slot: number; email: string | null; plan: string | null; usage: AnthropicUsage | null; limited: boolean; active: boolean; usableAt: string | null; /** part of the user's chat choice */ inUse: boolean }
 
 /** All accounts with their usage and which one the next message would use (read-only). */
 export async function accountsOverview(userId: string, opts: { swr?: boolean; fresh?: boolean } = {}): Promise<AccountOverview[]> {
@@ -358,7 +413,7 @@ export async function accountsOverview(userId: string, opts: { swr?: boolean; fr
   const now = Date.now();
   return rated.map((a) => {
     const at = usableAt(a.usage, a.limitedUntil, now);
-    return { slot: a.slot, email: a.email, plan: a.plan, usage: a.usage, limited: a.limitedUntil > now, active: a.slot === active, usableAt: at > now ? new Date(at).toISOString() : null, inUse: pool.includes(a) };
+    return { slot: a.slot, needsReauth: needsReauth(a.dir), email: a.email, plan: a.plan, usage: a.usage, limited: a.limitedUntil > now, active: a.slot === active, usableAt: at > now ? new Date(at).toISOString() : null, inUse: pool.includes(a) };
   });
 }
 

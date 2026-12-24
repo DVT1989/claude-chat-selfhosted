@@ -14,7 +14,8 @@ services:
         condition: service_healthy
       backend:
         condition: service_healthy
-    restart: unless-stopped
+    restart: always
+    mem_limit: 256m
     networks:
       - claude-chat
     healthcheck:
@@ -35,7 +36,8 @@ services:
       - PORT=3000
       - NEXTAUTH_URL=${APP_URL:-http://localhost:15980}
       - NEXTAUTH_SECRET=${JWT_SECRET}
-    restart: unless-stopped
+    restart: always
+    mem_limit: 512m
     networks:
       - claude-chat
     healthcheck:
@@ -93,6 +95,12 @@ services:
       # optional cap for automatic agent updates (empty = always the newest version)
       - AGENT_AUTO_UPDATE_MAX=${AGENT_AUTO_UPDATE_MAX:-}
       - UPDATE_GITHUB_TOKEN=${UPDATE_GITHUB_TOKEN:-}
+      # file service (services/files): shared key, limits per file/user and clean-up of large files (0 = unlimited / never)
+      - FILES_KEY=${FILES_KEY:-}
+      - FILES_URL=${FILES_URL:-http://files:8080}
+      - FILES_MAX_MB=${FILES_MAX_MB:-4096}
+      - FILES_QUOTA_MB=${FILES_QUOTA_MB:-20480}
+      - FILES_RETENTION_DAYS=${FILES_RETENTION_DAYS:-90}
     volumes:
       - workspace_data:/workspace
       - home_data:/claude-homes
@@ -113,7 +121,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    restart: unless-stopped
+    restart: always
+    mem_limit: 4608m
     networks:
       - claude-chat
     healthcheck:
@@ -122,6 +131,69 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+
+  # Bestandsdienst (services/files): hervatbare upload van grote bijlagen en video naar het workspace-volume,
+  # ffmpeg-verwerking (H.264/AAC mp4, poster, frames). Bereikbaar via nginx (/files/) en voor de backend.
+  # Optioneel: zonder deze container valt de chat terug op de gewone upload (max 20 MB).
+  files:
+    build:
+      context: ./services/files
+      dockerfile: Dockerfile
+    environment:
+      - TZ=${TZ:-Europe/Amsterdam}
+      - FILES_KEY=${FILES_KEY:-}
+      - BACKEND_URL=http://backend:4000
+      - WORKSPACE_ROOT=/workspace
+    volumes:
+      - workspace_data:/workspace
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+      - label=${SELINUX_LABEL:-disable}
+    restart: always
+    mem_limit: ${FILES_MEM_LIMIT:-1g}
+    networks:
+      - claude-chat
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Collabora Online (CODE): open and edit Word/Excel/PowerPoint (docx xlsx pptx odt ods odp csv) from chat attachments.
+  # Reached only through nginx (/browser, /hosting, /cool); calls the WOPI host in the backend (http://backend:4000/wopi).
+  collabora:
+    image: collabora/code
+    cap_add:
+      - MKNOD
+    mem_limit: 1536m
+    # Extra fonts (Word defaults, Aptos, house style): systemplate = what the document jails see, /usr/local/share/fonts = coolwsd itself
+    volumes:
+      - ./collabora-fonts:/opt/cool/systemplate/usr/local/share/fonts/custom:ro
+      - ./collabora-fonts:/usr/local/share/fonts/custom:ro
+    environment:
+      - TZ=Europe/Amsterdam
+      # hosts that may serve documents (WOPI): the app domain, and the backend on the docker network (what we actually use)
+      - aliasgroup1=https://claude.example.com:443
+      - aliasgroup2=http://backend:4000
+      - username=admin
+      - password=${COLLABORA_ADMIN_PASSWORD:-}
+      - "extra_params=--o:ssl.enable=false --o:ssl.termination=true --o:admin_console.enable=false --o:net.frame_ancestors=https://claude.example.com --o:per_document.max_concurrency=2 --o:security.seccomp=false --o:mount_jail_tree=false --o:logging.level=warning"
+    restart: always
+    networks:
+      - claude-chat
+    # the image's own probe uses https, but TLS ends at nginx: disable it so the container does not show unhealthy
+    healthcheck:
+      disable: true
 
   postgres:
     image: postgres:16-alpine
@@ -134,7 +206,8 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./database/migrations:/docker-entrypoint-initdb.d:${BIND_RO:-ro}
-    restart: unless-stopped
+    restart: always
+    mem_limit: 1g
     networks:
       - claude-chat
     healthcheck:
@@ -154,7 +227,8 @@ services:
       --save 60 1
     volumes:
       - redis_data:/data
-    restart: unless-stopped
+    restart: always
+    mem_limit: 384m
     networks:
       - claude-chat
     healthcheck:
@@ -175,8 +249,11 @@ services:
     environment:
       - TZ=${TZ:-Europe/Amsterdam}
       - WATCHDOG_KEY=${WATCHDOG_KEY}
-      - WATCHDOG_PIN=${WATCHDOG_PIN:-}
+      - WATCHDOG_PEERS=${WATCHDOG_PEERS:-}
       - WATCHDOG_THEME=${WATCHDOG_THEME:-neutral}
+      - WATCHDOG_REMOTE_EXEC=${WATCHDOG_REMOTE_EXEC:-0}
+      - WATCHDOG_EXEC_USERS=${WATCHDOG_EXEC_USERS:-}
+      - WATCHDOG_SSO_REDIRECT=${WATCHDOG_SSO_REDIRECT:-}
       - HOST_LABEL=${HOST_LABEL:-}
       - WATCHDOG_MAIL_TRANSPORT=${WATCHDOG_MAIL_TRANSPORT:-gmail}
       - WATCHDOG_MAIL_TO=${WATCHDOG_MAIL_TO:-}
@@ -205,7 +282,8 @@ services:
     security_opt:
       - no-new-privileges:true
       - label=${SELINUX_LABEL:-disable}
-    restart: unless-stopped
+    restart: always
+    mem_limit: 256m
     networks:
       - claude-chat
     healthcheck:

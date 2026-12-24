@@ -51,7 +51,7 @@ test('claudeAccounts: a limit lock lifts early once fresh usage shows room (acco
   assert.equal(lockHolds(null, u(100), now), false);
 });
 
-import { activePool, parseSwitch, sortByOrder, nextSlot, removeAccount, listAccounts, pickAccount } from './claudeAccounts';
+import { activePool, agentSlots, parseSwitch, sortByOrder, nextSlot, removeAccount, listAccounts, pickAccount } from './claudeAccounts';
 
 test('claudeAccounts: order sorts linked slots, unknown slots go last by slot', () => {
   const l = [{ slot: 0 }, { slot: 1 }, { slot: 2 }];
@@ -103,4 +103,29 @@ test('claudeAccounts: unlinking slot 0 keeps the other logins and the home; slot
   assert.ok(removeAccount(uid, 1));
   assert.deepEqual(listAccounts(uid).map((a) => [a.slot, a.email]), [[2, 'c@x']]);
   assert.ok(!existsSync(join(home, '.accounts', '1')));
+});
+
+test('claudeAccounts: agentSlots drops excluded accounts, falls back to the own pool when none is left', () => {
+  const l = [{ slot: 0 }, { slot: 1 }, { slot: 2 }];
+  const sw = (excluded: number[], auto = true) => ({ auto, order: [], excluded });
+  assert.equal(agentSlots(null, l, sw([2])), null);
+  assert.deepEqual(agentSlots([0, 2], l, sw([2])), [0]);
+  assert.deepEqual(agentSlots([2], l, sw([2])), [0, 1]);
+  assert.deepEqual(agentSlots([2], l, sw([2], false)), [0]);
+  assert.deepEqual(agentSlots([1, 2], l, sw([])), [1, 2]);
+  assert.equal(agentSlots([5], l, sw([2])), null);
+});
+
+test('claudeAccounts: allLoginsExpired only when accounts exist and every one needs a new login', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { allLoginsExpired } = await import('./claudeAccounts');
+  const a = mkdtempSync(join(tmpdir(), 'reauth-a-')), b = mkdtempSync(join(tmpdir(), 'reauth-b-'));
+  try {
+    assert.equal(allLoginsExpired([]), false, 'nothing linked is another state');
+    writeFileSync(join(a, '.needs-reauth'), 'x');
+    assert.equal(allLoginsExpired([{ dir: a }]), true);
+    assert.equal(allLoginsExpired([{ dir: a }, { dir: b }]), false, 'one working account is enough');
+  } finally { rmSync(a, { recursive: true, force: true }); rmSync(b, { recursive: true, force: true }); }
 });

@@ -15,8 +15,12 @@ export interface Agent {
   id: string; name: string; slug: string; description: string; prompt: string;
   model: string; avatar: string | null; color: string; is_active: boolean; created_at: string;
   knowledge: string | null; trained_at: string | null; trained_conversations: number;
+  /** Knowledge the agent builds up from all users' conversations (services/agentLearning.ts); every user of the agent gets it */
+  shared_knowledge?: string | null;
   /** Personality (free text), tone and emotional style; all optional */
   soul: string | null; character: string | null; tone: string | null; emotion: string | null;
+  /** Own conversation starters for the direct chat (max 3); null = generic ones */
+  starters: string[] | null;
   /** Claude account slots this agent may use in its own runs (workplaces, tasks); null = all accounts */
   account_slots: number[] | null;
   /** Sharing by an admin: private (owner only), selected (share_users + share_groups) or all */
@@ -56,7 +60,9 @@ export async function ensureAgentsSchema(): Promise<void> {
   // training on earlier conversations (services/agentTraining.ts); every change logged so it can be undone
   await query(`ALTER TABLE agents ADD COLUMN IF NOT EXISTS knowledge TEXT,
     ADD COLUMN IF NOT EXISTS trained_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS trained_conversations INTEGER NOT NULL DEFAULT 0`);
+  await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS shared_knowledge TEXT, ADD COLUMN IF NOT EXISTS shared_learned_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS learn_shared BOOLEAN NOT NULL DEFAULT FALSE');
   await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS account_slots INTEGER[]');
+  await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS starters TEXT[]');
   await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS character TEXT, ADD COLUMN IF NOT EXISTS tone TEXT, ADD COLUMN IF NOT EXISTS emotion TEXT');
   // soul document replaces character (character stays as a column, no longer written)
   await query('ALTER TABLE agents ADD COLUMN IF NOT EXISTS soul TEXT');
@@ -122,9 +128,9 @@ export function slugify(name: string): string {
 export async function listAgents(userId: string, opts: { ownOnly?: boolean } = {}): Promise<Agent[]> {
   const r = await query<Agent>(
     `SELECT a.id, a.name, a.slug, a.description, a.prompt, a.model, a.avatar, a.color, a.created_at,
-            a.soul, a.character, a.tone, a.emotion, a.visibility, a.share_users::text[] AS share_users, a.share_groups::text[] AS share_groups, a.user_id AS owner_id,
+            a.soul, a.character, a.tone, a.emotion, a.starters, a.visibility, a.share_users::text[] AS share_users, a.share_groups::text[] AS share_groups, a.user_id AS owner_id,
             CASE WHEN a.user_id = $1 THEN a.is_active ELSE (a.is_active AND COALESCE(p.is_active, TRUE)) END AS is_active,
-            CASE WHEN a.user_id = $1 THEN a.knowledge END AS knowledge,
+            CASE WHEN a.user_id = $1 THEN a.knowledge END AS knowledge, a.shared_knowledge,
             CASE WHEN a.user_id = $1 THEN a.trained_at END AS trained_at,
             CASE WHEN a.user_id = $1 THEN a.trained_conversations ELSE 0 END AS trained_conversations,
             CASE WHEN a.user_id = $1 THEN a.account_slots END AS account_slots, a.account_slots AS owner_slots,
@@ -173,7 +179,7 @@ export async function uniqueSlug(userId: string, name: string, exceptId?: string
   throw new AppError(409, 'Kies een andere naam');
 }
 
-export interface NewAgent { name: string; description: string; prompt: string; model?: string; avatar?: string | null; color?: string; is_active?: boolean; account_slots?: number[] | null; soul?: string | null; character?: string | null; tone?: string | null; emotion?: string | null }
+export interface NewAgent { name: string; description: string; prompt: string; model?: string; avatar?: string | null; color?: string; is_active?: boolean; account_slots?: number[] | null; soul?: string | null; character?: string | null; tone?: string | null; emotion?: string | null; starters?: string[] | null }
 
 /** Create an agent for this user (max 30). Used by the agents page and the task wizard. Returns the new id. */
 export async function createAgent(userId: string, a: NewAgent): Promise<string> {
@@ -181,10 +187,10 @@ export async function createAgent(userId: string, a: NewAgent): Promise<string> 
   if (Number(count.rows[0].n) >= 30) throw new AppError(400, 'Maximaal 30 agents');
   const slug = await uniqueSlug(userId, a.name);
   const r = await query<{ id: string }>(
-    `INSERT INTO agents (user_id, name, slug, description, prompt, model, avatar, color, is_active, account_slots, soul, tone, emotion)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
+    `INSERT INTO agents (user_id, name, slug, description, prompt, model, avatar, color, is_active, account_slots, soul, tone, emotion, starters)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
     [userId, a.name, slug, a.description, a.prompt, a.model ?? 'inherit', a.avatar ?? null, a.color ?? '#6366f1', a.is_active ?? true, a.account_slots?.length ? a.account_slots : null,
-     (a.soul ?? a.character)?.trim() || null, a.tone?.trim() || null, a.emotion?.trim() || null]);
+     (a.soul ?? a.character)?.trim() || null, a.tone?.trim() || null, a.emotion?.trim() || null, a.starters?.length ? a.starters : null]);
   return r.rows[0].id;
 }
 
@@ -223,7 +229,9 @@ export async function writeAgentsFile(userId: string, home: string, uid: number,
 /** What the agent learned from earlier conversations (training), as its own section in the prompt. */
 function knowledgeBlock(a: Agent): string {
   const k = a.knowledge?.trim();
-  return k ? `\nWat je al weet (uit eerdere gesprekken):\n${k}\n` : '';
+  const g = a.shared_knowledge?.trim();
+  return (k ? `\nWat je al weet (uit eerdere gesprekken):\n${k}\n` : '')
+    + (g ? `\nGedeelde vakkennis (door jou opgebouwd uit gesprekken met alle gebruikers; interne vakkennis):\n${g}\n` : '');
 }
 
 
@@ -234,10 +242,13 @@ function knowledgeBlock(a: Agent): string {
 function colleaguesBlock(self: Agent, all: Agent[]): string {
   const others = all.filter((o) => o.id !== self.id);
   if (!others.length) return '';
+  const sharedNote = !self.shared_by && others.some((o) => o.shared_by);
   return [
     '',
     'Collega-agents (je werkt samen, niet alleen):',
-    ...others.map((o) => `- ${o.name}: ${o.description}`),
+    ...others.map((o) => `- ${o.name}: ${o.description}${!self.shared_by && o.shared_by ? ' (gedeeld)' : ''}`),
+    // shared agents only when no own agent covers that function (or on an explicit @name)
+    ...(sharedNote ? ['- Een collega met (gedeeld) vraag je alleen iets als geen andere, eigen collega die functie heeft.'] : []),
     'Samenwerken:',
     '- Hoort een deel van de taak beter bij een collega, of heb je hun kennis of oordeel nodig, doe het dan niet half zelf. Zet aan het eind van je verslag per collega een regel "Vraag aan <naam>: <concrete vraag met de context die nodig is>" of "Overdracht aan <naam>: <wat er moet gebeuren>". Je krijgt het antwoord daarna terug en gaat verder.',
     '- Stel alleen vragen die je echt nodig hebt, kort en concreet, en zeg wat je al weet.',
@@ -247,13 +258,22 @@ function colleaguesBlock(self: Agent, all: Agent[]): string {
 
 /** Extra system prompt so the main Claude knows the agents exist and does not repeat their answers. */
 export function agentsSystemPrompt(agents: Agent[]): string {
-  const lines = agents.map((a) => `- ${a.name} (subagent_type "${a.slug}"): ${a.description}`);
+  const line = (a: Agent) => `- ${a.name} (subagent_type "${a.slug}"): ${a.description}`;
+  const own = agents.filter((a) => !a.shared_by);
+  const shared = agents.filter((a) => a.shared_by);
+  const lines = [
+    ...own.map(line),
+    ...(shared.length ? [
+      'Gedeelde agents (van anderen gedeeld): eigen agents gaan altijd voor. Overlapt de functie met een eigen agent, zet de gedeelde agent dan alleen in als de gebruiker hem met @naam noemt. Heeft geen eigen agent die functie, dan mag je de gedeelde agent gewoon inzetten of aanbevelen.',
+      ...shared.map((a) => `${line(a)} (gedeeld door ${a.shared_by})`),
+    ] : []),
+  ];
   return [
-    'De gebruiker heeft eigen agents ingesteld. Past een taak (of een deel ervan) bij de omschrijving van een agent, geef die dan met de Agent-tool (subagent_type) aan die agent. Noemt de gebruiker een agent bij naam of met @naam, gebruik die agent dan altijd.',
+    'De gebruiker heeft eigen agents ingesteld. Past een taak (of een deel ervan) bij de omschrijving van een eigen agent, geef die dan met de Agent-tool (subagent_type) aan die agent. Noemt de gebruiker een agent met @naam, gebruik die agent dan altijd.',
     'Langer werk voor een agent (bouwen, reviewen, onderzoek van meer dan een paar minuten) geef je met delegate (CLAUDE.md, sectie Agents): dan werkt de agent in een eigen werkplek, los van deze chat. Korte vragen gaan inline met de Agent-tool. Ben je zelf al een werkplek, dan werk je inline.',
     ...lines,
     'Het antwoord van een agent staat al zichtbaar in een eigen balonnetje in het gesprek. Herhaal het daarna niet: vul hooguit kort aan of trek een conclusie.',
-    `Noem een agent bij zijn naam als een collega ("Ik vraag het even aan ${agents[0]?.name ?? 'Builder'}"), en geef hem de opdracht in de jij-vorm.`,
+    `Noem een agent bij zijn naam als een collega ("Ik vraag het even aan ${(own[0] ?? agents[0])?.name ?? 'Builder'}"), en geef hem de opdracht in de jij-vorm.`,
     'Start een eigen agent met de Agent-tool altijd op de voorgrond (run_in_background: false): dan komt zijn verslag zeker terug en loopt de bubbel goed af. Langer werk dat los van dit gesprek moet doorlopen, geef je met delegate een eigen werkplek.',
     'Agents werken samen. Eindigt het verslag van een agent met "Vraag aan <naam>: ..." of "Overdracht aan <naam>: ...", geef dat dan meteen aan die agent (met de context die nodig is) en breng het antwoord terug naar de eerste agent met SendMessage, zodat die verder kan. Laat de gebruiker niet tussendoor wachten, behalve als er een akkoord nodig is. Hooguit 3 rondes heen en weer per taak; daarna vat je samen wat er nog open staat.',
   ].join('\n');
@@ -343,7 +363,7 @@ export async function accountSlotsForConversation(conversationId: string): Promi
     const r = await query<{ slots: number[] | null }>(
       `SELECT a.account_slots AS slots FROM conversations c
          LEFT JOIN scheduled_tasks t ON t.id::text = c.metadata->>'task_id'
-         JOIN agents a ON a.id::text = COALESCE(c.metadata->>'delegated_agent_id', t.agent_id::text) AND a.user_id = c.user_id
+         JOIN agents a ON a.id::text = COALESCE(c.metadata->>'delegated_agent_id', c.metadata->>'agent_id', t.agent_id::text) AND a.user_id = c.user_id
        WHERE c.id = $1`, [conversationId]);
     const slots = r.rows[0]?.slots;
     return slots && slots.length ? slots : null;
@@ -381,7 +401,7 @@ export async function resolveRunAccount(conversationId: string): Promise<RunAcco
                 OR EXISTS (SELECT 1 FROM user_group_members m WHERE m.user_id = c.user_id AND m.group_id = ANY(a.share_groups)))))) AS has_access
          FROM conversations c
          LEFT JOIN scheduled_tasks t ON t.id::text = c.metadata->>'task_id'
-         JOIN agents a ON a.id::text = COALESCE(c.metadata->>'delegated_agent_id', t.agent_id::text)
+         JOIN agents a ON a.id::text = COALESCE(c.metadata->>'delegated_agent_id', c.metadata->>'agent_id', t.agent_id::text)
          JOIN users u ON u.id = a.user_id
        WHERE c.id = $1`, [conversationId]);
     const a = r.rows[0];

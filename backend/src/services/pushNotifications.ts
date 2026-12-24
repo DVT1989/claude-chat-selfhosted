@@ -20,6 +20,8 @@ export interface PushPayload {
   actions?: Array<{ action: string; title: string }>;
   /** POSTed by the service worker when an action button is tapped (same-origin, with the login cookie) */
   actionUrl?: string;
+  /** Total of unread conversations of the recipient (app icon); filled in by sendPushToUser */
+  badge?: number;
 }
 
 // ── Presence: which app windows are on screen ──
@@ -87,7 +89,15 @@ export async function sendPushToUser(userId: string, payload: PushPayload, opts:
 
   if (subs.rows.length === 0) return;
 
-  const json = JSON.stringify(payload);
+  let badge: number | undefined;
+  try {
+    const un = await import('./unread');
+    const list = (await un.unreadConversations(userId)).filter((x) => x.status === 'active');
+    badge = list.length;
+    // the badge always includes the conversation this push is about (e.g. agent done before the answer is finished)
+    if (payload.conversationId && !list.some((x) => x.id === payload.conversationId) && await un.countsAsExtraUnread(userId, payload.conversationId)) badge += 1;
+  } catch { /* push without badge */ }
+  const json = JSON.stringify({ ...payload, ...(badge !== undefined ? { badge } : {}) });
   await Promise.allSettled(subs.rows.map(async (s) => {
     try {
       await webpush.sendNotification(

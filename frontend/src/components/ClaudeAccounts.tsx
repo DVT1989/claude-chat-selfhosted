@@ -112,6 +112,13 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
   const [confirmSlot, setConfirmSlot] = useState<number | null>(null);
   const [live, setLive] = useState('');
   const [flip, setFlip] = useState(0);
+  // expired logins: link a slot again (reauth=<slot> in the URL comes from the chat)
+  const [re, setRe] = useState<{ slot: number; url: string } | null>(null);
+  const [reCode, setReCode] = useState('');
+  const [reDone, setReDone] = useState<number | null>(null);
+  const [ring, setRing] = useState<number | null>(null);
+  const [back, setBack] = useState<string | null>(null);
+  const reqSlot = useRef<number | null>(null);
 
   const listRef = useRef<HTMLUListElement>(null);
   const rowEls = useRef(new Map<number, HTMLLIElement>());
@@ -138,6 +145,21 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
     }).catch((e: Error) => setError(e.message));
   }, []);
   useEffect(() => { load(); const i = setInterval(load, 60_000); return () => clearInterval(i); }, [load]);
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    const r = q.get('reauth');
+    if (r && /^\d+$/.test(r)) reqSlot.current = Number(r);
+    setBack(q.get('terug'));
+  }, []);
+  useEffect(() => {
+    const slot = reqSlot.current;
+    if (slot === null || !accounts?.some((a) => a.slot === slot)) return;
+    reqSlot.current = null;
+    setRing(slot);
+    rowEls.current.get(slot)?.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
+    const id = setTimeout(() => setRing(null), 1600);
+    return () => clearTimeout(id);
+  }, [accounts]);
   useEffect(() => { claudeAuth.switching().then((v) => { setAuto(v.auto); setExcluded(v.excluded ?? []); }).catch(() => { /* optional */ }); }, []);
 
   // a freshly added row: highlight 1.5 s, scroll into view
@@ -436,6 +458,28 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   }
 
+  async function startRe(slot: number) {
+    setError(''); setBusy(true);
+    try {
+      const r = await claudeAuth.start({ slot });
+      setRe({ slot, url: r.url }); setReCode('');
+      window.open(r.url, '_blank', 'noopener');
+    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  }
+
+  async function submitRe() {
+    if (!re || !reCode.trim()) return;
+    setError(''); setBusy(true);
+    try {
+      await claudeAuth.submitCode(reCode.trim());
+      const slot = re.slot;
+      setRe(null); setReCode(''); setReDone(slot);
+      setLive('Account opnieuw gekoppeld');
+      load();
+      setTimeout(() => setReDone((cur) => (cur === slot ? null : cur)), 6000);
+    } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  }
+
   async function submit() {
     if (!code.trim()) return;
     setError(''); setBusy(true);
@@ -468,6 +512,9 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
       </div>
 
       {error && <p role="alert" className="text-sm text-(--bad) mb-3">{error}</p>}
+      {back && reDone !== null && (
+        <p className="text-sm mb-3"><a href={`/chat/${encodeURIComponent(back)}`} className="text-(--accent) underline">Terug naar de chat</a></p>
+      )}
 
       {accounts === null ? (
         <div className="h-16 rounded-card bg-(--input) animate-pulse" />
@@ -492,11 +539,11 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
               const mi = menu?.slot === a.slot && !menu.out;
               return (
                 <li key={a.slot} ref={(el) => { if (el) rowEls.current.set(a.slot, el); else rowEls.current.delete(a.slot); }}
-                  data-slot={a.slot}
+                  data-slot={a.slot} id={`acc-${a.slot}`}
                   onPointerDown={(e) => onRowDown(e, a.slot)} onPointerMove={onRowMove}
                   onPointerUp={(e) => endDrag(e, false)} onPointerCancel={(e) => endDrag(e, true)}
                   onContextMenu={(e) => { if (!(e.target as HTMLElement).closest('input')) e.preventDefault(); }}
-                  className={clsx('acc-li', removing === a.slot && 'is-shut', lifted && 'is-lifted', isEx && 'is-skip', a.active && 'is-use', fresh === a.slot && 'is-new')}>
+                  className={clsx('acc-li', removing === a.slot && 'is-shut', lifted && 'is-lifted', isEx && 'is-skip', a.active && 'is-use', fresh === a.slot && 'is-new', ring === a.slot && 'is-ring')}>
                   <div className="acc-in">
                     <div className="acc-r">
                       <div className={clsx('acc-stack', conf && 'is-conf')}>
@@ -504,6 +551,9 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
                           <div className={clsx('acc-t', count < 2 && 'solo')}>
                             <span className="acc-badge" role="img" aria-label={`Positie ${pos}${a.active ? ', in gebruik' : ''}`}><span key={pos} className="acc-num">{pos}</span></span>
                             <p className="acc-email" title={a.email ?? undefined}>{nameOf(a)}</p>
+                            {a.needsReauth && <span className="acc-pill">Verlopen</span>}
+                            {!a.needsReauth && reDone === a.slot && <span className="acc-pill is-ok" role="status">Gekoppeld</span>}
+                            {a.needsReauth && <button type="button" className="acc-re" disabled={busy} onClick={() => void startRe(a.slot)}>Opnieuw koppelen</button>}
                             {count > 1 && <Toggle checked={!isEx} disabled={lastOne || !auto} label={`Meedoen met wisselen: ${name}`} onChange={(v) => setTakesPart(a.slot, v)} />}
                             <button type="button" className="acc-mn" ref={(el) => { if (el) mnRefs.current.set(a.slot, el); else mnRefs.current.delete(a.slot); }}
                               aria-label={`Meer acties voor ${name}`} aria-haspopup="menu" aria-expanded={mi}
@@ -519,6 +569,27 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
                           <div>
                             <button type="button" ref={conf ? cancelRef : undefined} onClick={() => { setConfirmSlot(null); mnRefs.current.get(a.slot)?.focus({ preventScroll: true }); }}>Annuleren</button>
                             <button type="button" className="dng" onClick={() => void remove(a)}>Ontkoppelen</button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <div className={clsx('ll-fold', re?.slot !== a.slot && 'is-shut')} inert={re?.slot !== a.slot} onPointerDown={(e) => e.stopPropagation()}>
+                      <div>
+                        <div className="acc-reopen space-y-3">
+                          <p className="text-sm text-(--text)">
+                            Log in met <strong>{a.email ?? 'dit account'}</strong> in het venster dat net openging
+                            {re?.slot === a.slot && <> (<a href={re.url} target="_blank" rel="noreferrer" className="text-(--accent) underline">opnieuw openen</a>)</>}.
+                            Kopieer daarna de code en plak die hier.
+                          </p>
+                          <div className="flex flex-col gap-2 sm:flex-row">
+                            <input value={reCode} onChange={(e) => setReCode(e.target.value)} placeholder="Code#state…" autoComplete="off" spellCheck={false}
+                              aria-label={`Inlogcode voor ${name}`}
+                              className="flex-1 min-w-0 px-3.5 py-2.5 rounded-control bg-(--bg) border border-(--border) text-(--text) text-base sm:text-sm font-mono outline-none focus:border-(--accent)" />
+                            <button onClick={() => void submitRe()} disabled={busy || !reCode.trim()}
+                              className="px-4 py-2 min-h-11 rounded-control bg-(--accent-strong) text-white text-sm font-medium disabled:opacity-50">
+                              {busy ? 'Koppelen…' : 'Koppelen'}
+                            </button>
+                            <button onClick={() => { setRe(null); setReCode(''); }} className="pf-btn pf-t32">Annuleren</button>
                           </div>
                         </div>
                       </div>
@@ -539,6 +610,7 @@ export default function ClaudeAccounts({ onEmpty }: { onEmpty?: () => void }) {
             {a.plan && <small>{a.plan}-abonnement</small>}
             <button type="button" role="menuitem" disabled={pos <= 1} onClick={() => { closeMenu(); step(a.slot, -1, true); }}><Up />Omhoog</button>
             <button type="button" role="menuitem" disabled={pos >= count} onClick={() => { closeMenu(); step(a.slot, 1, true); }}><Down />Omlaag</button>
+            {a.needsReauth && <button type="button" role="menuitem" onClick={() => { closeMenu(false); void startRe(a.slot); }}>Opnieuw koppelen</button>}
             <hr />
             <button type="button" role="menuitem" className="d" onClick={() => { closeMenu(false); setConfirmSlot(a.slot); }}><Unlink />Ontkoppelen…</button>
           </div>, document.body);

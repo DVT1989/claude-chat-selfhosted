@@ -10,7 +10,7 @@ const crypto = require('crypto');
 
 const PROJECT = 'claude-chat';
 const DOCKER = (process.env.DOCKER_BIN || 'docker').split(/\s+/);
-const ORDER = ['postgres', 'redis', 'backend', 'frontend', 'nginx', 'watchdog'];
+const ORDER = ['postgres', 'redis', 'backend', 'frontend', 'nginx', 'watchdog', 'files']; // files: optioneel, niet in de standaardset (slice 0..5)
 
 function detectDir() {
   if (process.env.PROJECT_DIR) return process.env.PROJECT_DIR;
@@ -25,6 +25,14 @@ function run(args, o = {}) {
     encoding: 'utf8', timeout: o.timeout || 30000, cwd: P, input: o.input, env: { ...process.env, ...(o.env || {}) }, maxBuffer: 32 * 1024 * 1024,
   });
   return { ok: r.status === 0, code: r.status, out: (r.stdout || '').trim(), err: (r.stderr || (r.error ? String(r.error.message) : '')).trim() };
+}
+// Report a failure to the error collector (backend /internal/app-error). Best effort: the backend may be the thing that is down.
+function reportApp(message, detail) {
+  try {
+    const body = JSON.stringify({ source: 'build', where: 'doctor', message, detail: String(detail || '').slice(0, 1500) });
+    run(['exec', '-e', `BODY=${body}`, 'claude-chat-backend-1', 'sh', '-c',
+      'curl -s -m 5 -X POST -H "x-internal-key: $INTERNAL_API_KEY" -H "Content-Type: application/json" -d "$BODY" http://127.0.0.1:4000/internal/app-error'], { timeout: 10000 });
+  } catch { /* ignore */ }
 }
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const now = () => new Date().toISOString();
@@ -239,7 +247,6 @@ function diagnose(opts = {}) {
     const miss = (graph ? ['ALERT_TENANT_ID', 'ALERT_CLIENT_ID', 'ALERT_CLIENT_SECRET', 'ALERT_FROM', 'ALERT_TO'] : ['GOOGLE_MAIL_CLIENT_ID', 'GOOGLE_MAIL_CLIENT_SECRET', 'WATCHDOG_MAIL_TO']).filter((k) => !env[k]);
     if (graph && !env.RECOVERY_BASE_URL && !env.APP_URL) miss.push('APP_URL of RECOVERY_BASE_URL');
     if (miss.length) add('meldingen', 'warn', `watchdog kan geen mail sturen: .env mist ${miss.join(', ')}`);
-    else if (!env.WATCHDOG_PIN) add('meldingen', 'warn', 'WATCHDOG_PIN ontbreekt in .env: knoppen op de herstelpagina zijn uitgeschakeld');
     else add('meldingen', 'ok', 'mailmeldingen geconfigureerd');
   }
   const rank = { ok: 0, warn: 1, fail: 2 };
@@ -347,7 +354,7 @@ function restart(svc) {
   log(`${svc}: ${w.ok ? 'gezond' : 'nog niet gezond'}`);
   return w.ok;
 }
-function rollback(only) {
+function rollback(only, tag = 'last-good') {
   const lg = readManifest(); const cfg = composeConfig();
   const built = Object.keys(cfg.services).filter((s) => cfg.services[s].build);
   let targets = (only && only.length ? only : built).filter((s) => built.includes(s));
@@ -355,21 +362,22 @@ function rollback(only) {
   for (const s of targets) {
     const c = inspectContainer(s);
     const ref = (c.exists && c.imageRef) || (lg && lg.services[s] && lg.services[s].image_ref) || `${PROJECT}-${s}`;
-    const repo = repoOf(ref); const lgImg = imageInfo(`${repo}:last-good`);
-    if (!lgImg) { log(`${s}: geen ${repo}:last-good, overgeslagen`); continue; }
-    if (c.exists && c.imageId === lgImg.id && c.state === 'running') { log(`${s}: draait al op last-good`); continue; }
+    const repo = repoOf(ref); const lgImg = imageInfo(`${repo}:${tag}`);
+    if (!lgImg) { log(`${s}: geen ${repo}:${tag}, overgeslagen`); continue; }
+    if (c.exists && c.imageId === lgImg.id && c.state === 'running') { log(`${s}: draait al op ${tag}`); continue; }
     const cur = imageInfo(`${repo}:${tagOf(ref)}`);
     if (cur && cur.id !== lgImg.id) run(['tag', cur.id, `${repo}:failed`]);
     run(['tag', lgImg.id, `${repo}:${tagOf(ref)}`]);
-    log(`${s}: ${repo}:${tagOf(ref)} wijst nu naar last-good (${lgImg.id.slice(7, 19)}); de mislukte versie staat als ${repo}:failed`);
+    log(`${s}: ${repo}:${tagOf(ref)} wijst nu naar ${tag} (${lgImg.id.slice(7, 19)}); de mislukte versie staat als ${repo}:failed`);
     todo.push(s);
   }
   if (!todo.length) { log('rollback: niets te doen'); return true; }
-  log(`rollback: ${todo.join(', ')} opnieuw aanmaken met last-good image`);
+  log(`rollback: ${todo.join(', ')} opnieuw aanmaken met ${tag}-image`);
   const r = run(['compose', 'up', '-d', '--no-deps', '--no-build', ...todo], { timeout: 240000 });
   if (!r.ok) { log('compose up mislukt: ' + r.err.split('\n').slice(-3).join(' ')); return false; }
   const w = waitHealthy(todo, 180);
   log(w.ok ? 'rollback geslaagd, services gezond' : `rollback uitgevoerd maar nog niet gezond: ${w.bad.join(', ')}`);
+  reportApp(w.ok ? `doctor: rollback naar ${tag} voor ${todo.join(', ')}` : `doctor: rollback naar ${tag} voor ${todo.join(', ')} niet gezond`, w.ok ? '' : w.bad.join(', '));
   return w.ok;
 }
 
@@ -392,6 +400,7 @@ function fix() {
   const built = Object.keys(r._cfg.services).filter((s) => r._cfg.services[s].build);
   const rb = probs.filter((s) => built.includes(s));
   log(`Nog stuk na herstart: ${probs.join(', ')}`);
+  reportApp(`doctor: ${probs.join(', ')} blijft stuk na herstart`, '');
   if (rb.length) {
     log(`Stap 2: rollback naar last-good voor ${rb.join(', ')}`);
     rollback(rb);
@@ -428,7 +437,7 @@ if (require.main === module) {
   }
   let code = 0;
   if (has('--write-last-good')) { const i = a.indexOf('--wait'); code = writeLastGood(i >= 0 ? +a[i + 1] || 240 : 240); }
-  else if (has('--rollback')) code = rollback(a.filter((x) => !x.startsWith('--'))) ? 0 : 2;
+  else if (has('--rollback')) { const t = (a.find((x) => x.startsWith('--tag=')) || '--tag=last-good').slice(6); if (!['last-good', 'prev'].includes(t)) { console.error('tag moet last-good of prev zijn'); process.exit(2); } code = rollback(a.filter((x) => !x.startsWith('--')), t) ? 0 : 2; }
   else if (has('--restart')) { const s = a[a.indexOf('--restart') + 1]; if (!ORDER.includes(s) || s === 'watchdog') { console.error('onbekende service: ' + s); process.exit(2); } code = restart(s) ? 0 : 2; }
   else if (has('--fix')) code = fix();
   else if (has('--restart-failed')) code = restartFailed();

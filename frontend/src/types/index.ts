@@ -148,7 +148,7 @@ export interface Message {
 export interface Connector {
   id: string;
   name: string;
-  type: 'git' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'github' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'agenthub' | 'm365app' | 'm365' | 'api';
+  type: 'git' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'github' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'agenthub' | 'm365app' | 'm365' | 'api' | 'gdap';
   config: Record<string, unknown>;
   notes?: string | null;
   is_active: boolean;

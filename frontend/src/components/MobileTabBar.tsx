@@ -6,6 +6,7 @@ import clsx from 'clsx';
 import RailBadge from '@/components/RailBadge';
 import { NavIcons, isItemActive, isNavActive, navColor } from '@/components/navItems';
 import { useTranslations } from '@/lib/i18n';
+import { useChatStore } from '@/lib/store';
 import { useNav } from '@/components/useNav';
 import { AvatarTile } from '@/components/UserAvatar';
 import { useNavIndicator } from '@/components/useNavIndicator';
@@ -17,9 +18,11 @@ import { useNavIndicator } from '@/components/useNavIndicator';
  */
 export default function MobileTabBar() {
   const t = useTranslations('sidebar');
+  const tn = useTranslations('nav');
+  const releaseUnread = useChatStore((s) => s.releaseUnread);
   const pathname = usePathname() ?? '';
   const { phoneItems: items } = useNav();
-  const profileOn = pathname === '/settings' || isNavActive(pathname, '/settings/profiel');
+  const profileOn = pathname === '/settings' || isNavActive(pathname, '/settings/profiel') || isNavActive(pathname, '/settings/mijn-claude') || isNavActive(pathname, '/settings/nieuw');
   // gliding pill above the active tile
   const { ref, box } = useNavIndicator<HTMLDivElement>(pathname);
   const activeItem = items.find((i) => isItemActive(pathname, i));
@@ -59,6 +62,7 @@ export default function MobileTabBar() {
           <span className="rail-tile">
             <AvatarTile className="w-full h-full rounded-[inherit] text-[15px]" />
           </span>
+          {releaseUnread > 0 && <span className="nav-dot" role="img" aria-label={tn('unreadNews')} />}
         </Link>
       </div>
     </nav>

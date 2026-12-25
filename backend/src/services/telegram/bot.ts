@@ -4,12 +4,18 @@
  */
 import { toTelegramChunks } from './format';
 import { finalReplyText, thinkingMessage, THINKING_AFTER_MS } from '../messengerStyle';
+import { imagesOf, type TgImageRef } from './media';
 
 export interface TgUpdate<C = number> {
   update_id: number;
   message?: {
     chat: { id: C; type?: string; title?: string; first_name?: string; last_name?: string; username?: string };
     text?: string;
+    caption?: string;
+    message_id?: number;
+    media_group_id?: string;
+    photo?: Array<{ file_id: string; width?: number; height?: number; file_size?: number }>;
+    document?: { file_id: string; file_name?: string; mime_type?: string };
     from?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
     reply_to_message?: { from?: { id?: number; is_bot?: boolean; username?: string } };
   };
@@ -42,7 +48,7 @@ export interface BotDeps<C = number> {
   setActive(userId: string, conversationId: string | null): Promise<void>;
   /** Starts a Claude run; `reply` resolves with the answer text or rejects with the error.
    *  `notify` gets short notes during this run (e.g. a switch to another Claude subscription). */
-  startRun(userId: string, conversationId: string, text: string, notify?: (note: string) => void): Promise<RunStart>;
+  startRun(userId: string, conversationId: string, text: string, notify?: (note: string) => void, images?: TgImageRef[]): Promise<RunStart>;
   /** Saved active conversation; another channel may have switched it (shared active conversation). */
   getActive?(userId: string): Promise<string | null>;
   /** "/<command> <tekst>" forwards the text to the other channel; send returns the confirmation. */
@@ -64,6 +70,10 @@ export function welcomeText(name: string | null): string {
 export function pairFirstText(name: string | null): string {
   return `Goedendag, ik ben ${name ?? 'je assistent'}. Koppelen kan alleen met de link of code uit claude-chat (Koppelingen → Telegram-bot).`;
 }
+
+/** Wait for the rest of an album after the last photo. */
+const ALBUM_WAIT_MS = 2000;
+interface Pending { text: string; images: TgImageRef[] }
 
 export const TEXT = {
   welcome: welcomeText(null),
@@ -102,7 +112,8 @@ function shortDate(iso: string): string {
 /** `stopped` aborts when the poller is stopped (token change, unpair, disable): from then on nothing is sent or run. */
 export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
   const lastList = new Map<string, string[]>(); // userId -> conversation ids as numbered in /gesprekken
-  const queues = new Map<string, { queued: string | null }>(); // conversationId -> running state
+  const queues = new Map<string, { queued: Pending | null }>();
+  const albums = new Map<string, { images: TgImageRef[]; text: string; timer: ReturnType<typeof setTimeout> }>(); // media_group_id -> photos collected so far // conversationId -> running state
   const background = new Set<Promise<void>>();
   const live = () => !stopped?.aborted;
 
@@ -118,17 +129,17 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
     for (const part of toTelegramChunks(text)) await send(chatId, part, true);
   }
 
-  async function runLoop(link: Link<C>, chatId: C, convId: string, first: string): Promise<void> {
-    const state = { queued: null as string | null };
+  async function runLoop(link: Link<C>, chatId: C, convId: string, first: Pending): Promise<void> {
+    const state = { queued: null as Pending | null };
     queues.set(convId, state);
     try {
-      let msg: string | null = first;
+      let msg: Pending | null = first;
       while (msg !== null && live()) {
         await deps.typing?.(chatId).catch(() => undefined);
         // Taking a while (Claude is looking things up)? Say so once, like a colleague would.
         let thinking: ReturnType<typeof setTimeout> | undefined;
         try {
-          const r = await deps.startRun(link.userId, convId, msg, (note) => { void send(chatId, note).catch(() => undefined); });
+          const r = await deps.startRun(link.userId, convId, msg.text, (note) => { void send(chatId, note).catch(() => undefined); }, msg.images);
           if (!r.ok) {
             await send(chatId, TEXT.busyElsewhere);
             break;
@@ -138,7 +149,7 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
           const answer = finalReplyText(await r.reply);
           clearTimeout(thinking);
           await sendAll(chatId, answer);
-          if (deps.afterReply && live()) void deps.afterReply(link.userId, convId, msg, answer).catch(() => undefined);
+          if (deps.afterReply && live()) void deps.afterReply(link.userId, convId, msg.text, answer).catch(() => undefined);
         } catch (err) {
           clearTimeout(thinking);
           await send(chatId, `Fout: ${(err as Error).message}`);
@@ -157,7 +168,7 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
     try { link.activeConversationId = await deps.getActive(link.userId); } catch { /* keep the known one */ }
   }
 
-  async function chat(link: Link<C>, chatId: C, text: string): Promise<void> {
+  async function chat(link: Link<C>, chatId: C, text: string, images: TgImageRef[] = []): Promise<void> {
     await refreshActive(link);
     let convId = link.activeConversationId;
     if (!convId) {
@@ -171,22 +182,42 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
       if (running.queued !== null) {
         await send(chatId, TEXT.queueFull);
       } else {
-        running.queued = text;
+        running.queued = { text, images };
         await send(chatId, TEXT.queued);
       }
       return;
     }
     // runs in the background so the poller keeps receiving updates (needed for the queue)
-    const p = runLoop(link, chatId, convId, text).catch((e) => console.error('[telegram] run failed:', e));
+    const p = runLoop(link, chatId, convId, { text, images }).catch((e) => console.error('[telegram] run failed:', e));
     background.add(p);
     void p.finally(() => background.delete(p));
   }
 
+  /** A photo (or an album: Telegram sends each photo as its own update) becomes one question with all images. */
+  async function collectImages(link: Link<C>, chatId: C, groupId: string | undefined, caption: string, images: TgImageRef[]): Promise<void> {
+    const dflt = (n: number) => (n === 1 ? 'Ik stuur je een foto.' : `Ik stuur je ${n} foto's.`);
+    if (!groupId) return chat(link, chatId, caption.trim() || dflt(images.length), images);
+    const key = `${String(chatId)}:${groupId}`;
+    const cur = albums.get(key);
+    if (cur) clearTimeout(cur.timer);
+    const acc = { images: [...(cur?.images ?? []), ...images], text: cur?.text || caption.trim(), timer: undefined as unknown as ReturnType<typeof setTimeout> };
+    acc.timer = setTimeout(() => {
+      albums.delete(key);
+      if (!live()) return;
+      const p = chat(link, chatId, acc.text || dflt(acc.images.length), acc.images).catch((e) => console.error('[telegram] album failed:', e));
+      background.add(p);
+      void p.finally(() => background.delete(p));
+    }, ALBUM_WAIT_MS);
+    albums.set(key, acc);
+  }
+
   async function handleUpdate(link: Link<C>, update: TgUpdate<C>): Promise<void> {
     const msg = update.message;
-    if (!msg?.text) return;
+    const images = imagesOf(msg);
+    const body = msg?.text ?? msg?.caption ?? '';
+    if (!msg || (!body && !images.length)) return;
     const chatId = msg.chat.id;
-    const command = parseCommand(msg.text);
+    const command = images.length ? null : parseCommand(body);
 
     if (!live()) return;
     if (link.chatId === null) {
@@ -208,9 +239,10 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
     }
     if (chatId !== link.chatId) return; // only the paired chat, and not even a reply to others
 
-    if (!command) return chat(link, chatId, msg.text);
+    if (images.length) return collectImages(link, chatId, msg.media_group_id, body, images);
+    if (!command) return chat(link, chatId, body);
     if (deps.relayTo && command.cmd === deps.relayTo.command) {
-      const rest = /^\/\S+\s*([\s\S]*)$/.exec(msg.text.trim())?.[1] ?? ''; // keep line breaks
+      const rest = /^\/\S+\s*([\s\S]*)$/.exec(body.trim())?.[1] ?? ''; // keep line breaks
       return send(chatId, await deps.relayTo.send(link.userId, rest.trim()));
     }
 
@@ -242,7 +274,7 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
         return send(chatId, `Actief gesprek: ${title}${queues.has(link.activeConversationId) ? '\nClaude is nu bezig.' : ''}${extra}`);
       }
       default:
-        return chat(link, chatId, msg.text); // unknown /word: treat as text (e.g. a skill command)
+        return chat(link, chatId, body); // unknown /word: treat as text (e.g. a skill command)
     }
   }
 
@@ -272,7 +304,9 @@ export function createBot<C = number>(deps: BotDeps<C>, stopped?: AbortSignal) {
 
   /** Resolves when all running replies are done (tests). */
   async function idle(): Promise<void> {
-    while (background.size) await Promise.all([...background]);
+    while (background.size || albums.size) {
+      if (background.size) await Promise.all([...background]); else await new Promise((r) => setTimeout(r, 50));
+    }
   }
 
   return { handleUpdate, idle };

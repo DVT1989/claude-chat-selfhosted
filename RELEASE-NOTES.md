@@ -4,6 +4,10 @@ Alleen nieuwe functies en zichtbare wijzigingen, geen bugfixes of interne zaken.
 Formaat: kop `## JJJJ-MM-DD`, daaronder per item `- **Titel** — 1-2 zinnen: wat het is en hoe je het gebruikt.`
 Voor elke nieuwe functie komt hier een regel (bron voor Instellingen > Wat is nieuw; backend/src/routes/releaseNotes.ts).
 
+## 2026-12-24
+
+- **Overzichtskaart** - agents kunnen een overzicht tonen (bijv. uren per klant) met totalen, akkoord en aanpassen per groep, Alles akkoord en vragen. Tabellen in antwoorden lopen niet meer scheef.
+
 ## 2026-12-23
 - **Lege gesprekken verdwijnen vanzelf** — Een gesprek waarin je nooit iets hebt gestuurd wordt gewist zodra je het verlaat; wat er nog zou blijven staan, ruimt de app elk uur op.
 - **Admin-chat met pushmeldingen en ongelezen** — Zet de bel in de Admin-chat aan: dan krijg je pushmeldingen, telt de chat als ongelezen (bolletje op het app-icoon, teller bij Admin-chat) en opent een tik op de melding direct het bericht.

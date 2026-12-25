@@ -4,6 +4,8 @@ import { requireAuth, requireAdmin } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
 import { userForMemoryToken } from '../services/memory';
 import { scopeForProjectToken } from '../services/sharedProjects';
+import { createDelegation } from '../services/delegations';
+import { query } from '../db';
 import { BACKLOG_STATUSES, BACKLOG_PRIORITIES, createBacklogItem, listBacklog, updateBacklogItem } from '../services/appBacklog';
 
 /** Backlog voor wijzigingswensen: Claude (loopback + memory token) dient in, admins beheren, gebruikers zien hun eigen items. */
@@ -58,5 +60,29 @@ app.get('/', requireAdmin, async (req, res, next) => {
 });
 app.patch('/:id', requireAdmin, async (req, res, next) => {
   try { res.json(await updateBacklogItem(idOk(String(req.params.id)), req.user!.userId, req.ip ?? '', patchSchema.parse(req.body))); } catch (e) { next(e); }
+});
+/** Oppakken: item op bezig en Builder bouwt het in een eigen werkplek (klaarzetten voor uitrol, niet live). */
+app.post('/:id/pickup', requireAdmin, async (req, res, next) => {
+  try {
+    const id = idOk(String(req.params.id));
+    const r = await query<{ title: string; description: string }>(
+      "UPDATE app_backlog SET status='bezig', updated_at=now() WHERE id=$1 AND status IN ('nieuw','gepland') RETURNING title, description", [id]);
+    const it = r.rows[0];
+    if (!it) throw new AppError(409, 'Alleen items met status nieuw of gepland kunnen worden opgepakt');
+    try {
+      const prompt = [
+        `Pak backlogitem ${id} op en bouw het: "${it.title}".`,
+        `Omschrijving: ${it.description || '(geen)'}`,
+        'Het item staat al op bezig. Werk in de projectmap van deze installatie (de NAS, zie je instructies; maak .bak-<datum> kopieen voor je wijzigt), bouw met selfupdate -m "korte titel" backend|frontend (alleen klaarzetten, niet uitrollen: Sam rolt zelf uit).',
+        'Noteer na afloop de regel in CHANGELOG.md ("live nee (wachtrij #N)"), bij een zichtbare nieuwe functie ook RELEASE-NOTES.md, zet het backlogitem op klaar met changelog_ref, en meld in maximaal 1.200 tekens met op de eerste regel "Live: nee, uitrol nodig: ...".',
+      ].join('\n');
+      const d = await createDelegation(req.user!.userId, { agent: 'Builder', task: `Backlog: ${it.title}`.slice(0, 120), prompt }, null, { asAdmin: true });
+      await query("UPDATE app_backlog SET dev_note = COALESCE(dev_note || E'\\n', '') || $2 WHERE id=$1", [id, `Opgepakt door Builder (delegatie ${d.id})`]);
+      res.json({ ok: true, delegationId: d.id, conversationId: d.conversation_id });
+    } catch (e) {
+      await query("UPDATE app_backlog SET status='nieuw', updated_at=now() WHERE id=$1", [id]);
+      throw e;
+    }
+  } catch (e) { next(e); }
 });
 appBacklogRouter.use('/', app);

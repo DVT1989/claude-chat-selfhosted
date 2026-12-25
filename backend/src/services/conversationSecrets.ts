@@ -17,9 +17,10 @@ export function wipeSecretFiles(dir: string, labels: string[]): void {
 }
 
 /** Write this conversation's secrets as .secret-<label> (mode 600, owned by the run user). Returns the labels written. */
-export async function writeSecretFiles(conversationId: string, dir: string): Promise<string[]> {
+export async function writeSecretFiles(conversationId: string, dir: string, onlyUserId?: string): Promise<string[]> {
+  // shared project: only the secrets the asker gave himself (never those of another member of the chat)
   const rows = (await query<{ label: string; value_enc: string }>(
-    'SELECT label, value_enc FROM conversation_secrets WHERE conversation_id = $1', [conversationId])).rows;
+    'SELECT label, value_enc FROM conversation_secrets WHERE conversation_id = $1 AND ($2::uuid IS NULL OR user_id = $2::uuid)', [conversationId, onlyUserId ?? null])).rows;
   const written: string[] = [];
   for (const r of rows) {
     try {

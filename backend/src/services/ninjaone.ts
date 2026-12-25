@@ -52,6 +52,16 @@ export async function ninjaAccessToken(base: string, clientId: string, clientSec
 
 export async function testNinja(config: Record<string, unknown>, credentials: Record<string, unknown>): Promise<{ ok: boolean; message: string }> {
   const base = ninjaBase(config);
+  if (config.auth === 'oauth') {
+    // user login: never refresh here (a rotated refresh token would not be saved); use the stored access token when it is still valid
+    const exp = Number(credentials.expires_at ?? 0);
+    if (!credentials.refresh_token) return { ok: false, message: 'Niet ingelogd: gebruik "Inloggen met NinjaOne"' };
+    if (!credentials.access_token || exp < Date.now() + 60_000) return { ok: true, message: 'Ingelogd op eigen naam (token wordt bij gebruik vernieuwd)' };
+    try {
+      const r = await fetch(`${base}/v2/users?userType=TECHNICIAN`, { headers: { Authorization: `Bearer ${String(credentials.access_token)}`, Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+      return r.ok ? { ok: true, message: `Ingelogd op eigen naam bij ${base.replace('https://', '')}` } : { ok: false, message: `NinjaOne gaf HTTP ${r.status}` };
+    } catch { return { ok: false, message: `NinjaOne-server ${base} niet bereikbaar` }; }
+  }
   const id = String(credentials.client_id ?? '').trim();
   const secret = String(credentials.client_secret ?? '').trim();
   if (!base) return { ok: false, message: 'Kies een regio of vul een eigen adres in' };
@@ -88,8 +98,9 @@ export async function ninjaAuthFor(userId: string, connectorId: string): Promise
     `SELECT config, credentials_enc, is_active FROM connectors WHERE id = $1 AND user_id = $2 AND type = 'ninjaone'`, [connectorId, userId]);
   const row = r.rows[0];
   if (!row || !row.is_active || !row.credentials_enc) throw new Error('NinjaOne-koppeling niet beschikbaar of uitgeschakeld');
-  const c = JSON.parse(decrypt(row.credentials_enc)) as Record<string, unknown>;
   const base = ninjaBase(row.config);
+  if (row.config.auth === 'oauth') return { base, token: await (await import('./ninjaoneOauth')).oauthAccessToken(connectorId, row.credentials_enc) };
+  const c = JSON.parse(decrypt(row.credentials_enc)) as Record<string, unknown>;
   return { base, token: await ninjaAccessToken(base, String(c.client_id ?? ''), String(c.client_secret ?? '')) };
 }
 

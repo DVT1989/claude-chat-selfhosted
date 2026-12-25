@@ -7,12 +7,14 @@
  * Level "read": reading is fine, write markers (POST/PUT/PATCH/DELETE, GW, upload) are blocked.
  * Usage as hook: node m365Guard.js <base64 policy>; policy = { tenants: [{ alias, access: { slug: 'read'|'write' } }] }.
  */
-export interface GuardPolicy { tenants: Array<{ alias: string; access: Record<string, 'read' | 'write'> }> }
+import { detectPush, PUSH_DENIED_REASON } from '../services/gitPushPolicy';
+/** push: guard = push guard on (privileged runs and delegations), allowed = the Owner ordered a push/commit in this session. */
+export interface GuardPolicy { tenants: Array<{ alias: string; access: Record<string, 'read' | 'write'> }>; push?: { guard: boolean; allowed: boolean } }
 export interface HookInput { tool_name?: string; tool_input?: Record<string, unknown>; agent_id?: string; agent_type?: string }
 
+const GENERIC = /\.m365-|m365-[\w.-]*token|graph\.microsoft\.com|login\.microsoftonline\.com|\.m36\*|\.m\*|\.\*token|\*\.token|\.m365\b/i;
 /** Conversation login (Inloggen met 365): token file and proxy are for the main session only, never for subagents. */
 const SESSION = /\.m365login|m365login-|m365session|\.m3\w*\*|\.m\*|\*\.token|\.\*token/i;
-const GENERIC = /\.m365-|m365-[\w.-]*token|graph\.microsoft\.com|login\.microsoftonline\.com|\.m36\*|\.m\*|\.\*token|\*\.token|\.m365\b/i;
 const WRITE = /-X\s*['"]?(POST|PUT|PATCH|DELETE)\b|--request\s*['"]?(POST|PUT|PATCH|DELETE)|\bGW\b|--data|--upload-file|\s-d\s|\s-T\s|sendMail|\/send\b/i;
 
 /** The text of the tool input that can point at the token or Graph (not file contents that are only written). */
@@ -30,6 +32,10 @@ function targets(tool: string, input: Record<string, unknown>): string {
 
 /** Returns a reason when the call must be blocked, otherwise null. */
 export function decide(input: HookInput, policy: GuardPolicy): string | null {
+  if (input.tool_name === 'Bash' && policy.push?.guard && !policy.push.allowed) {
+    const cmd = typeof input.tool_input?.command === 'string' ? (input.tool_input.command as string) : '';
+    if (detectPush(cmd)) return PUSH_DENIED_REASON; // main thread and subagents alike
+  }
   const caller = input.agent_type || input.agent_id;
   if (!caller) return null; // main thread of the run: keeps its access
   const text = targets(String(input.tool_name ?? ''), input.tool_input ?? {});
@@ -61,8 +67,9 @@ if (require.main === module) {
         const policy = JSON.parse(Buffer.from(process.argv[2] ?? '', 'base64').toString('utf8')) as GuardPolicy;
         reason = decide(input, policy);
       } catch (err) {
-        // broken policy: closed for subagents, the main thread keeps working
-        if (input.agent_type || input.agent_id) reason = `Microsoft 365-bewaking kon de aanroep niet controleren: ${(err as Error).message}`;
+        // broken policy: closed for subagents, the main thread keeps working; a push is denied (fail closed)
+        if (input.tool_name === 'Bash' && detectPush(typeof input.tool_input?.command === 'string' ? (input.tool_input.command as string) : '')) reason = PUSH_DENIED_REASON;
+        if (!reason && (input.agent_type || input.agent_id)) reason = `Microsoft 365-bewaking kon de aanroep niet controleren: ${(err as Error).message}`;
       }
     }
     if (reason) {

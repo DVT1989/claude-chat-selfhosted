@@ -7,7 +7,7 @@ import clsx from 'clsx';
 import { WatchdogMailBanner } from '@/components/settings/WatchdogMailCard';
 import { useTranslations } from '@/lib/i18n';
 import { settingsGroups, isNavActive, visibleTabs, BEHEER_HREF, NavIcons, type NavItem } from '@/components/navItems';
-import { useAuthStore } from '@/lib/store';
+import { useAuthStore, useChatStore } from '@/lib/store';
 import MobileTopBar from '@/components/MobileTopBar';
 import { useNavIndicator } from '@/components/useNavIndicator';
 
@@ -17,6 +17,7 @@ import { useNavIndicator } from '@/components/useNavIndicator';
  */
 export default function SettingsLayout({ children }: { children: React.ReactNode }) {
   const user = useAuthStore((s) => s.user);
+  const releaseUnread = useChatStore((s) => s.releaseUnread);
   const pathname = usePathname() ?? '';
   const t = useTranslations('settings.layout');
   const n = useTranslations('nav');
@@ -137,6 +138,7 @@ export default function SettingsLayout({ children }: { children: React.ReactNode
                       <Link href={c.href} aria-current={on ? 'page' : undefined} className={clsx('sub-tab', on && 'sub-tab-on')}>
                         {icon('w-4 h-4')}
                         <span>{c.short}</span>
+                        {c.href === '/settings/nieuw' && releaseUnread > 0 && <span className="sub-tab-dot" role="img" aria-label={n('unreadNews')} />}
                       </Link>
                     </Fragment>
                   );

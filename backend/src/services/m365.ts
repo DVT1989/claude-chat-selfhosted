@@ -113,8 +113,8 @@ async function saveTenant(userId: string, tokens: Record<string, unknown>): Prom
 }
 
 /** Start a device-code login; the backend keeps polling until the user signed in (or it expired). */
-export async function startDeviceLogin(userId: string, pollMs?: number, save?: (tokens: Record<string, unknown>) => Promise<string>, scope: string = M365_SCOPES): Promise<DeviceLogin> {
-  const d = await form(`${loginBase()}/organizations/oauth2/v2.0/devicecode`, { client_id: M365_CLIENT_ID, scope });
+export async function startDeviceLogin(userId: string, pollMs?: number, save?: (tokens: Record<string, unknown>) => Promise<string>, scope: string = M365_SCOPES, tenant: string = 'organizations'): Promise<DeviceLogin> {
+  const d = await form(`${loginBase()}/${encodeURIComponent(tenant)}/oauth2/v2.0/devicecode`, { client_id: M365_CLIENT_ID, scope });
   if (!d.device_code) throw new Error(String(d.error_description ?? 'Microsoft gaf geen code terug'));
   const login: DeviceLogin = {
     userCode: String(d.user_code),
@@ -128,7 +128,7 @@ export async function startDeviceLogin(userId: string, pollMs?: number, save?: (
   void (async () => {
     while (pending.get(userId) === state && Date.now() < Date.parse(login.expiresAt)) {
       await new Promise((r) => setTimeout(r, interval));
-      const t = await form(`${loginBase()}/organizations/oauth2/v2.0/token`, {
+      const t = await form(`${loginBase()}/${encodeURIComponent(tenant)}/oauth2/v2.0/token`, {
         grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: M365_CLIENT_ID, device_code: String(d.device_code),
       }).catch(() => ({ error: 'network' }) as Record<string, unknown>);
       if (t.access_token) {

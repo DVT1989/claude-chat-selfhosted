@@ -26,6 +26,8 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
   const router = useRouter();
   const pathname = usePathname() ?? '';
   const { setConversations, setProjects, setTeams, setRefreshConversationId } = useChatStore();
+  const releaseUnread = useChatStore((s) => s.releaseUnread);
+  const tn = useTranslations('nav');
   const { setUser } = useAuthStore();
   const { top, groups } = useNav();
   // gliding marker on the rail's left edge, in the active section's colour
@@ -33,7 +35,7 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
   const beheerItem = groups.flat().find((i) => i.href === BEHEER_HREF);
   const railGroups = groups.map((g) => g.filter((i) => i.href !== BEHEER_HREF)).filter((g) => g.length > 0);
   const activeItem = [...top, ...groups.flat()].find((i) => isItemActive(pathname, i));
-  const profileOn = isNavActive(pathname, '/settings/profiel') || isNavActive(pathname, '/settings/mijn-claude');
+  const profileOn = isNavActive(pathname, '/settings/profiel') || isNavActive(pathname, '/settings/mijn-claude') || isNavActive(pathname, '/settings/nieuw');
   const activeColor = activeItem ? (activeItem.color ?? navColor(activeItem.href)) : 'var(--accent)';
   // Rail tooltip: fixed-position (portal) so the scrolling rail and the list pane cannot cover it
   const [tip, setTip] = useState<{ label: string; y: number } | null>(null);
@@ -187,15 +189,18 @@ export default function Sidebar({ withList = true }: { withList?: boolean }) {
         </div>
         <div className="rail-sep" />
         {beheerItem && railLink(beheerItem)}
-        <Link
-          href="/settings/profiel"
-          aria-label={t('profile')}
-          aria-current={profileOn ? 'page' : undefined}
-          className={clsx('rail-avatar my-1', profileOn && 'rail-avatar-on')}
-          {...tipProps(t('profile'))}
-        >
-          <AvatarTile className="w-full h-full rounded-[inherit] text-sm" />
-        </Link>
+        <div className="rail-avatar-wrap my-1">
+          <Link
+            href="/settings/profiel"
+            aria-label={t('profile')}
+            aria-current={profileOn ? 'page' : undefined}
+            className={clsx('rail-avatar', profileOn && 'rail-avatar-on')}
+            {...tipProps(t('profile'))}
+          >
+            <AvatarTile className="w-full h-full rounded-[inherit] text-sm" />
+          </Link>
+          {releaseUnread > 0 && <span className="nav-dot" role="img" aria-label={tn('unreadNews')} />}
+        </div>
         {tip && createPortal(<div className="rail-tip" role="tooltip" style={{ top: tip.y }}>{tip.label}</div>, document.body)}
       </nav>
 

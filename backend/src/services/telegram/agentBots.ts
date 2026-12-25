@@ -20,6 +20,8 @@ import { messengerPrompt } from '../messengerStyle';
 import { accountEvents } from '../claudeAccounts';
 import * as messenger from '../messenger';
 import * as tg from './api';
+import { imagesOf, saveImages } from './media';
+import { isAdminRole } from '../../roles';
 
 const POLL_TIMEOUT_SEC = 50;
 const RETRY_MS = 30_000;
@@ -280,7 +282,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean, opts: { group?: boo
   }
 
   async function startOnce(conv: { id: string; model: string; metadata: Record<string, unknown> }, role: string, language: string,
-    text: string, prompt: string, agentId?: string): Promise<Started> {
+    text: string, prompt: string, agentId?: string, attachmentIds: string[] = []): Promise<Started> {
     const { startConversationRun } = await import('../../routes/stream');
     let full = prompt;
     if (group) {
@@ -293,7 +295,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean, opts: { group?: boo
       }
       full = [prompt, GROUP_PROMPT, ctx].filter(Boolean).join('\n\n');
     }
-    return startConversationRun({ userId: bot.user_id, role: group ? 'user' : role, language, conv, userMessage: text, attachmentIds: [], appendSystemPrompt: full, agentId, guest: group });
+    return startConversationRun({ userId: bot.user_id, role: group ? 'user' : role, language, conv, userMessage: text, attachmentIds, appendSystemPrompt: full, agentId, guest: group });
   }
 
   return {
@@ -326,7 +328,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean, opts: { group?: boo
       afterReply: (_c: string, convId: string, q: string, a: string) => messenger.mirror(bot.user_id, 'telegram', convId, q, a),
       statusExtra: () => messenger.otherStatusLine(bot.user_id, 'telegram'),
     } : {}),
-    startRun: async (chatterId, convId, text, notify) => {
+    startRun: async (chatterId, convId, text, notify, images) => {
       const fail = (m: string) => ({ ok: true as const, reply: Promise.reject(new Error(m)) });
       if ((await getAuthStatus(bot.user_id)) !== 'authenticated') {
         return fail(owner ? 'Je Claude-account is niet gekoppeld (web-app, Instellingen, Claude Code).' : 'De eigenaar van deze bot heeft Claude nu niet gekoppeld.');
@@ -340,13 +342,17 @@ function depsFor(bot: BotRow, token: string, owner: boolean, opts: { group?: boo
       const role = owner ? (u?.role ?? 'user') : 'user';
       const language = u?.language ?? 'nl';
       const agents = await botAgents(bot);
+      let attachmentIds: string[] = [];
+      if (images?.length) {
+        try { attachmentIds = await saveImages(token, bot.user_id, convId, images); } catch (e) { return fail((e as Error).message); }
+      }
 
       const runClaude = async (question: string, extra = ''): Promise<string> => {
         const prompt = [bot.opt_full
           ? messengerPrompt('telegram', owner ? (u?.name ?? null) : who)
           : agentChatPrompt({ name: 'Claude', prompt: 'Je bent de assistent van de eigenaar van deze bot en helpt de gesprekspartner met zijn vraag.', knowledge: null }, who, bot.name), extra].filter(Boolean).join('\n\n');
         for (let attempt = 0; attempt < 8; attempt++) {
-          const started = await startOnce(conv, role, language, question, prompt);
+          const started = await startOnce(conv, role, language, question, prompt, undefined, attachmentIds);
           if (!started.busy) {
             const t = await waitForReply(started.assistantMsgId);
             return bot.opt_full ? t : cleanAgentAnswer(t);
@@ -363,7 +369,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean, opts: { group?: boo
           : agentChatPrompt({ name: 'Claude', prompt: 'Je bent de assistent van de eigenaar van deze bot en helpt de gesprekspartner met zijn vraag.', knowledge: null }, who, bot.name);
         const onSwitch = (cid: string, note: string) => { if (cid === conv.id) notify?.(note); };
         accountEvents.on('switch', onSwitch);
-        const started = await startOnce(conv, role, language, text, prompt);
+        const started = await startOnce(conv, role, language, text, prompt, undefined, attachmentIds);
         if (started.busy) { accountEvents.off('switch', onSwitch); return { ok: false, busy: true }; }
         const reply = waitForReply(started.assistantMsgId).then((t) => (bot.opt_full ? t : cleanAgentAnswer(t)));
         void reply.catch(() => undefined).finally(() => accountEvents.off('switch', onSwitch));
@@ -383,7 +389,7 @@ function depsFor(bot: BotRow, token: string, owner: boolean, opts: { group?: boo
           : agentChatPrompt(a, who, bot.name, solo), team].filter(Boolean).join('\n\n');
         const model = ['haiku', 'sonnet', 'opus'].includes(a.model) ? a.model : conv.model;
         for (let attempt = 0; attempt < 8; attempt++) {
-          const started = await startOnce({ ...conv, model }, role, language, question, prompt, a.id);
+          const started = await startOnce({ ...conv, model }, role, language, question, prompt, a.id, attachmentIds);
           if (!started.busy) {
             const t = await waitForReply(started.assistantMsgId);
             return stripOwnName(bot.opt_full ? t : cleanAgentAnswer(t), a.name);
@@ -561,13 +567,27 @@ function createHandler(bot: BotRow, token: string, signal: AbortSignal) {
     return groupBot.handleUpdate(link, { ...update, message: { ...msg, text } });
   }
 
+  const albumSeen = new Map<string, number>();
+  /** True for every photo of an album after the first one (within a minute). */
+  function albumRepeat(chatId: number, groupId: string | undefined): boolean {
+    if (!groupId) return false;
+    const now = Date.now();
+    for (const [k, t] of albumSeen) if (now - t > 60_000) albumSeen.delete(k);
+    const key = `${chatId}:${groupId}`;
+    const seen = albumSeen.has(key);
+    if (!seen) albumSeen.set(key, now);
+    return seen;
+  }
+
   return async function handleUpdate(update: TgUpdate<number>): Promise<void> {
     if (update.my_chat_member) return handleGroup(update);
     const msg = update.message;
-    if (!msg?.text || signal.aborted) return;
-    if (msg.chat.type && msg.chat.type !== 'private') return isGroupChat(msg.chat.type) ? handleGroup(update) : undefined;
+    const hasImage = imagesOf(msg).length > 0;
+    if ((!msg?.text && !(hasImage && msg)) || signal.aborted) return;
+    if (msg.chat.type && msg.chat.type !== 'private') return (msg.text && isGroupChat(msg.chat.type)) ? handleGroup(update) : undefined;
     const chatId = msg.chat.id;
-    const text = msg.text.trim();
+    const text = (msg.text ?? msg.caption ?? '').trim();
+    const repeat = albumRepeat(chatId, msg.media_group_id); // 2nd..nth photo of an album: one question, one rate-limit hit, one reply
     const name = ([msg.chat.first_name, msg.chat.last_name].filter(Boolean).join(' ') || msg.chat.username || String(chatId)).slice(0, 120);
     let c = await getChatter(bot.id, chatId);
 
@@ -591,15 +611,15 @@ function createHandler(bot: BotRow, token: string, signal: AbortSignal) {
       const r = await query(`INSERT INTO telegram_agent_chatters (bot_id, chat_id, name, username) VALUES ($1,$2,$3,$4)
          ON CONFLICT (bot_id, chat_id) DO NOTHING RETURNING id`, [bot.id, chatId, name, msg.chat.username ?? null]);
       if (r.rows.length) push(`${name} vraagt toegang tot ${bot.name}.`);
-      return send(chatId, AGENT_TEXT.requested);
+      return repeat ? undefined : send(chatId, AGENT_TEXT.requested);
     }
-    if (c.status === 'pending') return send(chatId, AGENT_TEXT.stillPending);
+    if (c.status === 'pending') return repeat ? undefined : send(chatId, AGENT_TEXT.stillPending);
     if (c.status !== 'approved') return; // denied or revoked: no answer, nothing runs
 
     const cmd = /^\/([a-z]+)(?:@\S+)?(?:\s|$)/i.exec(text)?.[1]?.toLowerCase() ?? null;
     if (cmd === 'start' || cmd === 'help') return send(chatId, await welcome(bot, c, await hasWa()));
     if (cmd && !bot.opt_commands) return; // commands off: one conversation, nothing else
-    if (!c.is_owner && !(cmd && KNOWN_COMMANDS.has(cmd)) && !(await allow(bot, c.id))) return send(chatId, AGENT_TEXT.rateLimited);
+    if (!repeat && !c.is_owner && !(cmd && KNOWN_COMMANDS.has(cmd)) && !(await allow(bot, c.id))) return send(chatId, AGENT_TEXT.rateLimited);
 
     let link = links.get(c.id);
     if (!link || link.chatId !== chatId) {

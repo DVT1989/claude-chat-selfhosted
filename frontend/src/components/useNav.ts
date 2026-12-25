@@ -1,8 +1,29 @@
 'use client';
 
+import { useEffect } from 'react';
 import { useAuthStore, useChatStore } from '@/lib/store';
 import { useTranslations } from '@/lib/i18n';
 import { NavIcons, settingsGroups, type NavItem } from '@/components/navItems';
+
+let releaseInFlight = false;
+/** Unread count of "Wat is nieuw" into the store: on mount and whenever the tab becomes visible again. */
+function useReleaseUnread(enabled: boolean) {
+  const setReleaseUnread = useChatStore((s) => s.setReleaseUnread);
+  useEffect(() => {
+    if (!enabled) return;
+    const load = async () => {
+      if (releaseInFlight || document.visibilityState !== 'visible') return;
+      releaseInFlight = true;
+      try {
+        const res = await fetch('/api/release-notes', { credentials: 'include' });
+        if (res.ok) setReleaseUnread(((await res.json()) as { unread?: number }).unread ?? 0);
+      } catch { /* the dot is optional */ } finally { releaseInFlight = false; }
+    };
+    void load();
+    document.addEventListener('visibilitychange', load);
+    return () => document.removeEventListener('visibilitychange', load);
+  }, [enabled, setReleaseUnread]);
+}
 
 /**
  * The main navigation, shared by the desktop rail and the phone tab bar so both always show the
@@ -32,6 +53,7 @@ export function useNav(): { top: NavItem[]; groups: NavItem[][]; phoneItems: Nav
       return { ...i, ...mark, ...(i.children ? { children: i.children.map((c) => (c.href === '/settings/adminprompt' ? { ...c, ...mark } : c)) } : {}) };
     }))
     .filter((items) => items.length > 0);
+  useReleaseUnread(!!user);
   const top: NavItem[] = [
     { href: '/chat', label: n('chats'), short: n('chats'), icon: NavIcons.chats, tint: '', badge: unreadChats, badgeLabel: sb('unreadChats', { n: unreadChats }) },
     { href: '/teams', label: n('teams'), short: n('teams'), icon: NavIcons.teams, tint: 'bg-[#7C6BD6]', color: '#7C6BD6', badge: teamBadge, badgeLabel: sb('unreadTeams', { n: teamBadge }) },

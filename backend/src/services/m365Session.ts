@@ -11,6 +11,7 @@ import { join } from 'path';
 import { query } from '../db';
 import { redis } from '../redis';
 import { encrypt, decrypt } from './crypto';
+import { normalizeTenant, GUID_RE } from './m365Tenant';
 import { M365_CLIENT_ID, M365_SCOPES, loginBase, graphBase, form, jwtClaims, startDeviceLogin, deviceLoginStatus, type DeviceLogin } from './m365';
 import { chownRun } from './runUsers';
 
@@ -40,6 +41,8 @@ type Tok = { access_token?: string; refresh_token?: string; id_token?: string; e
 export function explainEntraError(raw: string): string {
   const first = raw.split('\r\n')[0].split('\n')[0];
   if (/AADSTS65001|AADSTS90094|AADSTS65004|AADSTS90008|consent/i.test(first)) return 'Toestemming ontbreekt: een beheerder van deze tenant moet de Microsoft-client eerst goedkeuren. ' + first;
+  if (/AADSTS50020|AADSTS90072|AADSTS50177/i.test(first)) return 'Dit account heeft geen toegang tot deze tenant (geen GDAP-relatie of gastaccount). Kies een ander account. ' + first;
+  if (/AADSTS90002|AADSTS900023/i.test(first)) return 'Tenant niet gevonden: controleer het domein of de tenant-id in het blok. ' + first;
   return first;
 }
 
@@ -52,13 +55,14 @@ async function tokenCall(tenant: string, params: Record<string, string>): Promis
 const cache = new Map<string, { token: string; exp: number }>();
 
 /** Save the tokens of a finished device-code login with the conversation. */
-async function saveSession(userId: string, conversationId: string, t: Record<string, unknown>): Promise<string> {
+async function saveSession(userId: string, conversationId: string, t: Record<string, unknown>, wantTenant: string | null = null): Promise<string> {
   const access = String(t.access_token ?? '');
   if (!t.refresh_token) throw new Error('Microsoft gaf geen refresh token (offline_access niet toegestaan)');
   const claims = { ...jwtClaims(access), ...(t.id_token ? jwtClaims(String(t.id_token)) : {}) };
   const tenantId = String(claims.tid ?? '');
   const upn = String(claims.preferred_username ?? claims.upn ?? claims.unique_name ?? claims.email ?? '').trim();
   if (!tenantId || !upn) throw new Error('Geen tenant of account in het Microsoft-antwoord');
+  if (wantTenant && GUID_RE.test(wantTenant) && tenantId.toLowerCase() !== wantTenant) throw new Error(`Ingelogd in een andere tenant (${tenantId}) dan gevraagd (${wantTenant})`);
   let tenantName: string | null = null;
   try {
     const o = await fetch(`${graphBase()}/v1.0/organization?$select=displayName`, { headers: { Authorization: `Bearer ${access}` }, signal: AbortSignal.timeout(10000) });
@@ -76,10 +80,11 @@ async function saveSession(userId: string, conversationId: string, t: Record<str
 }
 
 /** Start a device-code login for this conversation; the backend polls until the user signed in or the code expired. */
-export async function startSessionLogin(userId: string, conversationId: string): Promise<DeviceLogin> {
+export async function startSessionLogin(userId: string, conversationId: string, tenantRaw?: unknown): Promise<DeviceLogin> {
+  const wantTenant = normalizeTenant(tenantRaw);
   if (!(await ownsConversation(userId, conversationId))) throw new Error('Gesprek niet gevonden');
   return startDeviceLogin(pendKey(conversationId), undefined, async (t) => {
-    const tenant = await saveSession(userId, conversationId, t);
+    const tenant = await saveSession(userId, conversationId, t, wantTenant);
     // the backend tells the conversation, not the browser: also when the tab was closed or the login was done on a phone
     void (async () => {
       const sess = await getSession(conversationId);
@@ -87,7 +92,7 @@ export async function startSessionLogin(userId: string, conversationId: string):
       await wakeConversation(conversationId, userId, `Ingelogd bij Microsoft 365 als ${sess?.upn ?? '?'} (${tenant})`, 'login');
     })().catch((e) => console.error('[m365session] wake after login failed:', (e as Error).message));
     return tenant;
-  }, SESSION_SCOPES);
+  }, SESSION_SCOPES, wantTenant ?? 'organizations');
 }
 
 /** Pending device-code login of this conversation (code to show, or the error), null when none. */

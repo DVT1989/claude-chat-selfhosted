@@ -12,7 +12,7 @@ interface TestResult {
   message: string;
 }
 
-type ConnectorType = 'git' | 'github' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'agenthub' | 'm365app' | 'api';
+type ConnectorType = 'git' | 'github' | 'ssh' | 'sftp' | 'ftp' | 'smb' | 'python' | 'sudo' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'agenthub' | 'm365app' | 'api' | 'gdap';
 
 /** GitHub token: who is it, and may it run Actions (checked on the first repo it can see). */
 async function testGithub(credentials: Record<string, unknown>): Promise<TestResult> {
@@ -74,6 +74,8 @@ export async function testConnector(
         return await (await import('./icloud')).testIcloud(config, credentials, 'imap');
       case 'outlook':
         return await (await import('./outlook')).testOutlook(credentials);
+      case 'gdap':
+        return credentials.refresh_token ? { ok: true, message: 'Ingelogd' } : { ok: false, message: 'Niet ingelogd' };
       case 'm365app':
         return await (await import('./m365app')).testM365app(config, credentials);
       case 'agenthub':

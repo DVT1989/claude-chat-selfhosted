@@ -95,6 +95,9 @@ services:
       # optional cap for automatic agent updates (empty = always the newest version)
       - AGENT_AUTO_UPDATE_MAX=${AGENT_AUTO_UPDATE_MAX:-}
       - UPDATE_GITHUB_TOKEN=${UPDATE_GITHUB_TOKEN:-}
+      - NINJAONE_OAUTH_CLIENT_ID=${NINJAONE_OAUTH_CLIENT_ID:-}
+      - NINJAONE_OAUTH_CLIENT_SECRET=${NINJAONE_OAUTH_CLIENT_SECRET:-}
+      - NINJAONE_OAUTH_BASE_URL=${NINJAONE_OAUTH_BASE_URL:-https://ticketing.example.com}
       # file service (services/files): shared key, limits per file/user and clean-up of large files (0 = unlimited / never)
       - FILES_KEY=${FILES_KEY:-}
       - FILES_URL=${FILES_URL:-http://files:8080}

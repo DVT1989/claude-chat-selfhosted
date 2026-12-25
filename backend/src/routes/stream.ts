@@ -23,6 +23,8 @@ import * as queue from '../services/messageQueue';
 import { convAccess, projectAccess, projectMembers, notifyMembers } from '../services/sharedProjects';
 import { projectRunInfo } from './projects';
 import { fixSharedProjectPerms } from '../services/claudeCode';
+import { ownerPushOrder } from '../services/gitPushPolicy';
+import { isAdminRole } from '../roles';
 import { agentAutoResumeOn, scheduleResume as scheduleAgentResume, type AgentResume } from '../services/scheduler';
 
 // Stop pressed: the queue waits until the user sends again. "Send now" aborts but keeps the queue going.
@@ -667,6 +669,10 @@ async function prepareAndRun(
       } catch (err) { console.error('[stream] direct agent failed:', err); }
     }
     connResult.rows = connResult.rows.filter(c => connectorAllowed(c.config ?? {}, runAgents));
+    // GDAP helpdesk: only the owner's own connector, in the main Claude or agent Mailer (never other agents, shared agents or projects)
+    const GDAP_AGENT_IDS = ['003dcc61-3e73-4a7d-ba07-3bff48e74d8f'];
+    connResult.rows = connResult.rows.filter((c) => c.type !== 'gdap'
+      || (c.owner_id === o.userId && !c.agent_id && !sharedProject && runAgents.every((a) => GDAP_AGENT_IDS.includes(a))));
     // Microsoft 365 is opt-in per agent (config.agent_access: agent id -> 'read' | 'write'; no entry = no access).
     // The owner's own main Claude (no agent in the run) keeps full access.
     connResult.rows = connResult.rows.filter((c) => {
@@ -796,6 +802,19 @@ async function prepareAndRun(
     } catch (err) {
       connectors[i].credentials = {};
       console.error('[stream] icloud token failed:', err);
+    }
+  }));
+
+  // GDAP helpdesk: per-run proxy token (read + propose only), never a Microsoft token
+  await Promise.all(connResult.rows.map(async (row, i) => {
+    if (row.type !== 'gdap') return;
+    try {
+      const { issueGdapToken, isGdapOwner } = await import('../services/gdap');
+      if (!(await isGdapOwner(row.owner_id))) throw new Error('not owner');
+      connectors[i].credentials = { token: await issueGdapToken(row.owner_id, row.id, conv.id) };
+    } catch (err) {
+      connectors[i].credentials = {};
+      console.error('[stream] gdap token failed:', err);
     }
   }));
 
@@ -1021,6 +1040,8 @@ async function prepareAndRun(
     appendSystemPrompt: [!o.agentId && !runAgents.length ? await mainCharacterBlock(o.userId) : '', !o.agentId && !runAgents.length ? await userFilesBlock(o.userId) : '', await styleBlock(o.userId), directAgentBlock, o.appendSystemPrompt].filter(Boolean).join('\n\n') || undefined,
     push: o.push,
     promptPrefix,
+    // push guard: only the Owner's own chat message with a plain order to commit/push unlocks pushing for this run (never tasks, resumes, delegations)
+    pushOrder: isAdminRole(o.role) && !o.auto && ownerPushOrder(userMessage),
   });
   return { busy: false, assistantMsgId };
 }
@@ -1544,7 +1565,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
   const SWITCH_NOTE = 'Ik doe even een snelle wissel naar mijn andere account: de tokens voor deze sessie zijn bijna op. Ik ga gewoon verder.';
   const CONTINUE_PROMPT = 'Je werd net onderbroken door een gebruikslimiet. Ga verder met mijn vorige vraag, precies waar je gebleven was.';
   // admin chat and its workplaces get every connector of the admin (also ssh, ftp, smb, sudo, m365), same as a normal chat
-  const ADMIN_RUN_TYPES: string[] = ['devices', 'github', 'lessons', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'agenthub', 'm365app', 'api', 'ssh', 'sftp', 'ftp', 'smb', 'git', 'm365', 'sudo', 'python', 'messenger'];
+  const ADMIN_RUN_TYPES: string[] = ['devices', 'github', 'lessons', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'agenthub', 'm365app', 'api', 'gdap', 'ssh', 'sftp', 'ftp', 'smb', 'git', 'm365', 'sudo', 'python', 'messenger'];
   if (isSystemConv) {
     const skipped = connectors.filter(c => !ADMIN_RUN_TYPES.includes(c.type));
     if (skipped.length) console.log(`[stream] admin-run ${conv.id}: niet meegegeven ${skipped.map(c => `${c.type}:${c.name}`).join(', ')}`);
@@ -1554,7 +1575,7 @@ async function runConversationTask(args: RunArgs): Promise<void> {
     const onEv = (ev: unknown) => handleEvent(ev as { type: string; [key: string]: unknown });
     const result = isSystemConv
       ? await runTask(userId, message, sid, onEv, abort.signal, connectors.filter(c => ADMIN_RUN_TYPES.includes(c.type)), ensureAdminProjectWorkspace(userId, language ?? 'nl', !!(conv.metadata as { delegation_id?: string }).delegation_id),
-          language, first ? attachmentInfos : [], effectiveModel, { privileged: true, appendSystemPrompt: args.appendSystemPrompt, conversationId: conv.id, werkplek: !!(conv.metadata as { delegation_id?: string }).delegation_id, promptSuggestions })
+          language, first ? attachmentInfos : [], effectiveModel, { privileged: true, appendSystemPrompt: args.appendSystemPrompt, conversationId: conv.id, werkplek: !!(conv.metadata as { delegation_id?: string }).delegation_id, promptSuggestions, pushOrder: args.pushOrder })
       : await runTask(userId, message, sid, onEv, abort.signal, connectors, undefined,
           language, first ? attachmentInfos : [], effectiveModel, { appendSystemPrompt: args.appendSystemPrompt, conversationId: conv.id, project: args.project, readOnly: !!(conv.metadata as { federation_consult?: string }).federation_consult, promptSuggestions });
     if (args.project?.shared) fixSharedProjectPerms(args.project.id, args.project.shared.gid);

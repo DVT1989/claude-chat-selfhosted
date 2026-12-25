@@ -40,9 +40,15 @@ export interface Delegation {
   open_points: string[]; open_resolved_at: string | null; nudges: number; status_at: string | null;
   /** latest interim report of an agent in the workplace, shown in the parent card while the workplace still runs */
   interim_summary: string | null;
+  /** when the last interim report came in this round (null = none yet) */
+  interim_at: string | null;
+  /** when the parent was told this workplace waits too long for a report (null = not told this round) */
+  wait_notified_at: string | null;
+  /** round number: 1 at the start, +1 for every new round after done/failed/stopped */
+  rounds: number;
 }
 const COLS = `id, user_id, agent_id, parent_conversation_id, conversation_id, title, status, result_summary, prompt,
-  parent_message_id, privileged, error, created_at, started_at, finished_at, reported_at, open_points, open_resolved_at, nudges, status_at, interim_summary`;
+  parent_message_id, privileged, error, created_at, started_at, finished_at, reported_at, open_points, open_resolved_at, nudges, status_at, interim_summary, interim_at, wait_notified_at, rounds`;
 /** A workplace that stopped before its task was done is sent back this many times, then it counts as not finished. */
 export const MAX_NUDGES = 2;
 /** At most this many automatic wake-ups of one parent conversation per hour (no endless ping-pong). */
@@ -54,6 +60,11 @@ const STALE_INTERRUPTED_MS = 15 * 60_000;
 /** Open points of a workplace stay in front of Claude in the parent this long, unless resolved. */
 const OPEN_POINTS_DAYS = 14;
 const BOOT_AT = Date.now();
+/** No interim or final report after this many minutes: the parent gets one notice (DELEGATION_WAIT_MIN, 0 = off). */
+export function waitMinutes(raw: string | undefined = process.env.DELEGATION_WAIT_MIN): number {
+  const n = raw === undefined || raw.trim() === '' ? 20 : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, 24 * 60) : 20;
+}
 
 export async function ensureDelegationsSchema(): Promise<void> {
   await query(`
@@ -90,6 +101,9 @@ export async function ensureDelegationsSchema(): Promise<void> {
   await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS nudges INT NOT NULL DEFAULT 0');
   await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ');
   await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS interim_summary TEXT');
+  await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS interim_at TIMESTAMPTZ');
+  await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS wait_notified_at TIMESTAMPTZ');
+  await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS rounds INT NOT NULL DEFAULT 1');
   // Claude runs are children of the backend: a run still 'running' at boot died with the previous process.
   // resumeInterrupted continues it in its own conversation; that run start sets it to 'running' again.
   await query(`UPDATE agent_delegations SET status = 'interrupted', error = 'Onderbroken door een herstart', status_at = now() WHERE status = 'running'`);
@@ -248,6 +262,7 @@ export async function showCardAgain(userId: string, id: string, runConv: string)
 function prefixFor(d: Delegation, agent: Agent, parentTitle: string | null): string {
   return [
     `[Werkplek van ${agent.name}: deze opdracht is gedelegeerd${parentTitle ? ` vanuit het gesprek "${parentTitle}"` : ''}. De gebruiker kijkt niet live mee; vraag dus niets tussendoor, maar maak de taak zo goed mogelijk af. Is er voor iets ingrijpends een akkoord nodig, doe dat dan niet en zet het onder "Open punten" aan het eind.]`,
+    `Regel: git push (ook via gh of een andere git-remote) en committen doe je alleen na een uitdrukkelijke opdracht van de Eigenaar in dit gesprek. Zonder die opdracht wordt een push geweigerd en gelogd (risico hoog); commit en push dan niet, maar zet het onder "Open punten".`,
     `Geef deze taak met de Agent-tool aan ${agent.name} (subagent_type "${agent.slug}"), op de voorgrond: gebruik geen run_in_background, wacht op het antwoord. Samenwerken met collega's (Vraag aan / Overdracht aan) handel je hier af zoals gewoonlijk, met de Agent-tool en SendMessage. Delegeer niet opnieuw via /agents/claude/delegate.`,
     `Is er een stopmoment, einddatum of afgesproken eindpunt bereikt, sluit dan meteen af met je eindverslag; geen extra rondes of nieuwe stappen.`,
     `Sluit je beurt pas af als het eindverslag van ${agent.name} binnen is; een beurt die eindigt terwijl ${agent.name} nog werkt, telt als niet afgerond en komt terug.`,
@@ -335,8 +350,11 @@ export async function pump(onlyUser?: string): Promise<void> {
 export async function onRunStarted(conversationId: string, metadata: Record<string, unknown>): Promise<void> {
   if (!metadata?.delegation_id) return;
   // also after done/failed: a steering message from the card starts a new round, the card shows it live again
+  // a new round after done/failed/stopped: report again to the parent, recount the open points, restart the wait clock
   const d = (await query<Delegation>(`UPDATE agent_delegations SET status = 'running', error = NULL, finished_at = NULL, reported_at = NULL,
-      started_at = COALESCE(started_at, now()), status_at = now()
+      started_at = COALESCE(started_at, now()), status_at = now(), interim_at = NULL, wait_notified_at = NULL,
+      rounds = rounds + CASE WHEN status IN ('done', 'failed', 'stopped') THEN 1 ELSE 0 END,
+      open_resolved_at = CASE WHEN status IN ('done', 'failed', 'stopped') THEN NULL ELSE open_resolved_at END
     WHERE id = $1 AND status IN ('queued', 'interrupted', 'done', 'failed', 'stopped') RETURNING ${COLS}`, [metadata.delegation_id]).catch(() => null))?.rows[0];
   // the card in the parent shows the new round live again instead of "Klaar"
   // not awaited: updateCard may wait for a streaming parent, the run must not wait for that
@@ -396,7 +414,7 @@ export async function reportInterim(convId: string, content: string, isError: bo
     const text = shortText(cleanAgentReport(content ?? ''), 220);
     if (text.length < 20 || /^Klaar\. Het verslag staat/i.test(text) || /^Bericht doorgegeven/i.test(text)) return;
     const d = (await query<Delegation>(
-      `UPDATE agent_delegations SET interim_summary = $2 WHERE conversation_id = $1 AND status = 'running' RETURNING ${COLS}`, [convId, text])).rows[0];
+      `UPDATE agent_delegations SET interim_summary = $2, interim_at = now(), wait_notified_at = NULL WHERE conversation_id = $1 AND status = 'running' RETURNING ${COLS}`, [convId, text])).rows[0];
     if (d) await updateCard(d);
   } catch (e) { console.error('[delegations] interim report failed:', (e as Error).message); }
 }
@@ -536,9 +554,9 @@ async function agentName(d: Pick<Delegation, 'user_id' | 'agent_id'>): Promise<s
 }
 
 /** Pure (tested): the auto message that wakes the parent when a workplace finished. Its first line is parsed by the chat (MessageBubble). */
-export function parentWakeText(o: { agent: string; title: string; outcome: 'klaar' | 'niet afgerond' | 'mislukt'; summary: string; openPoints: string[]; conversationId: string }): string {
+export function parentWakeText(o: { agent: string; title: string; outcome: 'klaar' | 'niet afgerond' | 'mislukt'; summary: string; openPoints: string[]; conversationId: string; round?: number }): string {
   return [
-    `[Automatisch bericht van de app] De werkplek van ${o.agent} is ${o.outcome}: ${o.title}`,
+    `[Automatisch bericht van de app] De werkplek van ${o.agent} is ${o.outcome}: ${o.title}${o.round && o.round > 1 ? ` (ronde ${o.round})` : ''}`,
     `Samenvatting: ${o.summary || '(geen)'}`,
     o.openPoints.length ? `Open punten:\n${o.openPoints.map((p) => `- ${p}`).join('\n')}` : 'Open punten: geen',
     `Het volledige verslag staat in gesprek ${o.conversationId} (GET /history/claude/conversation/<id>); haal het alleen op als je het nodig hebt.`,
@@ -565,7 +583,7 @@ async function wakeParent(d: Delegation, outcome: 'klaar' | 'niet afgerond' | 'm
          FROM conversations c WHERE c.id = $1 AND c.user_id = $2 AND c.status != 'deleted'`, [d.parent_conversation_id, d.user_id])).rows[0];
     if (!p) return;
     if (Number(p.wakes) >= MAX_WAKES_PER_HOUR) { console.log(`[delegations] ${d.id.slice(0, 8)}: parent woke ${p.wakes}x this hour, report waits for the next turn`); return; }
-    const text = parentWakeText({ agent: await agentName(d), title: d.title, outcome, summary: d.result_summary ?? '', openPoints: d.open_points ?? [], conversationId: d.conversation_id });
+    const text = parentWakeText({ agent: await agentName(d), title: d.title, outcome, summary: d.result_summary ?? '', openPoints: d.open_points ?? [], conversationId: d.conversation_id, round: d.rounds });
     // claim the report first, so the next user turn does not tell it a second time
     const claimed = await query('UPDATE agent_delegations SET reported_at = now() WHERE id = $1 AND reported_at IS NULL', [d.id]);
     if (!claimed.rowCount) return;
@@ -574,6 +592,54 @@ async function wakeParent(d: Delegation, outcome: 'klaar' | 'niet afgerond' | 'm
     if (!woke) await query('UPDATE agent_delegations SET reported_at = NULL WHERE id = $1', [d.id]).catch(() => {});
     else console.log(`[delegations] ${d.id.slice(0, 8)}: parent ${p.id.slice(0, 8)} woken (${outcome})`);
   } catch (e) { console.error('[delegations] wake parent failed:', (e as Error).message); }
+}
+
+/** Pure (tested): has this round waited long enough for a report, and was the parent not told yet? */
+export function isWaitingTooLong(o: { status: string; interimAt: Date | null; statusAt: Date | null; notifiedAt: Date | null; now: Date; minutes: number }): boolean {
+  if (o.minutes <= 0 || o.status !== 'running' || o.notifiedAt) return false;
+  const since = o.interimAt ?? o.statusAt;
+  return !!since && o.now.getTime() - since.getTime() >= o.minutes * 60_000;
+}
+
+/** Pure (tested): the auto message that tells the parent a workplace has not reported for a while. */
+export function waitNoticeText(o: { agent: string; title: string; minutes: number; status: string; conversationId: string; delegationId: string; interim?: string | null }): string {
+  return [
+    `[Automatisch bericht van de app] De werkplek van ${o.agent} wacht al ${o.minutes} min op een verslag: ${o.title}`,
+    `Status: ${o.status}, nog geen ${o.interim ? 'nieuw tussen- of eind' : 'tussen- of eind'}verslag.${o.interim ? ` Laatste tussenverslag: ${o.interim}` : ''}`,
+    `De werkplek staat in gesprek ${o.conversationId} (GET /history/claude/conversation/<id>). Dit is de enige melding voor deze ronde.`,
+    '',
+    'Dit bericht komt niet van de gebruiker. Kijk kort hoe het ervoor staat en kies:',
+    `- laat het doorlopen als het werk nog bezig is (de agent blijft werken);`,
+    `- stuur bij: POST /agents/claude/delegations/${o.delegationId}/message;`,
+    `- stop het: POST /agents/claude/delegations/${o.delegationId}/stop, en meld de gebruiker kort wat je deed.`,
+  ].join('\n');
+}
+
+/** Tell the parent once per round about a workplace without any report. Never throws. */
+export async function watchWaiting(): Promise<void> {
+  const minutes = waitMinutes();
+  if (minutes <= 0) return;
+  const rows = (await query<Delegation>(`SELECT ${COLS} FROM agent_delegations
+     WHERE status = 'running' AND wait_notified_at IS NULL AND parent_conversation_id IS NOT NULL
+       AND COALESCE(interim_at, status_at, started_at) < now() - make_interval(mins => $1) ORDER BY created_at LIMIT 10`, [minutes])).rows;
+  for (const d of rows) {
+    try {
+      if (!isWaitingTooLong({ status: d.status, interimAt: d.interim_at ? new Date(d.interim_at) : null, statusAt: new Date(d.status_at ?? d.started_at ?? d.created_at), notifiedAt: null, now: new Date(), minutes })) continue;
+      const p = (await query<{ id: string; wakes: string }>(
+        `SELECT c.id, (SELECT count(*) FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user' AND m.metadata->>'auto' = 'report'
+                         AND m.created_at > now() - interval '1 hour') AS wakes
+           FROM conversations c WHERE c.id = $1 AND c.user_id = $2 AND c.status != 'deleted'`, [d.parent_conversation_id, d.user_id])).rows[0];
+      if (!p || Number(p.wakes) >= MAX_WAKES_PER_HOUR) continue; // no parent: nothing to tell; cap: try again later
+      // claim first: one notice per round, even when pumps overlap
+      const claimed = await query(`UPDATE agent_delegations SET wait_notified_at = now() WHERE id = $1 AND status = 'running' AND wait_notified_at IS NULL`, [d.id]);
+      if (!claimed.rowCount) continue;
+      const text = waitNoticeText({ agent: await agentName(d), title: d.title, minutes, status: 'bezig', conversationId: d.conversation_id, delegationId: d.id, interim: d.interim_summary });
+      const { wakeConversation } = await import('../routes/stream');
+      const woke = await wakeConversation(p.id, d.user_id, text, 'report');
+      if (!woke) await query('UPDATE agent_delegations SET wait_notified_at = NULL WHERE id = $1', [d.id]).catch(() => {});
+      else console.log(`[delegations] ${d.id.slice(0, 8)}: parent told, no report for ${minutes} min`);
+    } catch (e) { console.error(`[delegations] wait notice ${d.id} failed:`, (e as Error).message); }
+  }
 }
 
 /** Pure (tested): the auto message that sends a workplace back to finish its task. */
@@ -855,6 +921,6 @@ export async function getDelegation(userId: string, id: string): Promise<Delegat
 
 export function startDelegations(): void {
   setTimeout(() => void pump().catch(() => {}), 15_000).unref();
-  setInterval(() => { void pump().catch(() => {}); void watchStuck().catch((e) => console.error('[delegations] watchdog failed:', e)); }, PUMP_MS).unref();
+  setInterval(() => { void pump().catch(() => {}); void watchStuck().catch((e) => console.error('[delegations] watchdog failed:', e)); void watchWaiting().catch((e) => console.error('[delegations] wait watch failed:', e)); }, PUMP_MS).unref();
   console.log('✓ Delegaties gestart (30s)');
 }

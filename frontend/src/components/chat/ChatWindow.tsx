@@ -369,7 +369,8 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
   const [convAttachments, setConvAttachments] = useState<Attachment[]>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
   /** running chunked upload: name, 0..1 and a cancel handle (video and big files) */
-  const [uploadProg, setUploadProg] = useState<{ name: string; frac: number; big: boolean } | null>(null);
+  const [uploadProg, setUploadProg] = useState<{ name: string; frac: number; big: boolean; file?: File; failed?: string; leaving?: boolean } | null>(null);
+  const uploadGen = useRef(0);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
@@ -1496,6 +1497,7 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
   async function uploadFiles(files: File[]) {
     if (!files.length) return;
     setUploadingFile(true);
+    let cancelled = false, failedBig = false;
     try {
       for (const f of files) {
         // pasted screenshots are all called "image.png"; give them a readable name
@@ -1505,19 +1507,31 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
         const big = named.size > 20 * 1024 * 1024 || /^video\//i.test(named.type) || /\.(mp4|m4v|mov|mkv|avi|webm|wmv|mpe?g|3gp|mts|m2ts|flv)$/i.test(named.name);
         const ac = new AbortController();
         uploadAbortRef.current = ac;
+        uploadGen.current++;
         if (big) setUploadProg({ name: named.name, frac: 0, big });
+        else setUploadProg(null);
         try {
           const att = await attachmentsApi.upload(conversationId, named, { signal: ac.signal, onProgress: big ? (frac) => setUploadProg({ name: named.name, frac, big }) : undefined });
           setConvAttachments(prev => [...prev, att]);
         } catch (err) {
-          if ((err as Error).name === 'AbortError') break; // cancelled by the user: no error
+          if ((err as Error).name === 'AbortError') { cancelled = true; break; } // cancelled by the user: no error
+          if (big) { // keep the chip: 'Opnieuw' resumes from the last finished chunk (session in localStorage + HEAD)
+            failedBig = true;
+            setUploadProg({ name: named.name, frac: 0, big, file: named, failed: (err as Error).message || 'Upload mislukt' });
+            break;
+          }
           throw err;
-        } finally { uploadAbortRef.current = null; setUploadProg(null); }
+        } finally { uploadAbortRef.current = null; }
       }
     } catch (err) {
       setError(classifyError(err));
     } finally {
       setUploadingFile(false);
+      if (!failedBig) { // chip fades out like att-chip is-leaving (150 ms), unless a new upload started meanwhile
+        const gen = ++uploadGen.current;
+        setUploadProg(p => p && { ...p, leaving: true });
+        setTimeout(() => { if (uploadGen.current === gen) setUploadProg(null); }, cancelled ? 150 : 0);
+      }
     }
   }
 
@@ -1910,10 +1924,19 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
         )}
         {(convAttachments.length > 0 || uploadProg) && (
           <div className="flex flex-wrap gap-2 mb-2 pt-1.5">
-            {uploadProg && (
-              <div className="att-chip flex items-center gap-2 bg-(--input) border border-(--border) rounded-lg px-2 py-1 text-xs text-(--text) self-center" role="progressbar" aria-label={`${uploadProg.name} uploaden`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(uploadProg.frac * 100)}>
+            {uploadProg && (uploadProg.failed ? (
+              <div className="att-chip flex items-center gap-2 bg-(--input) border border-(--bad) rounded-lg px-2 py-1 text-xs text-(--text) self-center" role="status">
                 <span className="max-w-[140px] truncate">{uploadProg.name}</span>
-                <span className="relative w-20 h-1.5 rounded-full bg-(--border) overflow-hidden shrink-0">
+                <span className="text-(--bad)">Upload mislukt</span>
+                <button onClick={() => { const f = uploadProg.file; setUploadProg(null); if (f) void uploadFiles([f]); }} className="min-h-11 px-3 rounded-lg text-xs font-medium text-(--bad) border border-(--bad) hover:bg-(--bad) hover:text-white transition-colors shrink-0">Opnieuw</button>
+                <button onClick={() => { const gen = ++uploadGen.current; setUploadProg(p => p && { ...p, leaving: true }); setTimeout(() => { if (uploadGen.current === gen) setUploadProg(null); }, 150); }} className="relative text-(--muted) hover:text-(--bad) transition-colors shrink-0 before:content-[''] before:absolute before:-inset-3" title="Sluiten" aria-label="Melding sluiten">
+                  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
+                </button>
+              </div>
+            ) : (
+              <div className={clsx('att-chip flex items-center gap-2 bg-(--input) border border-(--border) rounded-lg px-2 py-1 text-xs text-(--text) self-center', uploadProg.leaving && 'is-leaving')} {...(uploadProg.leaving ? { role: 'status' } : { role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(uploadProg.frac * 100) })} aria-label={`${uploadProg.name} uploaden`}>
+                <span className="max-w-[140px] truncate">{uploadProg.name}</span>
+                <span className="relative w-20 h-1.5 rounded-full bg-[color-mix(in_srgb,var(--text)_16%,transparent)] overflow-hidden shrink-0">
                   <span className="upl-bar absolute inset-y-0 left-0 rounded-full bg-(--accent)" style={{ width: `${Math.round(uploadProg.frac * 100)}%` }} />
                 </span>
                 <span className="tabular-nums text-(--muted) w-8 text-right">{Math.round(uploadProg.frac * 100)}%</span>
@@ -1921,7 +1944,7 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
                   <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
                 </button>
               </div>
-            )}
+            ))}
             {convAttachments.map(att => att.mime_type.startsWith('image/') ? (
               <div key={att.id} className={clsx('relative group/att att-chip', leavingAtts.has(att.id) && 'is-leaving')}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -2126,7 +2149,7 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
                   onClick={() => changeModel('__default__')}
                   className={`w-full text-left px-3 py-2.5 glass-menu-item text-xs border-b border-(--border) ${convModel === '' ? 'bg-(--lg-sel)' : ''}`}
                 >
-                  <div className="font-medium text-(--text)">Standaard ({effectiveDefault})</div>
+                  <div className="font-medium text-(--text)">Standaard ({availableModels.find(m => m.id === effectiveDefault)?.label.replace(/ \(latest\)$/, '') ?? effectiveDefault})</div>
                   <div className="text-(--muted) text-[11px] mt-0.5">{tr('modelDefaultHint')}</div>
                 </button>
                 {availableModels.filter(m => m.category === 'alias').map(m => (

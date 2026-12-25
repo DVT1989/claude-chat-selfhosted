@@ -990,7 +990,7 @@ export const secretsApi = {
 
 export const m365SessionApi = {
   status: (convId: string) => request<{ connected: boolean; upn?: string; tenantId?: string; tenantName?: string | null; name?: string | null; pending?: { status: 'pending' | 'done' | 'error'; message: string | null; code: string; url: string; expiresAt: string } }>(`/m365session/${convId}`, { cache: 'no-store' }),
-  start: (convId: string) => request<{ code: string; url: string; expiresAt: string }>('/m365session/start', { method: 'POST', body: JSON.stringify({ conversationId: convId }) }),
+  start: (convId: string, tenant?: string | null) => request<{ code: string; url: string; expiresAt: string }>('/m365session/start', { method: 'POST', body: JSON.stringify({ conversationId: convId, ...(tenant ? { tenant } : {}) }) }),
   logout: (convId: string) => request<{ ok: boolean }>(`/m365session/${convId}`, { method: 'DELETE' }),
 };
 

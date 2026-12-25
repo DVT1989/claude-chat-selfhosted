@@ -1,5 +1,6 @@
 'use client';
 
+import GdapProposal from './GdapProposal';
 import UserAvatar from '@/components/UserAvatar';
 import ClaudeLogo from '@/components/ClaudeLogo';
 import { useTranslations } from '@/lib/i18n';
@@ -17,20 +18,23 @@ const isVideoAtt = (a: { mime_type: string; original_name: string }) => a.mime_t
 /** Video in the chat: native player with HTTP Range (seeking) and the poster made by the files service. */
 function VideoAttachment({ conversationId, att }: { conversationId: string; att: NonNullable<Message['attachments']>[number] }) {
   const [failed, setFailed] = useState(false);
+  const [tries, setTries] = useState(0);
+  const [meta, setMeta] = useState(false);
   const base = `/api/conversations/${conversationId}/attachments/${att.id}`;
   if (failed) {
     return (
-      <div className="chat-video-gone flex items-center gap-1.5 bg-(--border) rounded-lg px-2 py-1.5 text-xs text-(--muted)">
+      <div className="chat-video-gone flex flex-wrap items-center gap-x-3 gap-y-0 bg-[color-mix(in_srgb,var(--text)_16%,transparent)] rounded-lg px-2 py-1.5 text-sm text-(--muted)">
         <svg className="w-3 h-3 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.55-2.28A1 1 0 0121 8.62v6.76a1 1 0 01-1.45.9L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
         <span className="max-w-[160px] truncate">{att.original_name}</span>
-        <a href={`${base}/content?download=1`} className="underline hover:text-(--text)">Downloaden</a>
+        <a href={`${base}/content?download=1`} className="underline hover:text-(--text) inline-flex items-center min-h-11">Downloaden</a>
+        <button type="button" onClick={() => { setFailed(false); setMeta(false); setTries(n => n + 1); }} className="underline hover:text-(--text) inline-flex items-center min-h-11">Opnieuw proberen</button>
       </div>
     );
   }
   return (
     // eslint-disable-next-line jsx-a11y/media-has-caption
-    <video className="chat-video" src={`${base}/content`} poster={`${base}/poster`} controls playsInline preload="metadata"
-      aria-label={att.original_name} onError={() => setFailed(true)} />
+    <video key={tries} className={clsx('chat-video', !meta && 'is-loading')} src={`${base}/content`} poster={`${base}/poster`} controls playsInline preload="metadata"
+      aria-label={att.original_name} onLoadedMetadata={() => setMeta(true)} onError={() => setFailed(true)} />
   );
 }
 import { format } from 'date-fns';
@@ -44,6 +48,8 @@ import { useCodePanel } from './CodePanel';
 import { FileCard, LiveFileCard } from './FileCard';
 import PlanningCard from './PlanningCard';
 import WerkblokCard from './WerkblokCard';
+import OverzichtCard from './OverzichtCard';
+import UrenCard from './UrenCard';
 import ChoiceList, { ChoiceMsgCtx, ChoiceLiveCtx } from './ChoiceList';
 import TicketList from './TicketList';
 import DeviceLoginCard from './DeviceLoginCard';
@@ -208,8 +214,13 @@ const mdComponents = {
     if (/\blanguage-keuze\b/.test(code?.props?.className ?? '')) {
       return <ChoiceList src={String(code?.props?.children ?? '')} />;
     }
+    if (/\blanguage-gdap-voorstel\b/.test(code?.props?.className ?? '')) {
+      return <GdapProposal src={String(code?.props?.children ?? '')} />;
+    }
     if (/\blanguage-planning\b/.test(code?.props?.className ?? '')) return <PlanningCard src={String(code?.props?.children ?? '')} />;
     if (/\blanguage-werkblok\b/.test(code?.props?.className ?? '')) return <WerkblokCard src={String(code?.props?.children ?? '')} />;
+    if (/\blanguage-uren\b/.test(code?.props?.className ?? '')) return <UrenCard src={String(code?.props?.children ?? '')} />;
+    if (/\blanguage-overzicht\b/.test(code?.props?.className ?? '')) return <OverzichtCard src={String(code?.props?.children ?? '')} />;
     if (/\blanguage-tickets\b/.test(code?.props?.className ?? '')) {
       return <TicketList src={String(code?.props?.children ?? '')} />;
     }
@@ -736,7 +747,9 @@ const MessageBubble = memo(function MessageBubble({ message, still, sent, flying
   if (isUser && (message.metadata?.auto === 'report' || message.metadata?.auto === 'login' || message.metadata?.auto === 'nudge')) {
     const kind = message.metadata.auto;
     const m = kind === 'report' ? /De werkplek van (.+?) is (klaar|niet afgerond|mislukt)/.exec(message.content) : null;
-    const label = kind === 'login' ? message.content.split('\n')[0]
+    const w = kind === 'report' ? /De werkplek van (.+?) wacht al (\d+) min op een verslag/.exec(message.content) : null;
+    const label = w ? `${w[1]} wacht al ${w[2]} min op een verslag`
+      : kind === 'login' ? message.content.split('\n')[0]
       : kind === 'nudge' ? 'Taak nog niet af: automatisch verder'
       : m ? `${m[1]} is ${m[2]}: ik ga verder` : 'Werkplek afgerond: ik ga verder';
     return (

@@ -9,7 +9,7 @@ import { userForMemoryToken } from '../services/memory';
 
 export const connectorsRouter = Router();
 
-const CONNECTOR_TYPES = ['git', 'github', 'ssh', 'sftp', 'ftp', 'smb', 'python', 'sudo', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'agenthub', 'm365app', 'api'] as const;
+const CONNECTOR_TYPES = ['git', 'github', 'ssh', 'sftp', 'ftp', 'smb', 'python', 'sudo', 'focustrack', 'google-search-console', 'ninjaone', 'gripp', 'icloud', 'gmail', 'imap', 'outlook', 'agenthub', 'm365app', 'api', 'gdap'] as const;
 type ConnectorType = (typeof CONNECTOR_TYPES)[number];
 
 // ── Own connectors from a normal chat (loopback + memory token). Database work only: no secrets in or out ──
@@ -117,6 +117,7 @@ connectorsRouter.post('/', async (req: Request, res: Response, next) => {
   try {
     const body = connectorSchema.parse(req.body);
     if (body.type === 'google-search-console') throw new AppError(400, 'Deze koppeling maak je met Inloggen met Google');
+    if (body.type === 'gdap') throw new AppError(400, 'GDAP koppel je met Inloggen (Instellingen > Koppelingen)');
     if (body.type === 'outlook') throw new AppError(400, 'Outlook.com koppel je met Inloggen met Microsoft (Instellingen > E-mail)');
 
     body.config = await cleanConfig(req.user!.userId, body.config);
@@ -234,7 +235,7 @@ connectorsRouter.post('/:id/test', async (req: Request, res: Response, next) => 
       credentials = JSON.parse(decrypt(credentials_enc));
     }
 
-    const testResult = (type as string) === 'm365' ? await testM365Tenant(req.user!.userId, connConfig, credentials_enc) : await testConnector(type, connConfig, credentials);
+    const testResult = (type as string) === 'm365' ? await testM365Tenant(req.user!.userId, connConfig, credentials_enc) : type === 'gdap' ? await (await import('../services/gdap')).testGdap(id) : await testConnector(type, connConfig, credentials);
 
     await query(
       `UPDATE connectors SET test_status = $1, test_message = $2, last_tested_at = NOW() WHERE id = $3`,

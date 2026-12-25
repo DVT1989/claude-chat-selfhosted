@@ -4,7 +4,7 @@
  * and merges that into agents.shared_knowledge. That block belongs to the agent, not to a user:
  * every user of the agent gets it in the prompt (see knowledgeBlock in agents.ts), whoever taught it.
  *
- * All active agents learn (always on, no switch; the learn_shared column is no longer used). Internal tool: customer names, IPs,
+ * Only agents with learn_shared = true take part (the owner decides). Internal tool: customer names, IPs,
  * e-mail addresses and ids may be kept (owner decision 2026-12-18); secrets are always filtered (scrub + hasSecret). Every change is logged in agent_learn_log
  * (before/after) and can be undone with revertAgentLearning().
  *
@@ -81,7 +81,7 @@ async function candidates(): Promise<Cand[]> {
      JOIN conversations c ON c.status <> 'deleted'
      JOIN messages m ON m.conversation_id = c.id AND m.created_at > now() - make_interval(days => $1)
      LEFT JOIN agent_learn_state s ON s.conversation_id = c.id AND s.agent_id = a.id
-     WHERE a.is_active
+     WHERE a.learn_shared AND a.is_active
        AND (c.metadata->>'agent_id' = a.id::text
             OR EXISTS (SELECT 1 FROM messages x WHERE x.conversation_id = c.id AND x.role = 'assistant'
                        AND x.created_at > now() - make_interval(days => $1) AND x.content LIKE '%"agentId":"' || a.id::text || '"%'))
@@ -94,7 +94,7 @@ async function candidates(): Promise<Cand[]> {
 
 async function learnOne(c: Cand): Promise<boolean> {
   const a = (await query<{ id: string; name: string; description: string; shared_knowledge: string | null }>(
-    'SELECT id, name, description, shared_knowledge FROM agents WHERE id = $1 AND is_active', [c.agent_id])).rows[0];
+    'SELECT id, name, description, shared_knowledge FROM agents WHERE id = $1 AND learn_shared', [c.agent_id])).rows[0];
   if (!a) return false;
   const text = await conversationText(c.id, c.title);
   if (!text) return false;

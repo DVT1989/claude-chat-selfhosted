@@ -23,6 +23,11 @@ function Item({ it, admin, i, onSaved }: { it: BacklogItemData; admin: boolean; 
     try { onSaved(await appBacklog.update(it.id, patch)); } catch (e) { setErr((e as Error).message); }
     setBusy(false);
   }
+  async function pickup() {
+    setBusy(true); setErr('');
+    try { await appBacklog.pickup(it.id); onSaved({ ...it, status: 'bezig' }); } catch (e) { setErr((e as Error).message); }
+    setBusy(false);
+  }
   return (
     <div className="pf-in rounded-xl border border-(--border) p-4 space-y-2" style={{ ['--i' as string]: i }}>
       <div className="flex items-start justify-between gap-3">
@@ -48,6 +53,7 @@ function Item({ it, admin, i, onSaved }: { it: BacklogItemData; admin: boolean; 
           <textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} rows={2} placeholder="Notitie" aria-label="Notitie" className="err-field w-full" style={{ height: 'auto', padding: '10px 12px' }} />
           <input value={ref} onChange={(e) => setRef(e.target.value)} maxLength={300} placeholder="Changelog-regel (bijv. 2026-12-16 Backlog, wachtrij #300)" aria-label="Changelog-regel" className="err-field w-full" />
           {dirty && <div className="flex gap-2"><button disabled={busy} onClick={() => save({ dev_note: note, changelog_ref: ref })} className="pf-btn pri pf-in">Opslaan</button></div>}
+          {(it.status === 'nieuw' || it.status === 'gepland') && <div className="flex gap-2"><button disabled={busy} onClick={pickup} className="pf-btn pri pf-in">{busy ? 'Bezig…' : 'Oppakken'}</button></div>}
         </div>
       )}
       {err && <p className="text-sm text-(--bad)">{err}</p>}

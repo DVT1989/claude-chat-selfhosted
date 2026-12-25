@@ -61,3 +61,13 @@ export async function editMessageText(token: string, chatId: number, messageId: 
 export async function answerCallback(token: string, id: string, text: string): Promise<void> {
   await call(token, 'answerCallbackQuery', { callback_query_id: id, text: text.slice(0, 190) });
 }
+
+/** Downloads a file the user sent (getFile + file URL). Bots can fetch files up to 20 MB. */
+export async function downloadFile(token: string, fileId: string): Promise<Buffer> {
+  const f = await call<{ file_path?: string; file_size?: number }>(token, 'getFile', { file_id: fileId });
+  if (!f.file_path) throw new Error('geen bestandspad van Telegram');
+  if ((f.file_size ?? 0) > 20 * 1024 * 1024) throw new Error('bestand groter dan 20 MB');
+  const res = await fetch(`${base()}/file/bot${token}/${f.file_path}`, { signal: AbortSignal.timeout(60_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}

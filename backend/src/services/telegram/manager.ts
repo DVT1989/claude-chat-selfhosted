@@ -9,6 +9,7 @@ import { decrypt } from '../crypto';
 import { getAuthStatus } from '../claudeCode';
 import { createBot, BotDeps, Link, COMMANDS } from './bot';
 import * as tg from './api';
+import { saveImages } from './media';
 import { htmlToPlain } from './format';
 import * as messenger from '../messenger';
 import { reportError } from '../appErrors';
@@ -153,7 +154,7 @@ export function depsFor(token: string, channel: Channel = 'telegram'): BotDeps {
     relayTo: { command: 'whatsapp', send: (userId, text) => messenger.relay(userId, 'telegram', text) },
     afterReply: (userId, convId, q, a) => messenger.mirror(userId, 'telegram', convId, q, a),
     statusExtra: (userId) => messenger.otherStatusLine(userId, 'telegram'),
-    startRun: async (userId, convId, text, notify) => {
+    startRun: async (userId, convId, text, notify, images) => {
       if ((await getAuthStatus(userId)) !== 'authenticated') {
         return { ok: true, reply: Promise.reject(new Error('Je Claude-account is niet gekoppeld (web-app → Instellingen → Claude Code).')) };
       }
@@ -161,13 +162,17 @@ export function depsFor(token: string, channel: Channel = 'telegram'): BotDeps {
       const conv = (await query<{ id: string; model: string; metadata: Record<string, unknown> }>(
         `SELECT id, model, metadata FROM conversations WHERE id = $1 AND user_id = $2 AND status != 'deleted'`, [convId, userId])).rows[0];
       if (!conv) return { ok: true, reply: Promise.reject(new Error('Gesprek niet gevonden. Kies er een met /gesprekken.')) };
+      let attachmentIds: string[] = [];
+      if (images?.length) {
+        try { attachmentIds = await saveImages(token, userId, convId, images); } catch (e) { return { ok: true, reply: Promise.reject(e) }; }
+      }
       // lazy import: routes/stream pulls in the whole web stack
       const { startConversationRun } = await import('../../routes/stream');
       // Only during this question: pass on a switch to another Claude subscription
       const onSwitch = (cid: string, note: string) => { if (cid === conv.id) notify?.(note); };
       accountEvents.on('switch', onSwitch);
       const started = await startConversationRun({
-        userId, role: u?.role ?? 'user', language: u?.language ?? 'nl', conv, userMessage: text, attachmentIds: [],
+        userId, role: u?.role ?? 'user', language: u?.language ?? 'nl', conv, userMessage: text, attachmentIds,
         appendSystemPrompt: messengerPrompt(channel, u?.name ?? null),
       });
       if (started.busy) { accountEvents.off('switch', onSwitch); return { ok: false, busy: true }; }
@@ -210,6 +215,10 @@ function startPoller(userId: string, token: string, chatId: number | null, activ
             if (link.chatId !== null && cq.message?.chat.id === link.chatId && cq.data?.startsWith('ar:')) {
               const { handleTelegramDecision } = await import('../adminRequests');
               const msg = await handleTelegramDecision(userId, cq.data).catch(() => 'Mislukt');
+              await tg.answerCallback(token, cq.id, msg).catch(() => undefined);
+            } else if (link.chatId !== null && cq.message?.chat.id === link.chatId && cq.data?.startsWith('gd:')) {
+              const { handleGdapTelegram } = await import('../gdap');
+              const msg = await handleGdapTelegram(userId, cq.data).catch(() => 'Mislukt');
               await tg.answerCallback(token, cq.id, msg).catch(() => undefined);
             } else await tg.answerCallback(token, cq.id, '').catch(() => undefined);
             continue;

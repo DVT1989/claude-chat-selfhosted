@@ -11,6 +11,16 @@ type State = 'laden' | 'wacht' | 'bezig' | 'ingelogd' | 'fout';
 type Who = { upn: string; tenant: string };
 type Code = { code: string; url: string; expiresAt: string };
 
+/** Optional `tenant:` line (domain or tenant id, e.g. a GDAP customer). Same pattern as the backend (services/m365Tenant.ts); invalid = error on the card. */
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DOMAIN_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+function tenantOf(src: string): { tenant: string | null; bad: boolean } {
+  const m = /^\s*tenant\s*:\s*(.*?)\s*$/im.exec(src);
+  const t = (m?.[1] ?? '').toLowerCase();
+  if (!t || t === 'organizations') return { tenant: null, bad: false };
+  return GUID_RE.test(t) || DOMAIN_RE.test(t) ? { tenant: t, bad: false } : { tenant: null, bad: true };
+}
+
 function titleOf(src: string): string {
   const m = /^\s*titel\s*:\s*(.+?)\s*$/im.exec(src);
   return m ? m[1].slice(0, 120) : 'Inloggen met Microsoft 365';
@@ -22,6 +32,7 @@ export default function M365LoginCard({ src }: { src: string }) {
   const title = useMemo(() => titleOf(src), [src]);
   const [state, setState] = useState<State>('laden');
   const [who, setWho] = useState<Who | null>(null);
+  const { tenant, bad: badTenant } = useMemo(() => tenantOf(src), [src]);
   const [code, setCode] = useState<Code | null>(null);
   const [copied, setCopied] = useState(false);
   const [err, setErr] = useState('');
@@ -66,9 +77,11 @@ export default function M365LoginCard({ src }: { src: string }) {
   }
 
   async function login() {
-    setErr(''); setCopied(false); setState('bezig');
+    setErr(''); setCopied(false);
+    if (badTenant) { setErr('Ongeldige tenant in het blok: gebruik een domein of tenant-id.'); setState('fout'); return; }
+    setState('bezig');
     try {
-      const c = await m365SessionApi.start(convId!);
+      const c = await m365SessionApi.start(convId!, tenant);
       setCode(c);
       startPoll();
     } catch (e) { setErr((e as Error).message); setState('fout'); }

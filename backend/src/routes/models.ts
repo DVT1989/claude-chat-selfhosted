@@ -57,27 +57,37 @@ async function saveCacheToDb(models: ModelOption[]): Promise<void> {
   );
 }
 
+// Model families known in the Claude Code CLI. Order = display order (newest tier first).
+const FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
+const FAM = FAMILIES.join('|');
+// claude-opus-4-7            → clean (major-minor)
+// claude-haiku-4-5-20251001  → dated (major-minor-date)
+// claude-opus-4-20250514     → dated (major-date, no minor)
+const CLEAN_RE = new RegExp(`^claude-(${FAM})-(\\d+)-(\\d{1,2})$`);
+const DATED_RE = new RegExp(`^claude-(${FAM})-(\\d+)(?:-(\\d{1,2}))?-(\\d{4})(\\d{2})(\\d{2})$`);
+
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
 function formatLabel(modelId: string): string {
-  // claude-opus-4-7 → "Opus 4.7"
-  const m = modelId.match(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/);
-  if (m) {
-    const family = m[1].charAt(0).toUpperCase() + m[1].slice(1);
-    return `${family} ${m[2]}.${m[3]}`;
-  }
-  // claude-haiku-4-5-20251001 → "Haiku 4.5 (2025-10-01)"
-  const dated = modelId.match(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)-(\d{4})(\d{2})(\d{2})$/);
-  if (dated) {
-    const family = dated[1].charAt(0).toUpperCase() + dated[1].slice(1);
-    return `${family} ${dated[2]}.${dated[3]} (${dated[4]}-${dated[5]}-${dated[6]})`;
-  }
+  const m = modelId.match(CLEAN_RE);
+  if (m) return `${cap(m[1])} ${m[2]}.${m[3]}`;
+  const d = modelId.match(DATED_RE);
+  if (d) return `${cap(d[1])} ${d[2]}${d[3] !== undefined ? `.${d[3]}` : ''} (${d[4]}-${d[5]}-${d[6]})`;
+  return modelId;
+}
+
+/** Clean stem of an ID: claude-opus-4-20250514 → claude-opus-4-0, claude-haiku-4-5-20251001 → claude-haiku-4-5. */
+function cleanStem(modelId: string): string {
+  const d = modelId.match(DATED_RE);
+  if (d) return `claude-${d[1]}-${d[2]}-${d[3] ?? '0'}`;
   return modelId;
 }
 
 function modelSortKey(modelId: string): string {
   // Sort newest first: family then version desc
-  const m = modelId.match(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)/);
+  const m = cleanStem(modelId).match(CLEAN_RE);
   if (m) {
-    const familyOrder = { opus: '1', sonnet: '2', haiku: '3' }[m[1]] ?? '9';
+    const familyOrder = String(FAMILIES.indexOf(m[1] as typeof FAMILIES[number]) + 1);
     const major = String(99 - parseInt(m[2], 10)).padStart(2, '0');
     const minor = String(99 - parseInt(m[3], 10)).padStart(2, '0');
     return `${familyOrder}-${major}-${minor}-${modelId}`;
@@ -92,42 +102,23 @@ export async function discoverModelsFromCLI(): Promise<ModelOption[]> {
 
   // Extract strings, filter to canonical model IDs
   const { stdout } = await execFileP('sh', ['-c',
-    `strings "${binPath}" | grep -oE 'claude-(opus|sonnet|haiku)-[0-9]+-[0-9]+(-[0-9]{8})?' | sort -u`,
+    `strings "${binPath}" | grep -oE 'claude-(${FAM})-[0-9]+-[0-9]+(-[0-9]{8})?' | sort -u`,
   ], { maxBuffer: 4 * 1024 * 1024 });
 
-  const seen = new Set<string>();
-  const ids = stdout.split('\n').map(s => s.trim()).filter(s => {
-    if (!s || seen.has(s)) return false;
-    seen.add(s);
-    return true;
-  });
+  const ids = [...new Set(stdout.split('\n').map(s => s.trim()).filter(Boolean))];
 
-  // Prefer clean IDs (no date) over dated. Group by clean stem.
-  // Keep both clean form + dated form when both exist.
-  const cleanIds = ids.filter(id => /^claude-(opus|sonnet|haiku)-\d+-\d+$/.test(id));
-  const datedIds = ids.filter(id => /^claude-(opus|sonnet|haiku)-\d+-\d+-\d{8}$/.test(id));
+  // Prefer clean IDs (no date); add a dated ID only when no clean variant exists.
+  const cleanIds = ids.filter(id => CLEAN_RE.test(id));
+  const cleanSet = new Set(cleanIds);
+  const datedIds = ids.filter(id => DATED_RE.test(id) && !cleanSet.has(cleanStem(id)));
 
-  const cleanList: ModelOption[] = cleanIds
-    .sort((a, b) => modelSortKey(a).localeCompare(modelSortKey(b)))
-    .map(id => ({
-      id, label: formatLabel(id),
-      description: 'Vast aan deze versie.',
-      category: 'full' as const,
-    }));
-
-  // Add dated only if no clean variant exists for that stem
-  const cleanStems = new Set(cleanIds);
-  const datedList: ModelOption[] = datedIds
-    .filter(id => {
-      const stem = id.replace(/-\d{8}$/, '');
-      return !cleanStems.has(stem);
-    })
-    .sort((a, b) => modelSortKey(a).localeCompare(modelSortKey(b)))
-    .map(id => ({
-      id, label: formatLabel(id),
-      description: 'Vast aan deze datum.',
-      category: 'full' as const,
-    }));
+  const byKey = (a: string, b: string) => modelSortKey(a).localeCompare(modelSortKey(b));
+  const cleanList: ModelOption[] = cleanIds.sort(byKey).map(id => ({
+    id, label: formatLabel(id), description: 'Vast aan deze versie.', category: 'full' as const,
+  }));
+  const datedList: ModelOption[] = datedIds.sort(byKey).map(id => ({
+    id, label: formatLabel(id), description: 'Vast aan deze datum.', category: 'full' as const,
+  }));
 
   return [...cleanList, ...datedList];
 }
@@ -166,10 +157,34 @@ async function getFullModels(): Promise<ModelOption[]> {
   return FALLBACK_FULL;
 }
 
+/** Newest clean version per family in the discovered list (list is sorted newest first), e.g. opus → "Opus 5.5". */
+function latestPerFamily(full: ModelOption[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const m of full) {
+    const c = m.id.match(CLEAN_RE);
+    if (c && !out[c[1]]) out[c[1]] = m.label;
+  }
+  return out;
+}
+
+/** Show in each alias row which version it currently points to (the newest one the CLI knows). */
+function resolveAliases(full: ModelOption[]): ModelOption[] {
+  const latest = latestPerFamily(full);
+  return STATIC_ALIASES.map(a => {
+    if (a.id === 'opusplan') {
+      return latest.opus && latest.sonnet
+        ? { ...a, description: `${latest.opus} voor planning, ${latest.sonnet} voor uitvoering.` }
+        : a;
+    }
+    const v = latest[a.id];
+    return v ? { ...a, label: `${v} (latest)` } : a;
+  });
+}
+
 modelsRouter.get('/', requireAuth, async (_req: Request, res: Response) => {
   const fullModels = await getFullModels();
   res.json({
-    models: [...STATIC_ALIASES, ...fullModels],
+    models: [...resolveAliases(fullModels), ...fullModels],
     default: DEFAULT_MODEL,
   });
 });

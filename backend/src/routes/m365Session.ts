@@ -74,10 +74,10 @@ const owns = async (userId: string, id: string) => {
 };
 app.post('/start', async (req, res, next) => {
   try {
-    const { conversationId } = z.object({ conversationId: z.string().uuid() }).parse(req.body ?? {});
+    const { conversationId, tenant } = z.object({ conversationId: z.string().uuid(), tenant: z.string().max(253).optional() }).parse(req.body ?? {});
     await owns(req.user!.userId, conversationId);
     let login: Awaited<ReturnType<typeof startSessionLogin>>;
-    try { login = await startSessionLogin(req.user!.userId, conversationId); } catch (e) { throw new AppError(400, (e as Error).message); }
+    try { login = await startSessionLogin(req.user!.userId, conversationId, tenant); } catch (e) { throw new AppError(400, (e as Error).message); }
     res.set('Cache-Control', 'no-store').json({ code: login.userCode, url: login.verificationUri, expiresAt: login.expiresAt });
   } catch (e) { next(e); }
 });

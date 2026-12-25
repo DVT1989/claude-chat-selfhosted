@@ -9,9 +9,17 @@ import { AgentAvatar } from '@/components/chat/AgentBubble';
 import type { Connector } from '@/types';
 import BrowserConnectorCard from '@/components/devices/BrowserConnectorCard';
 import GoogleSearchConsoleCard, { GoogleLogo } from '@/components/GoogleSearchConsoleCard';
+import GdapCard from '@/components/GdapCard';
 import { ConfirmInline, IconBtn, Ico, PfHead } from '@/components/settings/ui';
 import { api as devApi, ago, type Device } from '@/components/devices/shared';
 import { Toggle } from '@/components/settings/SettingRow';
+
+async function ninjaLogin(connectorId?: string) {
+  const res = await fetch('/api/ninjaone/oauth/start', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(connectorId ? { connectorId } : {}) });
+  const data = await res.json().catch(() => ({})) as { url?: string; error?: string };
+  if (!res.ok || !data.url) throw new Error(data.error ?? `HTTP ${res.status}`);
+  window.location.href = data.url;
+}
 
 const CONNECTOR_TYPES = [
   { value: 'git',    label: 'Git',       fields: [{ key: 'url',  label: 'Repository URL', type: 'text' }],                                                                credFields: [{ key: 'token', label: 'Access Token', type: 'password' }, { key: 'username', label: 'Gebruikersnaam', type: 'text' }] },
@@ -34,10 +42,11 @@ const CONNECTOR_TYPES = [
   { value: 'python', label: 'Python',    fields: [],                                                                                                                       credFields: [] },
   // eigen flow (inloggen of koppelcode), geen formulier
   { value: 'google-search-console', label: 'Google Search Console', fields: [], credFields: [] },
+  { value: 'gdap', label: 'GDAP Helpdesk', fields: [], credFields: [] },
   { value: 'browser', label: 'Browser (Chrome)', fields: [], credFields: [] },
   { value: 'aio', label: 'AIO Dashboard', fields: [], credFields: [] },
 ] as const;
-const SPECIAL_TYPES = ['google-search-console', 'browser', 'aio'];
+const SPECIAL_TYPES = ['google-search-console', 'gdap', 'browser', 'aio'];
 // Stap 1: gegroepeerde tegels (binnen een groep alfabetisch). badge: wat er na kiezen volgt.
 type Badge = 'google' | 'code';
 const TILE_GROUPS: { title: string; items: { value: string; label: string; hint: string; code: string; badge?: Badge }[] }[] = [
@@ -51,6 +60,7 @@ const TILE_GROUPS: { title: string; items: { value: string; label: string; hint:
   ] },
   { title: 'Microsoft & Google', items: [
     { value: 'google-search-console', label: 'Google Search Console', hint: 'SEO-gegevens, alleen lezen', code: 'G', badge: 'google' },
+    { value: 'gdap', label: 'GDAP Helpdesk', hint: 'Helpdeskacties in klanttenants (CSP)', code: 'GD', badge: 'code' },
     { value: 'm365app', label: 'Microsoft 365', hint: 'Entra-app: mailbox of OneDrive/SharePoint', code: 'M365' },
   ] },
   { title: 'API\'s & apps', items: [
@@ -85,7 +95,7 @@ const AioIcon = ({ className = 'w-4 h-4' }: { className?: string }) => (
   </svg>
 );
 /** "..." menu with Verwijderen (inline "Zeker?" inside the popover). Closes on outside click and Esc. */
-function RowMenu({ name, onDelete }: { name: string; onDelete: () => void }) {
+function RowMenu({ name, onDelete, onRelogin }: { name: string; onDelete: () => void; onRelogin?: () => void }) {
   const [open, setOpen] = useState(false);
   const [closing, setClosing] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
@@ -103,8 +113,14 @@ function RowMenu({ name, onDelete }: { name: string; onDelete: () => void }) {
       <IconBtn label={`${name}: meer acties`} onClick={() => (open ? close() : setOpen(true))}>{Ico.more}</IconBtn>
       {open && (
         <span className={`cn-pop pf-pop${closing ? ' closing' : ''}`} role="menu">
+          {onRelogin && (
+            <>
+              <button type="button" role="menuitem" className="cn-item" onClick={() => { close(); onRelogin(); }}><span aria-hidden>↻</span>Opnieuw inloggen</button>
+              <span className="cn-sep" role="separator" />
+            </>
+          )}
           <ConfirmInline prompt="Zeker?" onConfirm={() => { close(); onDelete(); }}
-            trigger={(o) => <button type="button" role="menuitem" className="cn-item bad" onClick={o}>{Ico.trash}Verwijderen</button>} />
+            trigger={(o) => <button type="button" role="menuitem" className="cn-item bad" onClick={o}>{Ico.trash}{onRelogin ? 'Ontkoppelen' : 'Verwijderen'}</button>} />
         </span>
       )}
     </span>
@@ -142,6 +158,10 @@ function ConnectorsPage() {
   const [agentIds, setAgentIds] = useState<string[]>([]);
   const [notes, setNotes] = useState('');
   const [adv, setAdv] = useState(false);
+  const [ninjaOauth, setNinjaOauth] = useState(false);
+  const [ninjaMode, setNinjaMode] = useState<null | 'api'>(null);
+  const [ninjaBusy, setNinjaBusy] = useState(false);
+  const scrollNinja = useRef(false);
 
   async function load() {
     try {
@@ -156,6 +176,14 @@ function ConnectorsPage() {
 
   useEffect(() => {
     load(); loadBrowsers();
+    fetch('/api/ninjaone/oauth/status', { credentials: 'include' }).then((r) => r.json()).then((d: { configured?: boolean }) => setNinjaOauth(!!d.configured)).catch(() => { /* ignore */ });
+    const nq = new URLSearchParams(window.location.search);
+    if (nq.get('ninjaone')) {
+      const m = nq.get('msg') ?? '';
+      if (nq.get('ninjaone') === 'ok') setNotice(m); else setError(m);
+      scrollNinja.current = true;
+      window.history.replaceState(null, '', window.location.pathname);
+    }
     agentsApi.list().then((r) => setMyAgents(r.agents.filter((a) => !a.shared_by))).catch(() => { /* ignore */ });
     // terugkeer van Google-login: formulier met de Google-kaart openen zodat de melding zichtbaar is
     let back = !!new URLSearchParams(window.location.search).get('google');
@@ -163,6 +191,17 @@ function ConnectorsPage() {
     if (back) { setType('google-search-console'); setStep('form'); setShowForm(true); }
   }, []);
   const special = SPECIAL_TYPES.includes(type);
+  useEffect(() => {
+    if (!scrollNinja.current || !loaded) return;
+    const el = document.querySelector<HTMLElement>('[data-ninja-row]');
+    if (el) { scrollNinja.current = false; el.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' }); }
+  }, [list, loaded]);
+  const ninjaAsk = type === 'ninjaone' && ninjaOauth && !editingId && ninjaMode === null;
+  const ninjaOauthEdit = type === 'ninjaone' && !!editingId && configVals.auth === 'oauth';
+  async function startNinjaOauth() {
+    setNinjaBusy(true); setError('');
+    try { await ninjaLogin(); } catch (e) { setError((e as Error).message); setNinjaBusy(false); }
+  }
 
   const selectedType = CONNECTOR_TYPES.find((ct) => ct.value === type);
 
@@ -177,7 +216,7 @@ function ConnectorsPage() {
     let n = label, i = 2;
     while (!isSpecial && list.some((c) => c.name === n)) n = `${label} ${i++}`;
     if (value === 'google-search-console') { try { sessionStorage.setItem(CONN_KEY, JSON.stringify({ type: value, at: Date.now() })); } catch { /* ignore */ } }
-    goStep('form', () => { setType(value as ConnectorTypeValue); setConfigVals({}); setCredVals({}); setAgentIds([]); setNotes(''); setAdv(false); setError(''); setName(isSpecial ? '' : n); });
+    goStep('form', () => { setType(value as ConnectorTypeValue); setConfigVals({}); setCredVals({}); setAgentIds([]); setNotes(''); setAdv(false); setError(''); setNinjaMode(null); setName(isSpecial ? '' : n); });
   }
 
   function startEdit(conn: Connector) {
@@ -187,6 +226,7 @@ function ConnectorsPage() {
       return;
     }
     setEditingId(conn.id);
+    setNinjaMode('api');
     setName(conn.name);
     const isUnifi = conn.type === 'api' && conn.config?.preset === 'unifi';
     const isSnipe = conn.type === 'api' && conn.config?.preset === 'snipeit';
@@ -215,7 +255,7 @@ function ConnectorsPage() {
       const credentials: Record<string, unknown> = {};
       selectedType?.fields.forEach((f) => { if (configVals[f.key]) cfg[f.key] = configVals[f.key]; });
       if (type === 'm365app') { cfg.target = configVals.target || 'mailbox'; if (cfg.target === 'mailbox') { delete cfg.siteId; delete cfg.driveId; delete cfg.pathPrefix; delete cfg.allowWrite; } else { delete cfg.mailbox; cfg.allowWrite = configVals.allowWrite || 'nee'; } cfg.agent_ids = agentIds; }
-      if (type === 'ninjaone') { cfg.region = configVals.region || 'eu'; if (cfg.region !== 'custom') delete cfg.url; cfg.agent_ids = agentIds; }
+      if (type === 'ninjaone') { cfg.region = configVals.region || 'eu'; if (cfg.region !== 'custom') delete cfg.url; cfg.agent_ids = agentIds; if (configVals.auth === 'oauth') cfg.auth = 'oauth'; }
       if (type === 'api' || type === 'unifi' || type === 'snipeit') {
         const snipe = type === 'snipeit';
         const sel = type === 'unifi' ? (configVals.preset_sel || 'unifi-cloud') : '';
@@ -351,12 +391,25 @@ function ConnectorsPage() {
               <span>{editingId ? 'Connector bewerken' : 'Nieuwe connector'}</span>
             </div>
             {!editingId && (
-              <button type="button" className="pf-btn link cn-back" onClick={() => goStep('pick', () => setError(''))}>
+              <button type="button" className="pf-btn link cn-back" onClick={() => (type === 'ninjaone' && ninjaOauth && ninjaMode === 'api' ? goStep('form', () => setNinjaMode(null)) : goStep('pick', () => setError('')))}>
                 <span aria-hidden>‹ </span>Ander type
               </button>
             )}
           </div>
 
+          {ninjaAsk ? (
+            <div className="pf-in">
+              <p className="text-[13px] text-(--muted) mb-2">Hoe wil je koppelen?</p>
+              <div className="cn-ask">
+                <button type="button" className="cn-opt pri" disabled={ninjaBusy} onClick={() => void startNinjaOauth()}>
+                  <b>{ninjaBusy ? 'Bezig...' : 'OAuth2 ↗'}</b><span>Inloggen met je NinjaOne-account</span>
+                </button>
+                <button type="button" className="cn-opt" disabled={ninjaBusy} onClick={() => goStep('form', () => setNinjaMode('api'))}>
+                  <b>API</b><span>Client-gegevens invullen</span>
+                </button>
+              </div>
+            </div>
+          ) : (<>
           <div className={special ? 'hidden' : ''}>
             <label className="pf-lbl">{t('name')}</label>
             <input type="text" value={name} onChange={(e) => setName(e.target.value)} required={!special}
@@ -370,6 +423,9 @@ function ConnectorsPage() {
           )}
           {type === 'google-search-console' && (
             <GoogleSearchConsoleCard embedded connected={list.some((c) => c.type === 'google-search-console')} onChanged={load} />
+          )}
+          {type === 'gdap' && !editingId && (
+            <GdapCard connected={list.some((c) => c.type === 'gdap')} onChanged={() => { void load(); setShowForm(false); resetForm(); }} />
           )}
           {type === 'browser' && <BrowserConnectorCard mode="add" onChanged={() => { loadBrowsers(); setShowForm(false); resetForm(); }} />}
           {type === 'aio' && <BrowserConnectorCard mode="add" kind="aio" onChanged={() => { loadBrowsers(); setShowForm(false); resetForm(); }} />}
@@ -480,7 +536,7 @@ function ConnectorsPage() {
             );
           })()}
 
-          {(selectedType?.credFields.length ?? 0) > 0 && (
+          {(selectedType?.credFields.length ?? 0) > 0 && !ninjaOauthEdit && (
             <>
               <p className="text-xs text-(--muted) border-t border-(--border) pt-2">
                 {t('credentials')}
@@ -538,6 +594,7 @@ function ConnectorsPage() {
               {tCommon('cancel')}
             </button>
           </div>}
+          </>)}
           </div>
           )}
         </form>
@@ -554,7 +611,7 @@ function ConnectorsPage() {
           const tm = testMsg[conn.id];
           const testing_ = testing === conn.id;
           return (
-          <div key={conn.id} className="cn-row pf-in" style={{ '--i': Math.min(i, 10) } as React.CSSProperties}>
+          <div key={conn.id} className="cn-row pf-in" {...(conn.type === 'ninjaone' ? { 'data-ninja-row': '' } : {})} style={{ '--i': Math.min(i, 10) } as React.CSSProperties}>
             <span className="conn-type" aria-hidden>{conn.type === 'google-search-console' ? <GoogleLogo className="w-4 h-4" /> : (TILE_META[rowKey(conn)]?.code ?? conn.type.slice(0, 3).toUpperCase())}</span>
             <div className="cn-main">
               <div className="cn-name">
@@ -595,12 +652,13 @@ function ConnectorsPage() {
                   : <span className="inline-flex w-3.5 h-3.5">{Ico.bolt}</span>}
                 <span className="cn-test-l">Testen</span>
               </button>
-              <IconBtn label={`${conn.name} bewerken`} onClick={() => conn.type === 'google-search-console' ? setExpanded((x) => x === conn.id ? null : conn.id) : startEdit(conn)}>{Ico.edit}</IconBtn>
-              <RowMenu name={conn.name} onDelete={() => void handleDelete(conn.id)} />
+              <IconBtn label={`${conn.name} bewerken`} onClick={() => conn.type === 'google-search-console' || conn.type === 'gdap' ? setExpanded((x) => x === conn.id ? null : conn.id) : startEdit(conn)}>{Ico.edit}</IconBtn>
+              <RowMenu name={conn.name} onDelete={() => void handleDelete(conn.id)}
+                onRelogin={conn.type === 'ninjaone' && conn.config?.auth === 'oauth' ? () => void ninjaLogin(conn.id).catch((e: Error) => setError(e.message)) : undefined} />
             </div>
             {expanded === conn.id && (
               <div className="w-full user-edit">
-                <GoogleSearchConsoleCard embedded connected onChanged={load} />
+                {conn.type === 'gdap' ? <GdapCard connected onChanged={load} /> : <GoogleSearchConsoleCard embedded connected onChanged={load} />}
               </div>
             )}
           </div>

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanOpenPoints, crewOf, freeSlots, hasCutOffAgent, liveStep, looksUnfinished, MAX_NUDGES, MAX_RUNNING, nudgeText, parentWakeText } from './delegations';
+import { cleanOpenPoints, crewOf, freeSlots, hasCutOffAgent, liveStep, looksUnfinished, MAX_NUDGES, MAX_RUNNING, nudgeText, parentWakeText, isWaitingTooLong, waitMinutes, waitNoticeText } from './delegations';
 
 test('delegations: at most 3 at once per user, and none above the 80% line', () => {
   assert.equal(MAX_RUNNING, 3);
@@ -70,4 +70,28 @@ test('delegations: wake text for the parent starts with the line the chat parses
   assert.match(t.split('\n')[0], /De werkplek van Builder is klaar: Knop bouwen/);
   assert.match(t, /- Uitrol #3/);
   assert.match(nudgeText('Builder', 1, MAX_NUDGES, ''), /terugsturen 1 van 2/);
+});
+
+test('delegations: wait notice after the threshold, once per round, reset by a report or a new round', () => {
+  const t0 = new Date('2026-12-25T10:00:00Z');
+  const at = (min: number) => new Date(t0.getTime() + min * 60_000);
+  const base = { status: 'running', interimAt: null, statusAt: t0, notifiedAt: null, minutes: 20 };
+  assert.equal(isWaitingTooLong({ ...base, now: at(19) }), false, 'below the threshold');
+  assert.equal(isWaitingTooLong({ ...base, now: at(20) }), true, 'at the threshold');
+  assert.equal(isWaitingTooLong({ ...base, now: at(90), notifiedAt: at(20) }), false, 'told already: no repeat');
+  assert.equal(isWaitingTooLong({ ...base, now: at(30), interimAt: at(15) }), false, 'an interim report restarts the clock');
+  assert.equal(isWaitingTooLong({ ...base, now: at(36), interimAt: at(15) }), true);
+  assert.equal(isWaitingTooLong({ ...base, now: at(90), status: 'done' }), false, 'only while running');
+  assert.equal(isWaitingTooLong({ ...base, now: at(90), minutes: 0 }), false, '0 = off');
+  // new round (onRunStarted): notifiedAt and interimAt cleared, statusAt = new start
+  assert.equal(isWaitingTooLong({ ...base, statusAt: at(100), now: at(110) }), false);
+  assert.equal(isWaitingTooLong({ ...base, statusAt: at(100), now: at(120) }), true);
+  assert.equal(waitMinutes(undefined), 20); assert.equal(waitMinutes('45'), 45); assert.equal(waitMinutes('0'), 0); assert.equal(waitMinutes('x'), 20);
+  assert.match(waitNoticeText({ agent: 'Builder', title: 'Bouw', minutes: 20, status: 'bezig', conversationId: 'c', delegationId: 'd' }), /Builder wacht al 20 min op een verslag/);
+});
+
+test('delegations: a new round shows in the wake text', () => {
+  const o = { agent: 'Builder', title: 'Bouw', outcome: 'klaar' as const, summary: 's', openPoints: ['x'], conversationId: 'c' };
+  assert.doesNotMatch(parentWakeText({ ...o, round: 1 }), /ronde/);
+  assert.match(parentWakeText({ ...o, round: 2 }), /klaar: Bouw \(ronde 2\)/);
 });

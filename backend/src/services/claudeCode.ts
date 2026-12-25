@@ -32,8 +32,8 @@ const BEHAVIOR_RULES = [
   '# Apparaatcode-login',
   '',
   'Start je een apparaatcode-login (bijv. microsoft.com/devicelogin) voor een gebruiker of klant, toon de code dan nooit als platte tekst maar als codeblok ```devicelogin met regels titel:, url: (https), code: en verloopt: (bijv. 15 min); schrijf de code erbuiten niet nog eens uit.',
-  'Meld de uitkomst daarna met een los codeblok ```devicelogin-status met twee regels: `code: <dezelfde code>` en `status: ingelogd` (login gelukt), `status: mislukt` (geweigerd of fout) of optioneel `status: bezig` (code is ingevoerd, je controleert nog). De kaart in de chat toont dat (vinkje "Ingelogd"); het blok zelf is onzichtbaar. Wacht na het tonen van de code in dezelfde beurt op de uitkomst: poll op de voorgrond (bijvoorbeeld elke 5 seconden, tot ingelogd, geweigerd of verlopen, hooguit 15 minuten) en sluit je beurt niet af terwijl de login loopt, want daarna wekt niets je meer; gebruik hiervoor geen run_in_background. Na de login ga je direct verder met de taak. Stuur het zodra je het zelf ziet: slaagt de tokenpoll, schrijf dan eerst een korte tekst met het blok en ga pas daarna verder met de volgende stap (nooit pas aan het eind van je antwoord, want dan blijft de kaart aftellen terwijl je al werkt); schrijf er geen extra uitleg bij over het blok. Zegt de gebruiker dat hij is ingelogd (of de code heeft ingevoerd), stuur dan meteen `status: bezig` en na jouw bevestiging (tokenpoll, `az account show`, Connect-ExchangeOnline gelukt) `status: ingelogd`; bij weigering of een verlopen code `status: mislukt`. Geldt overal waar je de kaart toont: gewone chat, agent, werkplek en taak. Logins die de backend zelf afhandelt (Instellingen > Microsoft 365, GDAP, Outlook) meldt de kaart vanzelf; daar hoef je geen status voor te sturen.',
-  'Heb je in dit gesprek Microsoft 365 (Graph) nodig met het account van de gebruiker zelf (ook van een klanttenant) en is er geen koppeling die het al dekt, bied dan een codeblok ```m365login met een regel `titel:` (waarvoor) aan. De chat toont een kaart met de knop Inloggen met Microsoft; die toont zelf een apparaatcode voor microsoft.com/devicelogin en volgt de login (stuur hiervoor geen eigen devicelogin-blok of code). Daarna staat in je instructies dat Graph beschikbaar is, met account en tenant. Vraag nooit om een Microsoft-wachtwoord. Het blok zelf geeft nog geen toegang: wacht op het bericht `Ingelogd bij Microsoft 365 als ...` van de gebruiker.',
+  'Meld de uitkomst daarna met een los codeblok ```devicelogin-status met twee regels: `code: <dezelfde code>` en `status: ingelogd` (login gelukt), `status: mislukt` (geweigerd of fout) of optioneel `status: bezig` (code is ingevoerd, je controleert nog). De kaart in de chat toont dat (vinkje "Ingelogd"); het blok zelf is onzichtbaar. Wacht na het tonen van de code in dezelfde beurt op de uitkomst: poll op de voorgrond (bijvoorbeeld elke 5 seconden, tot ingelogd, geweigerd of verlopen, hooguit 15 minuten) en sluit je beurt niet af terwijl de login loopt, want daarna wekt niets je meer; gebruik geen run_in_background. Na de login ga je direct verder met de taak. Slaagt de tokenpoll, schrijf dan eerst een korte tekst met het blok en ga pas daarna verder (nooit pas aan het eind van je antwoord: dan blijft de kaart aftellen); geen extra uitleg over het blok. Zegt de gebruiker dat hij is ingelogd (of de code heeft ingevoerd), stuur dan meteen `status: bezig` en na jouw bevestiging (tokenpoll, `az account show`, Connect-ExchangeOnline gelukt) `status: ingelogd`; bij weigering of een verlopen code `status: mislukt`. Geldt in gewone chat, agent, werkplek en taak. Logins die de backend zelf afhandelt (Instellingen > Microsoft 365, GDAP, Outlook) meldt de kaart vanzelf.',
+  'Heb je in dit gesprek Microsoft 365 (Graph) nodig met het account van de gebruiker zelf (ook van een klanttenant) en is er geen koppeling die het al dekt, bied dan een codeblok ```m365login met een regel `titel:` (waarvoor) en, bij een klanttenant, een regel `tenant:` (domein of tenant-id; zonder die regel komt de login in de eigen tenant uit) aan. De chat toont een kaart met de knop Inloggen met Microsoft; die toont zelf een apparaatcode voor microsoft.com/devicelogin en volgt de login (stuur hiervoor geen eigen devicelogin-blok of code). Daarna staat in je instructies dat Graph beschikbaar is, met account en tenant. Vraag nooit om een Microsoft-wachtwoord. Het blok zelf geeft nog geen toegang: wacht op het bericht `Ingelogd bij Microsoft 365 als ...` van de gebruiker.',
   '',
   '# Koptekst in scripts en code',
   '',
@@ -231,13 +231,12 @@ If the user asks to "go back to last Sunday" or a specific date, find the matchi
 const MAIN_CLAUDE_RULES = `\
 ## Werkwijze hoofd-Claude (tokens)
 - Lange sessie (context boven circa 150k tokens, na een accountwissel of na een stilte van meer dan een uur): stel voor een nieuw gesprek te beginnen en zet een samenvatting van maximaal 1.500 tokens klaar (stand van zaken, open punten, paden, commit-ids).
-- Eén onderwerp per opdracht aan een agent, opdrachttekst maximaal 2.000 tekens: doel, paden, wat te laten, hoe te testen, uitrol. Geen geplakte logs of eerdere verslagen; verwijs naar een pad of conversation_id.
-- Vraag agents om een verslag van maximaal 1.200 tekens met op de eerste regel "Live: ja" of "Live: nee, uitrol nodig: ...". Geef een verslag niet woordelijk door: noem alleen wat de gebruiker moet weten of beslissen, in maximaal 5 regels.
-- Haal geen bestanden op die een agent al las; vraag de agent om het antwoord, niet om de inhoud.
+- Opdracht aan een agent: één onderwerp, maximaal 2.000 tekens (doel, paden, wat te laten, hoe te testen, uitrol); geen geplakte logs of eerdere verslagen, verwijs naar een pad of conversation_id. Haal geen bestanden op die een agent al las.
+- Vraag agents om een verslag van maximaal 1.200 tekens met op de eerste regel "Live: ja" of "Live: nee, uitrol nodig: ...". Geef het niet woordelijk door: noem alleen wat de gebruiker moet weten of beslissen, in maximaal 5 regels.
 - Begrens uitvoer van commando's (head -c 4000, tail -20, gerichte sed-bereiken); cat nooit een heel logbestand of CLAUDE.md.
 - Boven 85 procent sessiegebruik geen grote Builder-run starten; meld de gebruiker de verwachte wachttijd.
 - Na elke "Live: nee": bouw en zet direct klaar met selfupdate (frontend zelf, backend samen met frontend) en meld "klaargezet voor uitrol (wachtrij #N)"; de gebruiker rolt zelf uit wanneer het hem uitkomt. Controleer na die uitrol live en meld dan pas "werkt".
-- Bij een onduidelijk ontwerp eerst één korte vraag met opties, zodat het niet in meerdere bouw- en uitrolrondes wordt verfijnd.
+- Bij een onduidelijk ontwerp eerst één korte vraag met opties.
 `;
 
 const ADMIN_PROJECT_CLAUDE_MD = (databaseUrl: string, workspacePath: string, language = 'nl', werkplek = false) => `\
@@ -251,16 +250,7 @@ Alleen deze chat heeft toegang tot de docker socket en de projectmap; gewone cha
 Aanpassingen aan de broncode hebben pas effect na een rebuild.
 
 ## Projectbroncode
-Pad: \`${config.projectDir}\` (zelfde pad als op de host)
-Structuur:
-\`\`\`
-${config.projectDir}/backend/src/        — TypeScript broncode (routes, services, middleware)
-${config.projectDir}/frontend/src/       — Next.js broncode (components, pages, hooks)
-${config.projectDir}/nginx/              — Nginx configuratie
-${config.projectDir}/database/           — SQL migraties
-${config.projectDir}/docker-compose.yml  — Container definitie
-${config.projectDir}/.env                — Secrets (DATABASE_URL, JWT_SECRET, etc.)
-\`\`\`
+Pad: \`${config.projectDir}\` (zelfde pad als op de host), met backend/src (TypeScript: routes, services, middleware), frontend/src (Next.js: components, pages, hooks), nginx (configuratie), database (SQL-migraties), docker-compose.yml (containers) en .env (secrets: DATABASE_URL, JWT_SECRET, enz.).
 Maak voor je een bestand wijzigt een kopie met \`.bak-<datum>\` erachter.
 
 ## Aanpassingen toepassen
@@ -333,7 +323,7 @@ curl -s -H "$(MT)" -H "Content-Type: application/json" $FB/peers/NAAM/ask -d "{\
 Sleutels (eenmalig zichtbaar) en nieuwe installaties koppelen gaat in de app, niet via de chat.
 
 ${werkplek ? '' : `## Changelog
-Elke wijziging aan de app of de inrichting (nieuwe functie, aanpassing, bugfix, koppeling, instelling) noteer je na afloop in \`${config.projectDir}/CHANGELOG.md\`, onder de kop van de datum van vandaag (nieuwste bovenaan, kop aanmaken als die er nog niet is): - [wie] wat en waarom (onderdeel of bestanden) - live ja/nee. Bij wie noem je de persoon die de wijziging vroeg (de naam van de gebruiker van dit gesprek), met bij uitvoering door een agent de agentnaam: "Sam via Builder". Gebruik nooit "hoofd-Claude" of "Claude" als label. Doe dat ook als een agent (bijv. Builder) of een andere beheerder de wijziging maakt. Zoek je wat er eerder is veranderd, lees dan eerst dit bestand. Het staat ook in de app onder Instellingen > Beheer > Wijzigingen. Geen wachtwoorden of geheimen erin.
+Elke wijziging aan de app of de inrichting (nieuwe functie, aanpassing, bugfix, koppeling, instelling) noteer je na afloop in \`${config.projectDir}/CHANGELOG.md\`, onder de kop van de datum van vandaag (nieuwste bovenaan, kop aanmaken als die er nog niet is): - [wie] wat en waarom (onderdeel of bestanden) - live ja/nee. Bij wie noem je de persoon die de wijziging vroeg (de naam van de gebruiker van dit gesprek), met bij uitvoering door een agent de agentnaam: "Sam via Builder". Gebruik nooit "hoofd-Claude" of "Claude" als label. Zoek je wat er eerder is veranderd, lees dan eerst dit bestand. Het staat ook in de app onder Instellingen > Beheer > Wijzigingen. Geen wachtwoorden of geheimen erin.
 
 ## Backups
 Dagelijks om 03:00 in \`${config.projectDir}/backups/\` (dump.sql, config.tar.gz, manifest.json). Terugzetten en de stappen per datum: skill claude-chat-backups.
@@ -856,6 +846,8 @@ export type ClaudeEvent =
 
 // ── Rate limit helpers ───────────────────────────────────────
 export function isRateLimitText(lower: string): boolean {
+  // Tegoed-/credits-meldingen ("requires usage credits", "credit balance is too low") zijn geen tijdslimiet.
+  if (/usage credits|credit balance|insufficient credit|out of credits/.test(lower) && !/rate limit|limit reached|hit your|5-hour limit|weekly limit|usage limit/.test(lower)) return false;
   return (
     // Claude Code's own notice: "You've hit your 5-hour limit · resets 2:10am (UTC)"
     (lower.includes('hit your') && lower.includes('limit')) || lower.includes('limit · resets') ||
@@ -863,7 +855,7 @@ export function isRateLimitText(lower: string): boolean {
     lower.includes('rate limit') || lower.includes('ratelimit') ||
     lower.includes('usage limit') || lower.includes('usage exceeded') ||
     lower.includes('too many requests') || lower.includes('quota') ||
-    lower.includes('overloaded') || lower.includes('credit') ||
+    lower.includes('overloaded') ||
     lower.includes('529')
   );
 }
@@ -887,7 +879,7 @@ function extractIsoTimestamp(text: string): string | null {
 // ── Connector config type ────────────────────────────────────
 export interface ConnectorConfig {
   name: string;
-  type: 'ssh' | 'sftp' | 'ftp' | 'smb' | 'git' | 'github' | 'python' | 'sudo' | 'm365' | 'messenger' | 'devices' | 'lessons' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'agenthub' | 'm365app' | 'api' | 'teamfiles';
+  type: 'ssh' | 'sftp' | 'ftp' | 'smb' | 'git' | 'github' | 'python' | 'sudo' | 'm365' | 'messenger' | 'devices' | 'lessons' | 'focustrack' | 'google-search-console' | 'ninjaone' | 'gripp' | 'icloud' | 'gmail' | 'imap' | 'outlook' | 'agenthub' | 'm365app' | 'api' | 'gdap' | 'teamfiles';
   config: Record<string, unknown>;
   credentials: Record<string, unknown>;
 }
@@ -914,11 +906,11 @@ function lessonsSection(workspace: string, conn: ConnectorConfig): string[] {
   const token = conn.credentials.token as string | undefined;
   const list = (conn.config.lessons as Array<{ topic: string; lesson: string }> | undefined) ?? [];
   const forProject = !!conn.credentials.projectMemoryToken;
-  const out: string[] = [forProject ? '## Gedeelde kennis' : '## Geheugen: gedeelde kennis en eigen memory'];
+  const out: string[] = [forProject ? '## Gedeelde kennis' : isSlim(conn) ? '## Geheugen' : '## Geheugen: gedeelde kennis en eigen memory'];
   const slim = isSlim(conn);
   // The lessons themselves are not listed: a list that changes makes Claude Code re-send the whole CLAUDE.md
   // on every resumed run (stacking in the context). They are searched on demand instead (GET /lessons/claude).
-  if (list.length && token) out.push(`Er zijn ${list.length > 30 ? 'tientallen' : 'een aantal'} technische lessen over deze app en de koppelingen (geldt voor iedereen); ze staan niet in deze instructies. Zoek ze op voordat je aan iets technisch begint (een koppeling, ssh, m365, apparaten, git, security) en zeker na een fout: zie het zoekcommando hieronder.`);
+  if (list.length && token) out.push(`Er zijn ${list.length > 30 ? 'tientallen' : 'een aantal'} technische lessen over deze app en de koppelingen (geldt voor iedereen); ze staan niet in deze instructies. Zoek ze op voordat je aan iets technisch begint (een koppeling, ssh, m365, apparaten, git, security) en zeker na een fout${slim ? '.' : ': zie het zoekcommando hieronder.'}`);
   if (!forProject && slim) {
     out.push('Gedeelde kennis = alleen technisch (hoe de app of een koppeling werkt; kort, algemeen, één regel; nooit namen, mailinhoud, klant- of bedrijfsgegevens, wachtwoorden of ID\'s). Alles wat persoonlijk is gaat in het eigen geheugen hieronder, nooit in de gedeelde kennis.');
   } else if (!forProject) {
@@ -932,8 +924,8 @@ function lessonsSection(workspace: string, conn: ConnectorConfig): string[] {
     chownRun(join(workspace, tokenFile));
     out.push('Lessen zoeken en opslaan (topic: app, devices, github, m365, messenger, ssh, git, security, ...):');
     out.push('```bash');
-    out.push(`curl -s -H "x-lessons-token: $(cat ${tokenFile})" -G --data-urlencode "q=ssh sleutel" http://127.0.0.1:4000/lessons/claude   # zoeken (optioneel &topic=ssh&limit=30; zonder q alles)`);
-    out.push(`curl -s -H "x-lessons-token: $(cat ${tokenFile})" -H "Content-Type: application/json" http://127.0.0.1:4000/lessons/claude -d '{"topic":"devices","lesson":"Als SYSTEM staat winget niet in PATH; gebruik PowerShell (de backend voegt een winget-functie toe), niet cmd."}'`);
+    out.push(`curl -s -H "x-lessons-token: $(cat ${tokenFile})" -G --data-urlencode "q=ssh sleutel" http://127.0.0.1:4000/lessons/claude   # zoeken (&topic=, &limit=)`);
+    out.push(`curl -s -H "x-lessons-token: $(cat ${tokenFile})" -H "Content-Type: application/json" http://127.0.0.1:4000/lessons/claude -d '{"topic":"devices","lesson":"Als SYSTEM staat winget niet in PATH; gebruik PowerShell, niet cmd."}'`);
     out.push('```');
   }
   out.push('');
@@ -949,12 +941,12 @@ interface CoreStats { memoryChars: number; lessonsChars: number; trimmed: string
  * memory. Over the budget the variable parts are trimmed step by step (shorter facts, fewer
  * lessons, fewer non-pinned facts); the rest stays searchable via the memory API.
  */
-function budgetedLessonsSection(workspace: string, conn: ConnectorConfig, compact = false, home?: string): { lines: string[]; stats: CoreStats } {
+function budgetedLessonsSection(workspace: string, conn: ConnectorConfig, compact = false, home?: string, admin = false): { lines: string[]; stats: CoreStats } {
   const budget = Number(conn.config.budgetTokens) || DEFAULT_BUDGET;
   const limit = variableBudget(budget) * CHARS_PER_TOKEN;
   const cfg = conn.config as Parameters<typeof trimStep>[0];
   const trimmed: string[] = [];
-  const render = () => ({ les: lessonsSection(workspace, conn), mem: conn.credentials.projectMemoryToken ? projectMemorySection(workspace, conn, trimmed.length > 0, compact) : memorySection(workspace, conn, trimmed.length > 0, compact, home) });
+  const render = () => ({ les: lessonsSection(workspace, conn), mem: conn.credentials.projectMemoryToken ? projectMemorySection(workspace, conn, trimmed.length > 0, compact) : memorySection(workspace, conn, trimmed.length > 0, compact, home, admin) });
   let r = render();
   const size = () => r.les.join('\n').length + r.mem.join('\n').length;
   for (let i = 0; i < 60 && size() > limit; i++) {
@@ -1058,7 +1050,7 @@ function projectMemorySection(workspace: string, conn: ConnectorConfig, trimmed 
 }
 
 /** The user's own memory in the database: shared by all Claude sessions and accounts of this user. */
-function memorySection(workspace: string, conn: ConnectorConfig, trimmed = false, compact = false, home?: string): string[] {
+function memorySection(workspace: string, conn: ConnectorConfig, trimmed = false, compact = false, home?: string, admin = false): string[] {
   const token = conn.credentials.memoryToken as string | undefined;
   if (!token) return [];
   const slim = !!home && isSlim(conn);
@@ -1066,12 +1058,16 @@ function memorySection(workspace: string, conn: ConnectorConfig, trimmed = false
   const tokenFile = '.memory.token';
   writeFileSync(join(workspace, tokenFile), token, { mode: 0o600 });
   chownRun(join(workspace, tokenFile));
-  const out: string[] = ['## Eigen geheugen (database)'];
+  const out: string[] = slim ? [] : ['## Eigen geheugen (database)'];
+  if (slim) {
+    out.push('Eigen geheugen (database van deze gebruiker, gedeeld door al zijn sessies en Claude-accounts; vervangt de memory-bestanden, dus niet ~/.claude/projects/*/memory): gebruik het voor persoonlijke feiten. Zoek eerst met kernwoorden voordat je iets uitzoekt of vraagt over personen, klanten, tenants, apparaten, voorkeuren, afspraken of eerdere projecten (niet voor algemene kennis). Sla op wat een volgende sessie zoekwerk of een vraag scheelt: een feit per item, kort en op zichzelf leesbaar, met een topic (user, feedback, klant, project, apparaat, contact, ...); bij feedback ook waarom en hoe toe te passen. Klopt een feit niet meer: bijwerken (PATCH), niet een tweede toevoegen; onjuist: verwijderen. Nooit wachtwoorden of geheimen opslaan. pinned=true alleen voor feiten die in vrijwel elk gesprek nodig zijn.');
+  } else {
   out.push('Dit is je geheugen voor deze gebruiker. Het is gedeeld door al zijn sessies en Claude-accounts (web, admin-chat, Telegram/WhatsApp, agents) en vervangt de memory-bestanden: gebruik voor persoonlijke feiten deze database, niet ~/.claude/projects/*/memory.');
   out.push('- Zoek eerst (kort, met kernwoorden) voordat je iets uitzoekt of vraagt over personen, klanten, tenants, apparaten, voorkeuren, afspraken of eerdere projecten. Niet zoeken voor algemene kennis.');
   out.push('- Sla op wat bij een volgende sessie zoekwerk of een vraag scheelt: een feit per item, kort en op zichzelf leesbaar, met een topic (user, feedback, klant, project, apparaat, contact, ...). Bij feedback: ook waarom en hoe toe te passen.');
   out.push('- Klopt een gevonden feit niet meer: bijwerken (PATCH), niet een tweede toevoegen. Onjuist: verwijderen. Nooit wachtwoorden of geheimen opslaan.');
   out.push('- pinned=true alleen voor feiten die in vrijwel elk gesprek nodig zijn; die komen in de kern.');
+  }
   // The core is not inlined: it changes with every saved or used fact, and a changed CLAUDE.md is re-sent in full on
   // every resumed run (stacking). Fetched once per conversation instead (?core=1), the rest by search.
   if (compact) out.push('Zoek in het geheugen met kernwoorden (API hieronder).');
@@ -1079,14 +1075,40 @@ function memorySection(workspace: string, conn: ConnectorConfig, trimmed = false
   else out.push('Het geheugen is nog leeg.');
   out.push('```bash');
   out.push(`MT() { echo "x-memory-token: $(cat ~/${tokenFile} 2>/dev/null || cat ${tokenFile})"; }`);
-  out.push(`curl -s -H "$(MT)" "http://127.0.0.1:4000/memory/claude?core=1"                                    # kern: vaste en meest gebruikte feiten plus topics (één keer per gesprek)`);
-  out.push(`curl -s -H "$(MT)" -G --data-urlencode "q=klant intune" http://127.0.0.1:4000/memory/claude      # zoeken (optioneel &topic=klant&limit=15)`);
-  out.push(`curl -s -H "$(MT)" http://127.0.0.1:4000/memory/claude/topics                                          # topics met aantallen`);
+  out.push(`curl -s -H "$(MT)" "http://127.0.0.1:4000/memory/claude?core=1"  # kern (één keer per gesprek)`);
+  out.push(`curl -s -H "$(MT)" -G --data-urlencode "q=klant intune" http://127.0.0.1:4000/memory/claude  # zoeken (&topic=, &limit=)`);
+  if (!slim) out.push(`curl -s -H "$(MT)" http://127.0.0.1:4000/memory/claude/topics                                          # topics met aantallen`);
   out.push(`curl -s -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/memory/claude -d '{"topic":"user","content":"Werkt bij ...","tags":"werk"}'   # opslaan`);
-  out.push(`curl -s -X PATCH -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/memory/claude/ID -d '{"content":"..."}'   # bijwerken (ook topic, tags, pinned)`);
-  out.push(`curl -s -X DELETE -H "$(MT)" http://127.0.0.1:4000/memory/claude/ID                                      # verwijderen`);
+  if (!slim) out.push(`curl -s -X PATCH -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/memory/claude/ID -d '{"content":"..."}'   # bijwerken (ook topic, tags, pinned)`);
+  if (!slim) out.push(`curl -s -X DELETE -H "$(MT)" http://127.0.0.1:4000/memory/claude/ID                                      # verwijderen`);
   out.push('```');
   out.push('');
+  if (slim) {
+    const secM: string[] = ['## Eigen geheugen en verzoeken (details)'];
+    secM.push('```bash');
+    secM.push(`curl -s -H "$(MT)" http://127.0.0.1:4000/memory/claude/topics                                          # topics met aantallen`);
+    secM.push(`curl -s -X PATCH -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/memory/claude/ID -d '{"content":"..."}'   # bijwerken (ook topic, tags, pinned)`);
+    secM.push(`curl -s -X DELETE -H "$(MT)" http://127.0.0.1:4000/memory/claude/ID                                      # verwijderen`);
+    secM.push('```');
+    secM.push('');
+    secM.push('## Eerdere gesprekken doorzoeken');
+    secM.push('Alle eerdere gesprekken van deze gebruiker (web, admin-chat, Telegram/WhatsApp, apparaten) zijn doorzoekbaar. Zoek hier eerst voordat je de gebruiker iets vraagt over eerdere werkwijzen, paden, deploys, commando\'s of afspraken. Pas als het hier en in het geheugen niet staat, vraag je het. Resultaten zijn kort: snippet, titel, datum, conversation_id en message_id; haal alleen bij een goede treffer de berichten eromheen op.');
+    secM.push('```bash');
+    secM.push(`curl -s -H "$(MT)" -G --data-urlencode "q=selfupdate backend" http://127.0.0.1:4000/history/claude/search   # optioneel &limit=8&role=assistant&since=2026-11-01`);
+    secM.push(`curl -s -H "$(MT)" "http://127.0.0.1:4000/history/claude/conversation/CONVERSATION_ID?around=MESSAGE_ID&n=6"   # berichten rond een treffer`);
+    secM.push('```');
+    secM.push('');
+    secM.push(...adminRequestSection());
+    out.push(...skillBacked(home!, secM, { name: 'geheugen-beheer', description: 'Geheugen bijwerken of verwijderen, eerdere gesprekken doorzoeken en een verzoek aan de admins indienen, met curl-voorbeelden. Gebruik bij onthoud dit, feit aanpassen, vergeten, zoek in eerdere gesprekken, hoe deden we dat, ontbrekend recht, verzoek aan admins.' },
+      ['Eerdere gesprekken zijn doorzoekbaar (web, admin-chat, Telegram/WhatsApp): zoek daar en in het geheugen voordat je de gebruiker vraagt naar eerdere werkwijzen, paden of afspraken. Feit wijzigen, verwijderen, topics, zoeken in gesprekken (history-API) en een verzoek aan de admins indienen als een recht ontbreekt (max 5 open, niets zelf uitvoeren voor een admin akkoord geeft): skill geheugen-beheer.',
+        ...(admin ? [] : ['Vraagt de gebruiker om een wijziging, nieuwe functie of bugfix aan de app of aan zijn/haar agent: bouw het niet zelf maar dien het in op de backlog (POST http://127.0.0.1:4000/backlog/claude met $(MT), JSON title, description, agent, conversationId; GET voor status) en meld kort dat het op de lijst staat; bouwen gebeurt pas op commando van een admin.'])]).slice(1));
+    out.push('## Bestanden downloadbaar maken');
+    out.push('Bestanden die je voor de gebruiker maakt (pdf, docx, xlsx, csv, zip, ...) zet je altijd als downloadbare bijlage in het gesprek (de gebruiker kan niet bij de werkruimte); zet de teruggegeven markdown-regel letterlijk in je antwoord. Max 50 MB, geen geheimen.');
+    out.push('```bash');
+    out.push('curl -s -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/render/claude/file -d "{\\"conversationId\\":\\"$CC_CONVERSATION_ID\\",\\"path\\":\\"$PWD/rapport.pdf\\"}"   # -> {url, markdown}');
+    out.push('```');
+    out.push('');
+  } else {
   out.push('## Eerdere gesprekken doorzoeken');
   out.push('Alle eerdere gesprekken van deze gebruiker (web, admin-chat, Telegram/WhatsApp, apparaten) zijn doorzoekbaar. Zoek hier eerst voordat je de gebruiker iets vraagt over eerdere werkwijzen, paden, deploys, commando\'s of afspraken ("hoe deden we dat ook alweer", "zoals vorige keer"). Pas als het hier en in het geheugen niet staat, vraag je het. Resultaten zijn kort: snippet, titel, datum, conversation_id en message_id; haal alleen bij een goede treffer de berichten eromheen op.');
   out.push('```bash');
@@ -1102,6 +1124,7 @@ function memorySection(workspace: string, conn: ConnectorConfig, trimmed = false
   out.push('curl -s -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/render/claude/file -d "{\\"conversationId\\":\\"$CC_CONVERSATION_ID\\",\\"path\\":\\"$PWD/rapport.pdf\\"}"   # -> {url, markdown}; optioneel "name" voor een andere bestandsnaam');
   out.push('```');
   out.push('');
+  }
   const secR: string[] = [], secT: string[] = [], secA: string[] = [], secP: string[] = [];
   secR.push('## Ontwerp of pagina als screenshot tonen');
   secR.push('Wil de gebruiker iets visueels zien (siteontwerp, mockup, HTML-pagina, website): bouw het als HTML in de werkruimte en render het op de server naar PNG. De afbeeldingen komen als bijlage in dit gesprek; zet de teruggegeven markdown-regels letterlijk in je antwoord, dan staan ze inline in de chat. Bekijk een PNG eerst zelf (Read met out) als je het ontwerp wilt controleren.');
@@ -1140,14 +1163,17 @@ function memorySection(workspace: string, conn: ConnectorConfig, trimmed = false
   secD.push('- Zeg de gebruiker daarna kort "Ik heb het aan <naam> gegeven, je ziet de voortgang hieronder" en wacht er niet op; herhaal de opdracht niet. Hooguit 3 lopen tegelijk en alleen onder 80% van het abonnement, de rest staat in de rij en start vanzelf.');
   secD.push('- Ben je zelf een werkplek (de opdracht begint met "[Werkplek van"), delegeer dan niet verder maar werk inline.');
   secD.push('- Vult de gebruiker een lopende opdracht aan ("@Coach, kijk ook naar ..."), stuur dat met message naar die werkplek in plaats van een nieuwe delegatie te starten.');
+  secD.push('- Wil de gebruiker een lopende opdracht stoppen, gebruik dan stop (breekt direct af en wist de wachtrij); geen stopbericht via message. Bijsturen gaat via message, stoppen via stop.');
   secD.push('```bash');
   secD.push(`curl -s -H "$(MT)" -H "x-run-token: $CC_RUN_TOKEN" -H "Content-Type: application/json" http://127.0.0.1:4000/agents/claude/delegate -d '{"agent":"Builder","task":"Kaart voor delegaties bouwen","prompt":"Bouw ... Context: ..."}'   # -> {delegationId, conversationId}`);
   secD.push(`curl -s -H "$(MT)" "http://127.0.0.1:4000/agents/claude/delegations?parent=$CC_CONVERSATION_ID"   # status (queued, running, done, failed, interrupted) en samenvatting`);
   secD.push(`curl -s -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/agents/claude/delegations/DELEGATION_ID/message -d '{"content":"Aanvulling van de gebruiker: ..."}'   # bijsturen: komt in de wachtrij van de werkplek (na de huidige stap), of start een nieuwe ronde als de agent klaar is`);
+  secD.push(`curl -s -X POST -H "$(MT)" http://127.0.0.1:4000/agents/claude/delegations/DELEGATION_ID/stop   # direct stoppen: breekt de lopende stap af en wist de wachtrij van de werkplek`);
   secD.push('```');
   secD.push('');
   out.push(...(slim && home ? skillBacked(home, secD, { name: 'agent-delegatie', description: 'Langer werk aan een agent geven met delegate: werkplek, regels (max 3 tegelijk, geen opdracht van een werkplek verder delegeren), curl-voorbeelden voor delegate, status en bijsturen. Gebruik bij delegate, werkplek, agent opdracht geven, langer werk.' },
     ['Langer werk (bouwen, reviewen, onderzoek van meer dan een paar minuten) geef je met delegate aan een agent; korte vragen gaan inline via de Agent-tool. Ben je zelf een werkplek (de opdracht begint met "[Werkplek van"), delegeer dan niet verder maar werk inline. Regels, API en voorbeelden: skill agent-delegatie.']) : secD));
+  secA.push('## Eigen agents en koppelingen');
   secA.push('Eigen agents en koppelingen aanpassen via de gewone chat. Mag: eigen agents aanmaken en wijzigen (name, description, prompt, soul, tone, emotion) en koppelingen aan of uit zetten (connector_ids = de volledige lijst eigen koppelingen die de agent mag gebruiken); eigen koppelingen een andere name, is_active of config (alleen host, port en bij sftp/ftp dir, bij smb share). Voorbeelden: "maak Designer vrolijker", "zet de NAS-koppeling uit".');
   secA.push('Grenzen (de API dwingt ze af, ook als je er om vraagt): alleen eigen agents en koppelingen; nooit de container, de app, docker, selfupdate of broncode aanpassen; geen paden, scripts, commando\'s, sleutelbestanden of ProxyCommand in velden; wachtwoorden, sleutels en tokens gaan hier nooit in of uit (die zet de gebruiker zelf in Instellingen > Koppelingen); onbekende velden geven 400. Toon de wijziging eerst kort (veld, was, wordt) en voer hem pas daarna uit. De vorige waarden staan in het antwoord (before) om terug te draaien.');
   secA.push('```bash');
@@ -1158,7 +1184,7 @@ function memorySection(workspace: string, conn: ConnectorConfig, trimmed = false
   secA.push(`curl -s -X PATCH -H "$(MT)" -H "Content-Type: application/json" http://127.0.0.1:4000/connectors/claude/mine/ID -d '{"is_active":false}'   # ook name en config {host,port}`);
   secA.push('```');
   secA.push('');
-  out.push(...(slim ? skillBacked(home!, secA, { name: 'agents-beheer', description: 'Eigen agents en koppelingen aanpassen via de API: aanmaken, wijzigen (naam, prompt, toon), koppelingen aan of uit, met voorbeelden. Gebruik bij agent aanpassen, nieuwe agent, koppeling uitzetten, maak vrolijker.' }, ['Eigen agents en koppelingen aanpassen via de gewone chat mag (alleen eigen; geen paden, scripts, sleutels of wachtwoorden in velden). Toon de wijziging eerst kort (veld, was, wordt) en voer hem daarna uit. API en voorbeelden: skill agents-beheer.', '']) : secA));
+  out.push(...(slim ? skillBacked(home!, secA, { name: 'agents-beheer', description: 'Eigen agents en koppelingen aanpassen via de API: aanmaken, wijzigen (naam, prompt, toon), koppelingen aan of uit, met voorbeelden. Gebruik bij agent aanpassen, nieuwe agent, koppeling uitzetten, maak vrolijker.' }, ['Eigen agents (name, description, prompt, soul, tone, emotion) en koppelingen (aan of uit) aanpassen via de gewone chat mag (alleen eigen; geen paden, scripts, sleutels of wachtwoorden in velden). Toon de wijziging eerst kort (veld, was, wordt) en voer hem daarna uit. API en voorbeelden: skill agents-beheer.', '']) : secA));
   const secK: string[] = ['## Skills maken'];
   secK.push('Komt een taak of werkwijze terug (tweede keer, of de gebruiker zegt "onthoud hoe dit moet"), maak er dan een eigen skill van: korte, herbruikbare instructies die je de volgende keer vanzelf vindt. Maak er geen voor eenmalig werk, niets met wachtwoorden of geheimen en geen klantgegevens. Toon eerst kort naam en doel en maak hem daarna; bij een taak of delegatie mag je direct maken als de opdracht daarom vraagt.');
   secK.push('Formaat: name (kleine letters, cijfers, streepjes), description (1-2 zinnen: wat en wanneer, eindigend op "Gebruik bij <signaalwoorden>") en instructions (stappen, commando\'s, valkuilen; kort). Je kunt alleen je eigen skills maken, bijwerken (zelfde name) en verwijderen; gedeelde en ingebouwde skills (409) kun je niet overschrijven: kies een andere naam. Elke wijziging komt met jouw naam in de auditlog. Meld de gebruiker de naam van de skill.');
@@ -1358,9 +1384,10 @@ function icloudSection(workspace: string, conn: ConnectorConfig): string[] {
       `${fn} send '{"to":"naam@voorbeeld.nl","subject":"Onderwerp","text":"Tekst","attachments":[{"path":"'$PWD'/offerte.pdf"},{"attachmentId":"<id uit het gesprek>","fileName":"naam.pdf"}]}'   # met bijlagen`,
     ] : []),
     '```',
-    send
-      ? `UIDs zijn per map. Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Versturen: alleen als de gebruiker of de taak daar duidelijk om vraagt, anders een concept. Meld na elke verstuurde mail aan, onderwerp en tijd. Elke mail komt in de auditlog (met bestandsnamen en groottes van bijlagen). Na ${limit} mails per dag geeft /send 429: stop dan en maak concepten. Bijlagen (/send en /draft): "attachments" = lijst van {path} (bestand in je eigen werkruimte, bij voorkeur absoluut; geen verborgen bestanden zoals .secret-* of .token, geen symlinks naar buiten) of {attachmentId} (bijlage uit het gesprek), optioneel "fileName"; maximaal 10 bestanden; samen maximaal 25 MB.`
-      : 'UIDs zijn per map. Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Het concept moet de gebruiker zelf controleren en versturen.',
+    ...(send
+      ? [`UIDs zijn per map. Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Versturen: alleen als de gebruiker of de taak daar duidelijk om vraagt, anders een concept. Meld na elke verstuurde mail aan, onderwerp en tijd. Elke mail komt in de auditlog (met bestandsnamen en groottes van bijlagen). Na ${limit} mails per dag geeft /send 429: stop dan en maak concepten.`,
+      `Bijlagen (/send en /draft): "attachments" = lijst van {path} (bestand in je eigen werkruimte, bij voorkeur absoluut; geen verborgen bestanden zoals .secret-* of .token, geen symlinks naar buiten) of {attachmentId} (bijlage uit het gesprek), optioneel "fileName"; maximaal 10 bestanden; samen maximaal 25 MB.`]
+      : ['UIDs zijn per map. Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Het concept moet de gebruiker zelf controleren en versturen.']),
     '',
   ];
 }
@@ -1396,9 +1423,10 @@ function outlookSection(workspace: string, conn: ConnectorConfig): string[] {
       `OL send '{"replyTo":"AQMk...","text":"Tekst","replyAll":false}'   # beantwoorden in de draad (id uit messages/read; replyAll = allen)`,
     ] : []),
     '```',
-    send
-      ? `Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Versturen: alleen als de gebruiker of de taak daar duidelijk om vraagt, anders een concept. Meld na elke verstuurde mail aan, onderwerp en tijd. Elke mail komt in de auditlog (met bestandsnamen en groottes van bijlagen). Na ${limit} mails per dag geeft /send 429: stop dan en maak concepten. Bijlagen (/send en /draft): "attachments" = lijst van {path} (bestand in je eigen werkruimte, bij voorkeur absoluut; geen verborgen bestanden zoals .secret-* of .token, geen symlinks naar buiten) of {attachmentId} (bijlage uit het gesprek), optioneel "fileName"; maximaal 10 bestanden; Outlook.com neemt samen maximaal 3 MB aan (anders 413).`
-      : 'Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Het concept moet de gebruiker zelf controleren en versturen.',
+    ...(send
+      ? [`Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Versturen: alleen als de gebruiker of de taak daar duidelijk om vraagt, anders een concept. Meld na elke verstuurde mail aan, onderwerp en tijd. Elke mail komt in de auditlog (met bestandsnamen en groottes van bijlagen). Na ${limit} mails per dag geeft /send 429: stop dan en maak concepten.`,
+      `Bijlagen (/send en /draft): "attachments" = lijst van {path} (bestand in je eigen werkruimte, bij voorkeur absoluut; geen verborgen bestanden zoals .secret-* of .token, geen symlinks naar buiten) of {attachmentId} (bijlage uit het gesprek), optioneel "fileName"; maximaal 10 bestanden; Outlook.com neemt samen maximaal 3 MB aan (anders 413).`]
+      : ['Toon de gebruiker bij verplaatsen en vlaggen kort wat je veranderde. Het concept moet de gebruiker zelf controleren en versturen.']),
     '',
   ];
 }
@@ -1436,6 +1464,76 @@ function apiSection(workspace: string, conn: ConnectorConfig): string[] {
     notes
       ? `Klopt er iets niet of leer je iets nieuws (werkende endpoints, parameters, valkuilen), lees dan eerst de notitie via GET ${url}/_notes en vervang hem met PUT door de aangevulde versie (korter dan 4000 tekens; geen geheimen).`
       : `De notitie is leeg: lees eerst de OpenAPI of de documentatie${docs ? ' (' + docs + ')' : ''}, test een paar GET-verzoeken en schrijf op wat werkt met PUT ${url}/_notes (korter dan 4000 tekens; geen geheimen).`,
+    '',
+  ];
+}
+
+/** Slim: one shared explanation for all generic API connectors, then one line per API. */
+function apiSlimSections(workspace: string, conns: ConnectorConfig[]): string[] {
+  const rows: string[] = [];
+  let anyRw = false;
+  for (const conn of conns) {
+    const token = String(conn.credentials.token ?? '');
+    if (!token) continue;
+    const alias = conn.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const tokenFile = `.api-${alias}.token`;
+    writeFileSync(join(workspace, tokenFile), token, { mode: 0o600 });
+    chownRun(join(workspace, tokenFile));
+    const base = String(conn.config.base ?? '');
+    const rw = conn.config.access === 'readwrite';
+    if (rw) anyRw = true;
+    const blocked = String(conn.config.blocked ?? '').trim();
+    const docs = String(conn.config.docs_url ?? '').trim();
+    const notes = String(conn.config.notes ?? '').trim();
+    rows.push(`- "${conn.name}"${base ? ` (${base})` : ''}: ${rw ? 'lezen en schrijven' + (blocked ? '; geblokkeerd (geeft 403): ' + blocked.replace(/\n/g, ', ') : '') : 'alleen lezen (alleen GET; andere methoden geven 403)'}; functie API_${alias.replace(/[^a-zA-Z0-9_]/g, '_')}, token ${tokenFile}${docs ? `; documentatie ${docs}` : ''}; leernotitie ${notes ? 'aanwezig' : 'leeg'}`);
+  }
+  if (!rows.length) return [];
+  return [
+    '## API-koppelingen',
+    'REST-API\'s via een lokale proxy: <proxy>/<pad>, met <proxy> = http://127.0.0.1:4000/api-proxy/claude/<alias> (het pad komt achter de basis-URL; header x-api-token). Het geheim van een API krijg je nooit te zien en hoeft niet. Per API staat hieronder de functie en het tokenbestand' + (anyRw ? '; schrijven alleen als de opdracht of taak het toestaat' : '') + '.',
+    '```bash',
+    'API_<alias>() { curl -s -H "x-api-token: $(cat ~/.api-<alias>.token 2>/dev/null || cat .api-<alias>.token)" "$@"; }',
+    'API_<alias> <proxy>/<pad>   # GET',
+    ...(anyRw ? ['API_<alias> -X POST -H "Content-Type: application/json" <proxy>/<pad> -d \'{...}\'   # alleen bij lezen en schrijven'] : []),
+    'API_<alias> <proxy>/_notes   # leernotitie lezen (GET)',
+    'API_<alias> -X PUT --data-binary @notitie.txt <proxy>/_notes   # volledige notitie vervangen (PUT, max 4000 tekens)',
+    '```',
+    'Leernotitie (werkende endpoints, parameters, valkuilen van eerdere runs): lees die eerst met GET <proxy>/_notes en vervang hem met PUT door de aangevulde versie als je iets nieuws leert (korter dan 4000 tekens; geen geheimen). Is hij leeg: lees de OpenAPI of documentatie, test een paar GET-verzoeken en schrijf op wat werkt.',
+    ...rows,
+    '',
+  ];
+}
+
+/** Compact API block only pays off from 2 APIs (its shared explanation is longer than one skill pointer). */
+function apiCompact(connectors: ConnectorConfig[], slim: boolean): boolean { return slim && connectors.filter(c => c.type === 'api').length > 1; }
+
+/** GDAP-helpdesk (klanttenants als CSP-partner): lokale proxy met token per run; lezen vrij, wijzigen alleen als voorstel met goedkeuring. */
+function gdapSection(workspace: string, conn: ConnectorConfig): string[] {
+  const token = String(conn.credentials.token ?? '');
+  if (!token) return [];
+  const alias = conn.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const tokenFile = `.gdap-${alias}.token`;
+  writeFileSync(join(workspace, tokenFile), token, { mode: 0o600 });
+  chownRun(join(workspace, tokenFile));
+  return [
+    `## Helpdesk klanttenants — ${conn.name}`,
+    'Helpdeskwerk in de Microsoft 365-omgeving van klanten van Example Co, via een lokale proxy: http://127.0.0.1:4000/gdap/claude/... met header x-gdap-token. Een Microsoft-token krijg je niet te zien. Alleen in opdracht van de gebruiker en voor een klant per keer (tenant = naam, domein of id uit /customers).',
+    'Lezen mag vrij: klanten, gebruikers, groepen, licenties. Wijzigen kan alleen als voorstel: de gebruiker moet het in de chat (of Telegram) goedkeuren, pas daarna gebeurt het. Mogelijke acties: reset_password, revoke_sessions, add_group, assign_license, create_user_copy.',
+    'Nooit mogelijk: verwijderen, beheerdersrollen, Conditional Access, tenantinstellingen, en elke actie op een account met een beheerdersrol (geeft 403). Vrije Graph-aanroepen bestaan niet.',
+    '```bash',
+    `GD() { curl -s -H "x-gdap-token: $(cat ~/${tokenFile} 2>/dev/null || cat ${tokenFile})" -H "Content-Type: application/json" "http://127.0.0.1:4000/gdap/claude/$1" ${'${2:+-d "$2"}'}; }`,
+    'GD customers                                                   # klanten (naam, domein, tenantId)',
+    'GD "users?tenant=Klantnaam&search=jansen"                       # gebruikers zoeken',
+    'GD "user?tenant=Klantnaam&user=jan@klant.nl"                    # een gebruiker met groepen en licenties',
+    'GD "groups?tenant=Klantnaam&search=verkoop"                     # groepen; ook group-members?group=<id>',
+    'GD "licenses?tenant=Klantnaam"                                  # licenties en vrije aantallen',
+    `GD propose '{"action":"reset_password","tenant":"Klantnaam","user":"jan@klant.nl"}'`,
+    `GD propose '{"action":"revoke_sessions","tenant":"Klantnaam","user":"jan@klant.nl"}'`,
+    `GD propose '{"action":"add_group","tenant":"Klantnaam","user":"jan@klant.nl","group":"Verkoop"}'`,
+    `GD propose '{"action":"assign_license","tenant":"Klantnaam","user":"jan@klant.nl","sku":"O365_BUSINESS_PREMIUM"}'`,
+    `GD propose '{"action":"create_user_copy","tenant":"Klantnaam","from":"collega@klant.nl","displayName":"Piet Pietersen","userPrincipalName":"piet@klant.nl"}'`,
+    '```',
+    'Elke propose geeft een veld "block": zet dat codeblok letterlijk in je antwoord, dan ziet de gebruiker de kaart met Goedkeuren en Afwijzen. Zeg erbij dat er pas iets gebeurt na goedkeuring en wacht af. Een wachtwoord krijg je nooit te zien; de gebruiker ziet het eenmalig op de kaart. Elke actie staat in de auditlog.',
     '',
   ];
 }
@@ -1689,7 +1787,7 @@ function credentialSections(home: string, workspace: string, connectors: Connect
       lines.push('');
       if (slimSsh) {
         lines.length = lineStart;
-        sshSlim.push(`- "${conn.name}": ssh ${host}${port !== '22' ? ' (poort ' + port + ')' : ''}; alias ${alias}${pass ? `; wachtwoord in ${passFile}` : ''}${sudoPass ? `; sudo-wachtwoord in .sudo-${alias}` : ''}`);
+        sshSlim.push(`- "${conn.name}": ssh ${host}${port !== '22' ? ' (poort ' + port + ')' : ''}${conn.config.agentOnly ? ` (alleen voor agent ${String(conn.config.agentOnly)})` : ''}; alias ${alias}${pass ? `; wachtwoord in ${passFile}` : ''}${sudoPass ? `; sudo-wachtwoord in .sudo-${alias}` : ''}`);
       }
     }
     if (slimSsh && sshSlim.length) {
@@ -1786,6 +1884,7 @@ function m365Sections(workspace: string, connectors: ConnectorConfig[], home?: s
   // with a home the long example list goes to the m365-graph skill; the CLAUDE.md keeps G/GW, a few mail calls and the rules
   const ex: string[] = [];
   let wroteSkill = false;
+  let sharedFrom = ''; // slim: tenant whose shared text (Graph, rights, rules) later write tenants refer to
   // Microsoft 365 — a fresh Graph token per run (fetched in routes/stream.ts); m365Mode 'read' = token with only read rights
   for (const conn of connectors.filter(c => c.type === 'm365')) {
     const alias = conn.name.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -1809,11 +1908,14 @@ function m365Sections(workspace: string, connectors: ConnectorConfig[], home?: s
     }
     writeFileSync(join(workspace, tokenFile), token, { mode: 0o600 });
     chownRun(join(workspace, tokenFile));
-    lines.push('Microsoft Graph als het gekoppelde account. Het token is ongeveer een uur geldig. Krijg je 403 op mail of bestanden, dan moet de gebruiker de tenant opnieuw koppelen om die rechten toe te staan.');
+    const readOnly0 = conn.config.m365Mode === 'read';
+    const sharedRef = slim && home && !readOnly0 && sharedFrom ? sharedFrom : '';
+    if (slim && home && !readOnly0 && !sharedFrom) sharedFrom = tenant;
+    if (!sharedRef) lines.push('Microsoft Graph als het gekoppelde account. Het token is ongeveer een uur geldig. Krijg je 403 op mail of bestanden, dan moet de gebruiker de tenant opnieuw koppelen om die rechten toe te staan.');
     const gDefs = (tf: string) => [
       `G() { curl -s -H "Authorization: Bearer $(cat ${tf})" -H "ConsistencyLevel: eventual" "https://graph.microsoft.com/$1"; }`,
       `GW() { m="$1"; u="$2"; shift 2; curl -s -X "$m" -H "Authorization: Bearer $(cat ${tf})" -H "Content-Type: application/json" "https://graph.microsoft.com/$u" "$@"; }`];
-    if (slim && home) lines.push(`Token: \`~/${tokenFile}\`. De helpers G() en GW() en alle voorbeelden (tenant, mail, OneDrive, SharePoint, agenda, Intune): skill m365-graph (vervang daar TOKEN door ${tokenFile}).`);
+    if (slim && home) lines.push(sharedRef ? `Token: \`~/${tokenFile}\` (helpers en voorbeelden: skill m365-graph).` : `Token: \`~/${tokenFile}\`. De helpers G() en GW() en alle voorbeelden (tenant, mail, OneDrive, SharePoint, agenda, Intune): skill m365-graph (vervang daar TOKEN door ${tokenFile}).`);
     else lines.push('```bash', ...gDefs(tokenFile));
     ex.push('# Tenant');
     ex.push(`G 'v1.0/organization?$select=displayName,verifiedDomains'`);
@@ -1822,7 +1924,7 @@ function m365Sections(workspace: string, connectors: ConnectorConfig[], home?: s
     ex.push(`G 'v1.0/deviceManagement/managedDevices?$select=deviceName,operatingSystem,complianceState,lastSyncDateTime'`);
     ex.push(`G 'v1.0/auditLogs/signIns?$top=20'`);
     const readOnly = conn.config.m365Mode === 'read';
-    lines.push(readOnly
+    if (!sharedRef) lines.push(readOnly
       ? 'Alleen-lezen: deze run heeft een token met alleen leesrechten (ingesteld per agent). Schrijven geeft 403; zeg dan dat de agent op Lezen staat (Instellingen > Microsoft 365).'
       : 'Volledig beheer van wat dit account mag: eigen mailbox, gedeelde mailboxen, OneDrive, SharePoint, agenda en contacten.');
     ex.push('# Mail: eigen mailbox (me) en gedeelde mailboxen (users/adres@domein.nl in plaats van me)');
@@ -1882,8 +1984,10 @@ function m365Sections(workspace: string, connectors: ConnectorConfig[], home?: s
       lines.push(...ex);
     }
     if (!(slim && home)) lines.push('```');
-    lines.push('Regels voor deze tenant:');
-    if (readOnly) {
+    lines.push(sharedRef ? `Rechten en regels voor deze tenant: dezelfde als bij ${sharedRef} hierboven (volledig beheer, zelfde akkoordregels).` : 'Regels voor deze tenant:');
+    if (sharedRef) {
+      // shared rules above
+    } else if (readOnly) {
       lines.push('- Alleen lezen: geen mail versturen, verplaatsen of verwijderen, geen bestanden of afspraken wijzigen.');
     } else {
       if (slim && home) {
@@ -1895,6 +1999,8 @@ function m365Sections(workspace: string, connectors: ConnectorConfig[], home?: s
         lines.push('- Mail versturen, een uitnodiging versturen en verwijderen (mail, bestanden, afspraken) pas nadat de gebruiker in dit gesprek expliciet "ja" heeft gezegd op een voorstel met: aan, onderwerp, tekst (of wat er verdwijnt). Liever eerst een concept.');
         lines.push('- Een Intune-app toevoegen of toewijzen pas na een expliciet "ja" op een voorstel met: app, groep, intent (required/available).');
       }
+    }
+    if (!readOnly) {
       const ro = Array.isArray(conn.config.readOnlyAgents) ? (conn.config.readOnlyAgents as string[]) : [];
       const none = Array.isArray(conn.config.noAccessAgents) ? (conn.config.noAccessAgents as string[]) : [];
       if (none.length) lines.push(`- Deze agents hebben geen toegang tot deze tenant: ${none.join(', ')}. Geef ze geen Microsoft 365-gegevens of -opdrachten voor deze tenant en geef ze het token niet. Dit wordt ook technisch afgedwongen: hun aanroepen naar het token of Graph worden geblokkeerd.`);
@@ -1959,7 +2065,7 @@ function slimConnSection(home: string, c: ConnectorConfig, sec: string[]): strin
     const name = connSkillName(kind, alias);
     return skillBacked(home, sec,
       { name, description: `${label}-mailbox ${c.name}: lezen, zoeken, verplaatsen, vlaggen, concepten en (indien toegestaan) versturen via de lokale proxy, met ${fn}()-functie en voorbeelden. Gebruik bij mail, inbox, ${kind}, concept, versturen.` },
-      [...pointerLines(sec), `${fn}()-functie, alle commando's en bijlagen: skill ${name}.`]);
+      [...pointerLines(sec).map(l => /^Bijlagen \(\/send/.test(l) ? 'Bijlagen: ' + (l.match(/maximaal 10 bestanden.*$/) ?? ['maximaal 10 bestanden.'])[0] + ' Formaat en pad-regels: skill.' : l), `${fn}()-functie, alle commando's, bijlagen en mapnamen: skill ${name}.`]);
   }
   if (c.type === 'api') {
     const name = connSkillName('api', alias);
@@ -2037,11 +2143,11 @@ export function setupConnectors(userId: string, connectors: ConnectorConfig[], l
     '',
     '## Verbindingen op naam',
     '',
-    'Verwijst de gebruiker naar iets dat overeenkomt met de naam van een verbinding (bijv. "mijn website", "de server"), gebruik dan die verbinding zonder te vragen.',
+    'Verwijst de gebruiker naar iets dat overeenkomt met de naam van een verbinding (bijv. "mijn website", "de server"), gebruik dan die verbinding zonder te vragen. Een verbinding met "alleen voor agent X" gebruik je alleen in opdracht van die agent, nooit voor andere taken; toon of deel de inloggegevens niet.',
     '',
     ...connectors.filter(c => !['lessons', 'devices', 'messenger', 'python'].includes(c.type)).map(c => {
       const target = String(c.config.host ?? c.config.url ?? c.config.tenantId ?? '');
-      const only = c.config.agentOnly ? ` (alleen voor agent ${String(c.config.agentOnly)}: gebruik deze verbinding alleen in opdracht van die agent, nooit voor andere taken; toon of deel de inloggegevens niet)` : '';
+      const only = c.config.agentOnly ? ` (alleen voor agent ${String(c.config.agentOnly)})` : '';
       return `- "${c.name}": ${c.type}${target ? ' ' + target : ''}${only}`;
     }),
     '',
@@ -2058,7 +2164,9 @@ export function setupConnectors(userId: string, connectors: ConnectorConfig[], l
   for (const conn of connectors.filter(c => c.type === 'focustrack')) lines.push(...focustrackSection(workspace, conn));
   for (const conn of connectors.filter(c => c.type === 'google-search-console')) lines.push(...gscSection(workspace, conn));
   for (const conn of connectors.filter(c => c.type === 'ninjaone')) lines.push(...ninjaoneSection(workspace, conn));
-  for (const conn of connectors.filter(c => c.type === 'api')) lines.push(...(slimNormal ? slimConnSection(home, conn, apiSection(workspace, conn)) : apiSection(workspace, conn)));
+  for (const conn of connectors.filter(c => c.type === 'gdap')) lines.push(...gdapSection(workspace, conn));
+  if (apiCompact(connectors, slimNormal)) lines.push(...apiSlimSections(workspace, connectors.filter(c => c.type === 'api')));
+  else for (const conn of connectors.filter(c => c.type === 'api')) lines.push(...(slimNormal ? slimConnSection(home, conn, apiSection(workspace, conn)) : apiSection(workspace, conn)));
   for (const conn of connectors.filter(c => c.type === 'gripp')) lines.push(...(slimNormal ? slimConnSection(getUserHomeDir(userId), conn, grippSection(workspace, conn)) : grippSection(workspace, conn)));
   for (const conn of connectors.filter(c => c.type === 'agenthub')) lines.push(...(slimNormal ? slimConnSection(getUserHomeDir(userId), conn, agenthubSection(workspace, conn)) : agenthubSection(workspace, conn)));
   for (const conn of connectors.filter(c => c.type === 'm365app')) lines.push(...(slimNormal ? slimConnSection(getUserHomeDir(userId), conn, m365appSection(workspace, conn)) : m365appSection(workspace, conn)));
@@ -2195,7 +2303,7 @@ export async function runTask(
   language?: string,
   attachments?: AttachmentInfo[],
   model?: string,
-  opts: { privileged?: boolean; appendSystemPrompt?: string; conversationId?: string; werkplek?: boolean; project?: ProjectInfo | null; readOnly?: boolean; promptSuggestions?: boolean } = {},
+  opts: { privileged?: boolean; appendSystemPrompt?: string; conversationId?: string; werkplek?: boolean; project?: ProjectInfo | null; readOnly?: boolean; promptSuggestions?: boolean; pushOrder?: boolean } = {},
 ): Promise<{ sessionId: string }> {
   await ensureRunUid(userId);
   ensureUserDirs(userId);
@@ -2236,7 +2344,7 @@ export async function runTask(
           { name: 'ninjaone-api', description: 'NinjaOne (RMM/PSA) tickets: borden, tickets lezen, logboek, toewijzen aan een technicus en privé-opmerkingen plaatsen via de lokale proxy. Gebruik bij ninjaone, ticket, bord, technicus, toewijzen, opmerking.' },
           [`NinjaOne via de lokale proxy http://127.0.0.1:4000/ninjaone/claude/v2/... met header x-ninjaone-token uit \`~/.ninjaone-${alias}.token\` (of in de werkruimte). Schrijven alleen als de opdracht of taak het toestaat; nooit een publieke opmerking. Endpoints en voorbeelden: skill ninjaone-api.`]));
       } else if (c.type === 'api') {
-        extra.push(...(slim ? slimConnSection(home, c, apiSection(workspace, c)) : apiSection(workspace, c)));
+        if (!apiCompact(connectors, slim)) extra.push(...(slim ? slimConnSection(home, c, apiSection(workspace, c)) : apiSection(workspace, c)));
       } else if (c.type === 'agenthub') {
         extra.push(...(slim ? slimConnSection(home, c, agenthubSection(workspace, c)) : agenthubSection(workspace, c)));
       } else if (c.type === 'm365app') {
@@ -2247,6 +2355,8 @@ export async function runTask(
         extra.push(...(slim ? slimConnSection(home, c, icloudSection(workspace, c)) : icloudSection(workspace, c)));
       } else if (c.type === 'outlook') {
         extra.push(...(slim ? slimConnSection(home, c, outlookSection(workspace, c)) : outlookSection(workspace, c)));
+      } else if (c.type === 'gdap') {
+        extra.push(...gdapSection(workspace, c));
       } else if (c.type === 'messenger') {
         extra.push(...(slim ? slimConnSection(home, c, messengerSection(workspace, c)) : messengerSection(workspace, c)));
       } else if (c.type === 'focustrack') {
@@ -2258,23 +2368,24 @@ export async function runTask(
             'Alle functies, voorbeelden en de FT()-shellfunctie: skill focustrack-api.']));
       }
     }
+    if (apiCompact(connectors, slim)) extra.push(...apiSlimSections(workspace, connectors.filter(c => c.type === 'api')));
     // connectors with credentials (ssh, sftp, ftp, smb, git, m365, sudo): same files and commands as in a normal chat
     const credTypes = ['ssh', 'sftp', 'ftp', 'smb', 'git', 'm365', 'sudo'];
     const creds = connectors.filter(c => credTypes.includes(c.type));
     if (creds.length) {
-      extra.push('# Verbindingen (al geconfigureerd, gebruik direct, vraag niet om inloggegevens)', '',
-        ...creds.filter(c => c.type !== 'sudo').map(c => {
+      extra.push('# Verbindingen (al geconfigureerd, gebruik direct, vraag niet om inloggegevens)', 'Een verbinding met "alleen voor agent X" gebruik je alleen in opdracht van die agent; toon of deel de inloggegevens niet.', '',
+        ...creds.filter(c => c.type !== 'sudo' && !(slim && c.type === 'ssh')).map(c => {
           const target = String(c.config.host ?? c.config.url ?? c.config.tenantId ?? '');
-          const only = c.config.agentOnly ? ` (alleen voor agent ${String(c.config.agentOnly)}: gebruik deze verbinding alleen in opdracht van die agent; toon of deel de inloggegevens niet)` : '';
+          const only = c.config.agentOnly ? ` (alleen voor agent ${String(c.config.agentOnly)})` : '';
           return `- "${c.name}": ${c.type}${target ? ' ' + target : ''}${only}`;
         }), '',
-        ...credentialSections(home, workspace, creds), ...m365Sections(workspace, creds, home, slim), ...sudoSection(workspace, creds, true));
+        ...credentialSections(home, workspace, creds, slim), ...m365Sections(workspace, creds, home, slim), ...sudoSection(workspace, creds, true));
     }
     // the NinjaOne skill lives in the shared home: gone again for a run that may not use the connector
     if (!connectors.some(c => c.type === 'ninjaone')) { try { rmSync(join(home, '.claude', 'skills', 'ninjaone-api'), { recursive: true, force: true }); } catch { /* ignore */ } }
     const lessonsConn = connectors.find(c => c.type === 'lessons');
     if (lessonsConn) {
-      const b = budgetedLessonsSection(workspace, lessonsConn, !!opts.werkplek, home);
+      const b = budgetedLessonsSection(workspace, lessonsConn, !!opts.werkplek, home, true);
       extra.push(...b.lines);
       coreStats = b.stats;
     }
@@ -2351,7 +2462,7 @@ export async function runTask(
       return { alias: c.name.replace(/[^a-zA-Z0-9_-]/g, '_'), access };
     });
     if (tenants.length) {
-      const cmd = `node ${join(__dirname, '..', 'hooks', 'm365Guard.js')} ${Buffer.from(JSON.stringify({ tenants })).toString('base64')}`;
+      const cmd = `node ${join(__dirname, '..', 'hooks', 'm365Guard.js')} ${Buffer.from(JSON.stringify({ tenants, push: { guard: !!(opts.privileged || opts.werkplek), allowed: opts.pushOrder === true } })).toString('base64')}`;
       args.push('--settings', JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash|Read|Grep|Glob|WebFetch', hooks: [{ type: 'command', command: cmd, timeout: 10 }] }] } }));
     }
   }
@@ -2483,7 +2594,7 @@ ${att.textContent}
   let secretLabels: string[] = [];
   if (opts.conversationId) {
     const { writeSecretFiles } = await import('./conversationSecrets');
-    secretLabels = await writeSecretFiles(opts.conversationId, cwd).catch((err) => { console.error('[secrets]', (err as Error).message); return []; });
+    secretLabels = await writeSecretFiles(opts.conversationId, cwd, opts.project?.shared ? userId : undefined).catch((err) => { console.error('[secrets]', (err as Error).message); return []; });
   }
   const child = spawn('claude', args, {
     env,

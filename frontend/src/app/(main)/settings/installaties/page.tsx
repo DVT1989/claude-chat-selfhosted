@@ -8,6 +8,7 @@ import EmptyState from '@/components/ui/EmptyState';
 import { NavIcons } from '@/components/navItems';
 import { useAuthStore } from '@/lib/store';
 import { SettingRow, Toggle } from '@/components/settings/SettingRow';
+import GitPanel from './GitPanel';
 
 const API = '/api/federation/admin';
 const KINDS: Array<[string, string]> = [
@@ -419,6 +420,8 @@ export default function InstallatiesPage() {
               </Fold>
             </div>
           </div>
+
+          <GitPanel say={say} />
 
           <div className="pf-sec">
             <h2>Sleutels voor andere installaties</h2>

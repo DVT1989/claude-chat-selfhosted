@@ -2491,6 +2491,7 @@ html[data-theme="light"] .ag-ink, html[data-theme="light-blue"] .ag-ink { color:
 .att-chip { animation: att-in 150ms var(--ease-out) both; transition: opacity 150ms ease, transform 150ms ease; }
 .att-chip.is-leaving { opacity: 0; transform: scale(.96); }
 @media (prefers-reduced-motion: reduce) { .att-chip { animation: none; transition: none; } }
+:root .att-chip.is-failed { border-color: var(--bad) !important; } /* wint van de glasregel [class~="bg-(--input)"][class*="border"] */
 /* Upload progress (video / big files) and "Verwerken…": same easing as the att-chip */
 .upl-bar { transition: width 200ms var(--ease-out); }
 @keyframes upl-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }

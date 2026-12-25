@@ -23,11 +23,11 @@ function VideoAttachment({ conversationId, att }: { conversationId: string; att:
   const base = `/api/conversations/${conversationId}/attachments/${att.id}`;
   if (failed) {
     return (
-      <div className="chat-video-gone flex flex-wrap items-center gap-x-3 gap-y-0 bg-[color-mix(in_srgb,var(--text)_16%,transparent)] rounded-lg px-2 py-1.5 text-sm text-(--muted)">
+      <div className="chat-video-gone flex flex-wrap items-center gap-x-3 gap-y-0 bg-[color-mix(in_srgb,var(--text)_8%,transparent)] rounded-lg px-2 py-1.5 text-sm text-(--text)">
         <svg className="w-3 h-3 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.55-2.28A1 1 0 0121 8.62v6.76a1 1 0 01-1.45.9L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
         <span className="max-w-[160px] truncate">{att.original_name}</span>
-        <a href={`${base}/content?download=1`} className="underline hover:text-(--text) inline-flex items-center min-h-11">Downloaden</a>
-        <button type="button" onClick={() => { setFailed(false); setMeta(false); setTries(n => n + 1); }} className="underline hover:text-(--text) inline-flex items-center min-h-11">Opnieuw proberen</button>
+        <a href={`${base}/content?download=1`} className="underline hover:text-(--text) inline-flex items-center min-h-[44px]">Downloaden</a>
+        <button type="button" onClick={() => { setFailed(false); setMeta(false); setTries(n => n + 1); }} className="underline hover:text-(--text) inline-flex items-center min-h-[44px]">Opnieuw proberen</button>
       </div>
     );
   }

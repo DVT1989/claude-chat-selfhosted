@@ -1515,12 +1515,10 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
           setConvAttachments(prev => [...prev, att]);
         } catch (err) {
           if ((err as Error).name === 'AbortError') { cancelled = true; break; } // cancelled by the user: no error
-          if (big) { // keep the chip: 'Opnieuw' resumes from the last finished chunk (session in localStorage + HEAD)
-            failedBig = true;
-            setUploadProg({ name: named.name, frac: 0, big, file: named, failed: (err as Error).message || 'Upload mislukt' });
-            break;
-          }
-          throw err;
+          // keep the chip (also small files / base64 fallback): 'Opnieuw' re-uploads the kept File (big: resumes from the last finished chunk)
+          failedBig = true;
+          setUploadProg({ name: named.name, frac: 0, big, file: named, failed: (err as Error).message || 'Upload mislukt' });
+          break;
         } finally { uploadAbortRef.current = null; }
       }
     } catch (err) {
@@ -1925,10 +1923,10 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
         {(convAttachments.length > 0 || uploadProg) && (
           <div className="flex flex-wrap gap-2 mb-2 pt-1.5">
             {uploadProg && (uploadProg.failed ? (
-              <div className="att-chip flex items-center gap-2 bg-(--input) border border-(--bad) rounded-lg px-2 py-1 text-xs text-(--text) self-center" role="status">
+              <div className="att-chip is-failed flex items-center gap-2 bg-(--input) border border-(--bad) rounded-lg px-2 py-1 text-xs text-(--text) self-center" role="status">
                 <span className="max-w-[140px] truncate">{uploadProg.name}</span>
                 <span className="text-(--bad)">Upload mislukt</span>
-                <button onClick={() => { const f = uploadProg.file; setUploadProg(null); if (f) void uploadFiles([f]); }} className="min-h-11 px-3 rounded-lg text-xs font-medium text-(--bad) border border-(--bad) hover:bg-(--bad) hover:text-white transition-colors shrink-0">Opnieuw</button>
+                <button onClick={() => { const f = uploadProg.file; setUploadProg(null); if (f) void uploadFiles([f]); }} className="min-h-[44px] px-3 rounded-lg text-xs font-medium text-(--bad) border border-(--bad) hover:bg-(--bad) hover:text-white transition-colors shrink-0">Opnieuw</button>
                 <button onClick={() => { const gen = ++uploadGen.current; setUploadProg(p => p && { ...p, leaving: true }); setTimeout(() => { if (uploadGen.current === gen) setUploadProg(null); }, 150); }} className="relative text-(--muted) hover:text-(--bad) transition-colors shrink-0 before:content-[''] before:absolute before:-inset-3" title="Sluiten" aria-label="Melding sluiten">
                   <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" /></svg>
                 </button>
@@ -1937,7 +1935,7 @@ export default function ChatWindow({ conversationId, initialMessages, initialHas
               <div className={clsx('att-chip flex items-center gap-2 bg-(--input) border border-(--border) rounded-lg px-2 py-1 text-xs text-(--text) self-center', uploadProg.leaving && 'is-leaving')} {...(uploadProg.leaving ? { role: 'status' } : { role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(uploadProg.frac * 100) })} aria-label={`${uploadProg.name} uploaden`}>
                 <span className="max-w-[140px] truncate">{uploadProg.name}</span>
                 <span className="relative w-20 h-1.5 rounded-full bg-[color-mix(in_srgb,var(--text)_16%,transparent)] overflow-hidden shrink-0">
-                  <span className="upl-bar absolute inset-y-0 left-0 rounded-full bg-(--accent)" style={{ width: `${Math.round(uploadProg.frac * 100)}%` }} />
+                  <span className="upl-bar absolute inset-y-0 left-0 rounded-full bg-[#B35536]" style={{ width: `${Math.round(uploadProg.frac * 100)}%` }} />
                 </span>
                 <span className="tabular-nums text-(--muted) w-8 text-right">{Math.round(uploadProg.frac * 100)}%</span>
                 <button onClick={() => uploadAbortRef.current?.abort()} className="relative text-(--muted) hover:text-(--bad) transition-colors shrink-0 before:content-[''] before:absolute before:-inset-3" title="Annuleren" aria-label="Upload annuleren">

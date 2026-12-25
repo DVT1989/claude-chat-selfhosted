@@ -219,7 +219,11 @@ function diagnose(opts = {}) {
       const age = Math.round((Date.now() - Date.parse(lg.written_at)) / 3600000);
       add('last-good', 'ok', `last-good van ${lg.written_at} (${age} uur oud, commit ${(lg.git && lg.git.commit || '?').slice(0, 8)})`);
       const g = readGit();
-      if (g.commit && lg.git && g.commit !== lg.git.commit) add('last-good', 'warn', `git-commit is veranderd sinds last-good (${lg.git.commit.slice(0, 8)} naar ${g.commit.slice(0, 8)}); normaal bij nieuw ontwikkelwerk, controleer of dit bedoeld is`);
+      if (g.commit && lg.git && g.commit !== lg.git.commit) {
+        const same = codeSameAsCommit(lg.git.commit); // true: gelijk, false: verschil, null: niet te bepalen
+        if (same === true) add('last-good', 'ok', `git-commit is veranderd sinds last-good (${lg.git.commit.slice(0, 8)} naar ${g.commit.slice(0, 8)}), maar de code is gelijk`);
+        else add('last-good', 'warn', `${same === false ? 'code' : 'git-commit'} is veranderd sinds last-good (${lg.git.commit.slice(0, 8)} naar ${g.commit.slice(0, 8)})${same === null ? ' (inhoud niet te vergelijken)' : ''}; normaal bij nieuw ontwikkelwerk, controleer of dit bedoeld is`);
+      }
       for (const [s, m] of Object.entries(lg.services || {})) {
         const c = C[s];
         if (!c || !c.exists) continue;
@@ -273,6 +277,16 @@ function readSchema(env, C) {
   for (const l of r.out.split('\n')) { const [t, n] = l.split(':'); if (t) tables[t] = +n; }
   let migrations = 0; try { migrations = fs.readdirSync(path.join(P, 'database', 'migrations')).length; } catch { /* none */ }
   return { tables, migration_files: migrations, hash: crypto.createHash('sha256').update(JSON.stringify(tables)).digest('hex').slice(0, 16) };
+}
+
+// Vergelijkt de inhoud van de gebouwde mappen met een eerdere commit (niet de commit zelf): alleen committen na een uitrol is geen verschil.
+function codeSameAsCommit(commit) {
+  const paths = ['backend', 'frontend', 'nginx', 'database', 'services', 'public-overlay', 'shared-skills', 'docker-compose.yml'].filter((x) => fs.existsSync(path.join(P, x)));
+  try {
+    const r = cp.spawnSync('git', ['-c', 'safe.directory=*', '-C', P, 'diff', '--quiet', commit, '--', ...paths], { timeout: 20000 });
+    if (r.error) return null;
+    return r.status === 0 ? true : r.status === 1 ? false : null;
+  } catch { return null; }
 }
 
 function readGit() {

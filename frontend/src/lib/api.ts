@@ -73,7 +73,9 @@ async function request<T>(
   try {
     return await res.json() as T;
   } catch {
-    // not JSON (e.g. an HTML error page during a restart): a readable error instead of a parse error
+    // not JSON (e.g. an HTML error page during a restart): reads wait and retry silently first
+    if (isRead(init) && attempt < 8) { await sleep(2500); return request<T>(path, init, attempt + 1); }
+    // then a readable error instead of a parse error
     const err = new Error('De server start even opnieuw. Probeer het zo nog eens.') as Error & { status?: number };
     err.status = res.status;
     throw err;
@@ -813,6 +815,8 @@ export const agentsApi = {
 export type DelegationStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted' | 'stopped';
 export interface DelegationView {
   id: string; title: string; status: DelegationStatus; summary: string | null; error: string | null;
+  /** latest agent report while the workplace still runs (absent on an older backend) */
+  interim?: string;
   conversationId: string; parentConversationId: string | null;
   agent: { id: string | null; name: string; slug: string | null; color: string | null };
   createdAt: string; startedAt: string | null; finishedAt: string | null;
@@ -1020,4 +1024,5 @@ export const appBacklog = {
   all: (status = '', q = '') => request<{ items: BacklogItemData[] }>(`/backlog?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}`),
   update: (id: string, patch: Partial<Pick<BacklogItemData, 'status' | 'priority' | 'dev_note' | 'changelog_ref'>>) =>
     request<BacklogItemData>(`/backlog/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  pickup: (id: string) => request<{ ok: boolean; delegationId: string; conversationId: string }>(`/backlog/${id}/pickup`, { method: 'POST' }),
 };

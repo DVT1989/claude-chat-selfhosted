@@ -4,8 +4,8 @@ import { useEffect } from 'react';
 
 // Reports unexpected browser errors to the error collector (POST /api/app-errors/client, logged-in users only).
 // Client-side guards on top of the server's rate limit: at most 5 per minute, the same message once per session,
-// and no network hiccups, browser-extension scripts or ResizeObserver noise.
-const NOISE = /ResizeObserver loop|^Script error\.?$|Failed to fetch|Failed to update a ServiceWorker|Load failed|NetworkError|AbortError|The user aborted|Non-Error promise rejection|chrome-extension:|moz-extension:|webkit-masked-url/i;
+// and no network hiccups (also the 'server restarting' message of lib/api.ts, which has already retried reads for ~20 s), browser-extension scripts or ResizeObserver noise.
+const NOISE = /ResizeObserver loop|^Script error\.?$|Failed to fetch|Failed to update a ServiceWorker|Load failed|NetworkError|AbortError|The user aborted|Non-Error promise rejection|chrome-extension:|moz-extension:|webkit-masked-url|De server start even opnieuw/i;
 const sent = new Set<string>();
 let windowStart = 0, inWindow = 0;
 

@@ -19,7 +19,7 @@ import { randomBytes } from 'crypto';
 import { query } from '../db';
 import { redis } from '../redis';
 import { AppError } from '../middleware/errorHandler';
-import { runStructured, getAuthStatus } from './claudeCode';
+import { runStructured, getAuthStatus, cleanAgentReport } from './claudeCode';
 import { accountsOverview } from './claudeAccounts';
 import { sendPushToUser } from './pushNotifications';
 import { listAgents, type Agent } from './agents';
@@ -38,9 +38,11 @@ export interface Delegation {
   parent_message_id: string | null; privileged: boolean; error: string | null;
   created_at: string; started_at: string | null; finished_at: string | null; reported_at: string | null;
   open_points: string[]; open_resolved_at: string | null; nudges: number; status_at: string | null;
+  /** latest interim report of an agent in the workplace, shown in the parent card while the workplace still runs */
+  interim_summary: string | null;
 }
 const COLS = `id, user_id, agent_id, parent_conversation_id, conversation_id, title, status, result_summary, prompt,
-  parent_message_id, privileged, error, created_at, started_at, finished_at, reported_at, open_points, open_resolved_at, nudges, status_at`;
+  parent_message_id, privileged, error, created_at, started_at, finished_at, reported_at, open_points, open_resolved_at, nudges, status_at, interim_summary`;
 /** A workplace that stopped before its task was done is sent back this many times, then it counts as not finished. */
 export const MAX_NUDGES = 2;
 /** At most this many automatic wake-ups of one parent conversation per hour (no endless ping-pong). */
@@ -87,6 +89,7 @@ export async function ensureDelegationsSchema(): Promise<void> {
   await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS open_resolved_at TIMESTAMPTZ');
   await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS nudges INT NOT NULL DEFAULT 0');
   await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ');
+  await query('ALTER TABLE agent_delegations ADD COLUMN IF NOT EXISTS interim_summary TEXT');
   // Claude runs are children of the backend: a run still 'running' at boot died with the previous process.
   // resumeInterrupted continues it in its own conversation; that run start sets it to 'running' again.
   await query(`UPDATE agent_delegations SET status = 'interrupted', error = 'Onderbroken door een herstart', status_at = now() WHERE status = 'running'`);
@@ -122,7 +125,8 @@ function cardEvent(d: Delegation, agent: Pick<Agent, 'id' | 'name'> | null): Rec
   return {
     type: 'delegation', delegationId: d.id, conversationId: d.conversation_id, title: d.title,
     agentId: agent?.id ?? d.agent_id, agentName: agent?.name ?? 'Agent', status: d.status,
-    ...(d.result_summary ? { summary: d.result_summary } : {}), at: new Date(d.created_at).toISOString(),
+    ...(d.result_summary ? { summary: d.result_summary } : {}),
+    ...(d.interim_summary && (d.status === 'running' || d.status === 'interrupted') ? { interim: d.interim_summary } : {}), at: new Date(d.created_at).toISOString(),
     ...(d.finished_at ? { finishedAt: new Date(d.finished_at).toISOString() } : {}),
   };
 }
@@ -245,6 +249,7 @@ function prefixFor(d: Delegation, agent: Agent, parentTitle: string | null): str
   return [
     `[Werkplek van ${agent.name}: deze opdracht is gedelegeerd${parentTitle ? ` vanuit het gesprek "${parentTitle}"` : ''}. De gebruiker kijkt niet live mee; vraag dus niets tussendoor, maar maak de taak zo goed mogelijk af. Is er voor iets ingrijpends een akkoord nodig, doe dat dan niet en zet het onder "Open punten" aan het eind.]`,
     `Geef deze taak met de Agent-tool aan ${agent.name} (subagent_type "${agent.slug}"), op de voorgrond: gebruik geen run_in_background, wacht op het antwoord. Samenwerken met collega's (Vraag aan / Overdracht aan) handel je hier af zoals gewoonlijk, met de Agent-tool en SendMessage. Delegeer niet opnieuw via /agents/claude/delegate.`,
+    `Is er een stopmoment, einddatum of afgesproken eindpunt bereikt, sluit dan meteen af met je eindverslag; geen extra rondes of nieuwe stappen.`,
     `Sluit je beurt pas af als het eindverslag van ${agent.name} binnen is; een beurt die eindigt terwijl ${agent.name} nog werkt, telt als niet afgerond en komt terug.`,
     `Vat het antwoord van ${agent.name} daarna niet opnieuw samen; sluit af met een kopje "Open punten" (wat nog een akkoord, keuze of uitrol vraagt), of "Open punten: geen".`,
   ].join('\n');
@@ -380,6 +385,22 @@ function shortText(t: string, max = 200): string {
   return plain.length > max ? plain.slice(0, max - 1).trimEnd() + '…' : plain;
 }
 
+/**
+ * An agent in a workplace delivered its report while the workplace run goes on (the coordinator sends it back, or
+ * collaborates further): show that report in the parent card right away instead of at the very end.
+ * Skips errors and the placeholder results. Never throws.
+ */
+export async function reportInterim(convId: string, content: string, isError: boolean): Promise<void> {
+  try {
+    if (isError) return;
+    const text = shortText(cleanAgentReport(content ?? ''), 220);
+    if (text.length < 20 || /^Klaar\. Het verslag staat/i.test(text) || /^Bericht doorgegeven/i.test(text)) return;
+    const d = (await query<Delegation>(
+      `UPDATE agent_delegations SET interim_summary = $2 WHERE conversation_id = $1 AND status = 'running' RETURNING ${COLS}`, [convId, text])).rows[0];
+    if (d) await updateCard(d);
+  } catch (e) { console.error('[delegations] interim report failed:', (e as Error).message); }
+}
+
 /** Pure (tested): an agent in this answer stopped without a result (limit, token, restart): it resumes later. */
 export function hasCutOffAgent(content: string): boolean {
   if (!content.startsWith('[')) return false;
@@ -413,10 +434,11 @@ export async function stopDelegation(userId: string, id: string): Promise<{ stat
   // status first: onRunFinished then ignores the aborted run, and the pump no longer sees it as queued
   const upd = await query("UPDATE agent_delegations SET status = 'stopped' WHERE id = $1 AND status IN ('queued', 'running', 'interrupted')", [id]);
   if (!upd.rowCount) return { status: d.status, wasRunning: false };
+  // queue first: the abort ends the run, and drainQueue must not start a waiting message after it
+  await query('DELETE FROM message_queue WHERE conversation_id = $1', [d.conversation_id]).catch(() => {});
   const { stopConversation } = await import('../routes/stream');
   const wasRunning = await stopConversation(d.conversation_id).catch(() => false);
   const done = await finish(d.id, 'stopped', 'Gestopt door gebruiker.', 'Gestopt door gebruiker');
-  await query('DELETE FROM message_queue WHERE conversation_id = $1', [d.conversation_id]).catch(() => {});
   void pump().catch(() => {}); // a slot came free
   return { status: done?.status ?? 'stopped', wasRunning };
 }
@@ -684,6 +706,8 @@ export async function reportForParent(conversationId: string): Promise<string | 
 // ── Reading ─────────────────────────────────────────────────
 export interface DelegationView {
   id: string; title: string; status: DelegationStatus; summary: string | null; error: string | null;
+  /** latest agent report while the workplace is still going (running or interrupted) */
+  interim?: string;
   conversationId: string; parentConversationId: string | null;
   agent: { id: string | null; name: string; slug: string | null; color: string | null };
   createdAt: string; startedAt: string | null; finishedAt: string | null;
@@ -791,6 +815,7 @@ function view(d: Delegation, agents: Agent[], queuePos?: number, stored?: CrewMe
   if (own > 0) crew = [crew[own], ...crew.slice(0, own), ...crew.slice(own + 1)];
   return {
     id: d.id, title: d.title, status: d.status, summary: d.result_summary, error: d.error,
+    ...(d.interim_summary && (d.status === 'running' || d.status === 'interrupted') ? { interim: d.interim_summary } : {}),
     conversationId: d.conversation_id, parentConversationId: d.parent_conversation_id,
     agent: { id: d.agent_id, name: a?.name ?? 'Agent', slug: a?.slug ?? null, color: a?.color ?? null },
     createdAt: new Date(d.created_at).toISOString(), startedAt: d.started_at ? new Date(d.started_at).toISOString() : null,

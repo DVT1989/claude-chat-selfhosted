@@ -14,7 +14,7 @@ import { glowColor } from './agentGlowUtils';
 /** The card event as stored in the parent's answer (services/delegations.ts cardEvent). */
 export interface DelegationEvent {
   type: 'delegation'; delegationId: string; conversationId: string; title: string;
-  agentId?: string | null; agentName?: string; status?: DelegationStatus; summary?: string; at?: string; finishedAt?: string;
+  agentId?: string | null; agentName?: string; status?: DelegationStatus; summary?: string; interim?: string; at?: string; finishedAt?: string;
 }
 
 const LABEL: Record<DelegationStatus, string> = {
@@ -297,6 +297,8 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
   const status: DelegationStatus = d?.status ?? ev.status ?? 'queued';
   const title = d?.title ?? ev.title;
   const summary = d?.summary ?? ev.summary ?? null;
+  // a report an agent already delivered while the workplace is still going
+  const interim = (status === 'running' || status === 'interrupted') ? (d?.interim ?? ev.interim ?? null) : null;
   const running = status === 'running';
   // from the first start of the delegation (started_at), not from the current run: a follow-up round or a
   // remount after navigating would otherwise start the timer at 0 again
@@ -406,6 +408,13 @@ export function DelegationCard({ ev }: { ev: DelegationEvent }) {
                 ? 'Start vanzelf zodra er ruimte is (hooguit 3 tegelijk, abonnement onder 80%).'
                 : 'Gaat vanzelf verder na de limiet of herstart. Je kunt ook zelf bijsturen.'}
             </p>
+          </div>
+        </div>
+
+        {/* while it runs: the latest agent report, same fold and text style as the summary */}
+        <div className={clsx('dg-fold', !!interim && !inline && 'is-open')}>
+          <div>
+            <p className="dg-summary text-sm leading-relaxed text-(--muted)">{interim}</p>
           </div>
         </div>
 

@@ -1461,6 +1461,8 @@ async function runConversationTask(args: RunArgs): Promise<void> {
         const d = { toolUseId: ev.toolUseId, content: ev.content, isError: ev.isError };
         assistantEvents.push({ type: 'agent_result', ...d, sid: broker.publish(conv.id, 'agent_result', d), t1: new Date().toISOString() });
         void flushNow();
+        // a workplace: the parent card shows this report now, not only when the whole run ends
+        void import('../services/delegations').then((m) => m.reportInterim(conv.id, String(ev.content ?? ''), ev.isError === true)).catch(() => {});
         break;
       }
       case 'rate_limited':
